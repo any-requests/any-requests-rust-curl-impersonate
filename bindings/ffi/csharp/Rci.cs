@@ -467,9 +467,9 @@ namespace Rci
             [MarshalAs(UnmanagedType.LPUTF8Str)] string profile,
             [MarshalAs(UnmanagedType.LPUTF8Str)] string? optionsJson);
 
-        // rci_client_free takes an RciClient *. Declared as IntPtr so a SafeHandle can
-// pass the raw pointer it stores; marshalling the SafeHandle itself would hand
-// the library a view of a managed object.
+        // rci_client_free takes an RciClient *. Declared as IntPtr so the client
+        // passes the raw pointer; marshalling a managed wrapper would hand the
+        // library a view of a managed object instead.
         [DllImport(Library)] internal static extern void rci_client_free(IntPtr handle);
 
         [DllImport(Library)] internal static extern IntPtr rci_client_profile(IntPtr handle);
