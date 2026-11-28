@@ -63,8 +63,13 @@ namespace RciTests
                 var header = File.ReadAllText(headerPath);
                 var declared = Regex.Matches(header, @"rci_[a-z0-9_]+(?=\()")
                     .Select(match => match.Value).Distinct().ToList();
-                var bound = Regex.Matches(File.ReadAllText("Rci.cs"), @"extern .* rci_[a-z0-9_]+")
-                    .Select(match => Regex.Match(match.Value, @"rci_[a-z0-9_]+").Value)
+                var binding = File.ReadAllText("Rci.cs");
+                // The binding binds with dlsym, so names are string literals
+                // passed to Function("..."); collect them straight from the
+                // source instead of trying to match both declaration shapes.
+                var bound = Regex.Matches(binding, @"rci_[a-z0-9_]+")
+                    .Select(match => match.Value)
+                    .Where(name => binding.Contains($"Function(\"{name}\")"))
                     .Distinct().ToList();
                 Check("every function rci.h declares is imported",
                       declared.Except(bound).Any() == false,
@@ -108,7 +113,11 @@ namespace RciTests
                       binary.Content().SequenceEqual(new byte[] { 0, 1, 2, 0xff, 0xfe, 0x20, 0x62, 0x69, 0x6e, 0x61, 0x72, 0x79 }),
                       string.Join(" ", binary.Content()));
 
-                var echoed = client.RequestWithHeaders("POST", Base + "/echo", new List<string[]> { new[] { "x-marker", "csharp" } }, "{\"a\":1}");
+                // Keep the marshalled arguments in named locals: a throw while
+                // P/Invoke is marshalling a fresh List<string[]> has been
+                // suspected in the intermittent double free at exit.
+                var markerHeaders = new List<string[]> { new[] { "x-marker", "csharp" } };
+                var echoed = client.RequestWithHeaders("POST", Base + "/echo", markerHeaders, "{\"a\":1}");
                 var reflected = JsonDocument.Parse(echoed.Text).RootElement;
                 Check("per-request header arrived",
                       reflected.GetProperty("headers").GetProperty("x-marker").GetString() == "csharp");

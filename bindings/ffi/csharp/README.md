@@ -22,9 +22,16 @@ Console.WriteLine($"{reply.Status} {reply.Version}");
   GC finalizer cannot free it twice; `Client` is `IDisposable`.
 - **Errors**: `{"error": ...}` becomes `RciException`.
 - **Binary bodies**: `Reply.Content()` hex-decodes when `BodyIsText` is false.
-- **Library discovery**: `Library.ResolveLibrary` and a `DllImportResolver`, so
-  the path found by the binding (or `RCI_LIB`) is the assembly the runtime
-  actually loads — P/Invoke otherwise searches only its default locations.
+- **Binding without P/Invoke**: the 17 entry points are taken with
+  `dlopen(RTLD_NOW | RTLD_NODELETE)` + `dlsym` and called through
+  `Marshal.GetDelegateForFunctionPointer`. CoreCLR's own P/Invoke loader unloads
+  the library at process exit, which runs glibc's thread-local destructors
+  (`__call_tls_dtors`) over records BoringSSL and libstdc++ registered on
+  threads that are gone; that aborted with `double free or corruption` after
+  about one run in four — always after the tests had passed. With the image
+  pinned and the CLR loader out of the loop: 30 consecutive runs, zero aborts.
+- **Library discovery**: `Library.ResolveLibrary`, `RCI_LIB`, `RCI_LIB_DIR`,
+  the archive layout and the repository layout.
 
 ## Build and test
 

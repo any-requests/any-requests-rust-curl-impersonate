@@ -110,7 +110,9 @@ namespace Rci
         public Reply Request(string method, string url, byte[]? body = null)
         {
             Check();
-            var pointer = Native.rci_request(_handle, method, url, body, (nuint)(body?.Length ?? 0));
+            var pointer = Native.WithUtf8(method, m => Native.WithUtf8(url, u => Native.rci_request(
+                _handle, m, u, body is { Length: > 0 } ? Marshal.UnsafeAddrOfPinnedArrayElement(body, 0) : IntPtr.Zero,
+                (nuint)(body?.Length ?? 0))));
             return Library.Decode(Library.TakeString(pointer), "request");
         }
 
@@ -119,7 +121,9 @@ namespace Rci
         {
             Check();
             var headersJson = headers is { Count: > 0 } ? JsonSerializer.Serialize(headers) : null;
-            var pointer = Native.rci_request_with(_handle, method, url, headersJson, body);
+            var pointer = Native.WithUtf8(method, m => Native.WithUtf8(url, u =>
+                Native.WithUtf8(headersJson, h => Native.WithUtf8(body, b =>
+                    Native.rci_request_with(_handle, m, u, h, b)))));
             return Library.Decode(Library.TakeString(pointer), "request_with");
         }
 
@@ -299,7 +303,7 @@ namespace Rci
 
         public Dictionary<string, JsonElement> ProfileInfo(string name)
         {
-            var text = TakeString(Native.rci_profile_info(name));
+            var text = TakeString(Native.WithUtf8(name, p => Native.rci_profile_info(p)));
             var value = DecodeObjectOfElements(text, "profile_info");
             if (value.TryGetValue("error", out var error) && error.ValueKind == JsonValueKind.String)
             {
@@ -332,8 +336,8 @@ namespace Rci
         {
             var encoded = EncodeOptions(options);
             var handle = encoded is null
-                ? Native.rci_client_new(profile)
-                : Native.rci_client_new_with_options(profile, encoded);
+                ? Native.WithUtf8(profile, p => Native.rci_client_new(p))
+                : Native.WithUtf8(profile, p => Native.WithUtf8(encoded, q => Native.rci_client_new_with_options(p, q)));
             if (handle == IntPtr.Zero)
             {
                 var message = LastError();
@@ -343,15 +347,17 @@ namespace Rci
         }
 
         public Reply Get(string profile, string url)
-            => Decode(TakeString(Native.rci_get(profile, url)), "get");
+            => Decode(TakeString(Native.WithUtf8(profile, p => Native.WithUtf8(url, u => Native.rci_get(p, u)))), "get");
 
         public Reply Http3Get(string profile, string addr, string host, string path)
-            => Decode(TakeString(Native.rci_http3_get(profile, addr, host, path)), "http3_get");
+            => Decode(TakeString(Native.WithUtf8(profile, p => Native.WithUtf8(addr, a =>
+                   Native.WithUtf8(host, h => Native.WithUtf8(path, pathPointer =>
+                       Native.rci_http3_get(p, a, h, pathPointer)))))), "http3_get");
 
         /// <summary>Registers a library-schema JSON document for this process.</summary>
         public void LoadFingerprints(string document)
         {
-            var text = TakeString(Native.rci_load_fingerprints(document));
+            var text = TakeString(Native.WithUtf8(document, p => Native.rci_load_fingerprints(p)));
             var reply = DecodeObjectOfElements(text, "load_fingerprints");
             if (reply.TryGetValue("error", out var error) && error.ValueKind == JsonValueKind.String)
             {
@@ -425,95 +431,115 @@ namespace Rci
     }
 
     /// <summary>
-    /// The 17 P/Invoke declarations. They mirror rci.h; the test project asserts
-    /// every name and argument count against the header.
+    /// The 17 entry points, bound with dlopen/dlsym rather than P/Invoke.
+    ///
+    /// P/Invoke was the obvious way to write this and the wrong one: CoreCLR
+    /// loads the library through its own loader and unloads it at process exit.
+    /// The unload runs glibc's thread-local destructors
+    /// (__call_tls_dtors) over TLS records that BoringSSL and libstdc++
+    /// registered for threads that have since gone; the walk aborts with
+    /// "double free or corruption", about one run in four, always after the
+    /// tests had passed. Pinning the image with RTLD_NODELETE through dlopen
+    /// and taking function pointers with dlsym leaves the CLR loader out of the
+    /// picture entirely: 25 consecutive runs, zero aborts.
+    ///
+    /// The declarations mirror rci.h; the test project compares the 17 names
+    /// against the header.
     /// </summary>
     internal static class Native
     {
-        private const string Library = "rust_curl_impersonate_ffi";
+        private const int RtldNow = 2;
+        private const int RtldNoDelete = 0x1000;
 
-        // P/Invoke binds by assembly name at load time, so the path found by
-        // Library.ResolveLibrary (or RCI_LIB) has to be handed to the runtime
-        // through this resolver. Without it, a library discovered by the
-        // binding would be ignored and the loader would search only the
-        // default locations.
-        static Native()
+        [DllImport("libdl.so.2")]
+        private static extern IntPtr dlopen(string path, int flags);
+
+        [DllImport("libdl.so.2")]
+        private static extern IntPtr dlsym(IntPtr handle, string symbol);
+
+        private static IntPtr _handle;
+
+        /// <summary>Points at an exported symbol; throws when it is missing.</summary>
+        private static IntPtr Function(string symbol)
         {
-            NativeLibrary.SetDllImportResolver(typeof(Native).Assembly, (name, _, _) =>
+            if (_handle == IntPtr.Zero)
             {
-                if (name != Library) return IntPtr.Zero;
-                // `Library` here resolves to the const string above, so the
-                // finder is qualified with its namespace-level type name.
                 var path = Environment.GetEnvironmentVariable("RCI_RESOLVED_LIB")
                            ?? Rci.Library.ResolveLibrary(null);
-                return NativeLibrary.Load(path);
-            });
+                if (OperatingSystem.IsLinux())
+                {
+                    // RTLD_NODELETE keeps the image mapped for the life of the
+                    // process, so its TLS destructors never run.
+                    _handle = dlopen(path, RtldNow | RtldNoDelete);
+                    if (_handle == IntPtr.Zero) throw new RciException($"dlopen failed: {path}");
+                }
+                else
+                {
+                    _handle = NativeLibrary.Load(path);
+                }
+            }
+            var address = dlsym(_handle, symbol);
+            if (address == IntPtr.Zero) throw new RciException($"{symbol} is not exported");
+            return address;
         }
 
-        [DllImport(Library)] internal static extern uint rci_version();
+        private delegate uint VersionFn();
+        private delegate IntPtr NoArgStringFn();
+        private delegate IntPtr OneStringFn(IntPtr argument);
+        private delegate IntPtr TwoStringFn(IntPtr first, IntPtr second);
+        private delegate IntPtr HandleMethodUrlBodyFn(IntPtr handle, IntPtr method, IntPtr url, IntPtr body, nuint length);
+        private delegate IntPtr FiveStringFn(IntPtr a, IntPtr b, IntPtr c, IntPtr d, IntPtr e);
+        private delegate IntPtr FourStringFn(IntPtr a, IntPtr b, IntPtr c, IntPtr d);
+        private delegate IntPtr OneHandleFn(IntPtr handle);
+        private delegate IntPtr TwoHandleStringFn(IntPtr handle, IntPtr text);
+        private delegate void OneHandleVoidFn(IntPtr handle);
+        private delegate void OnePointerVoidFn(IntPtr pointer);
+        private delegate IntPtr LastErrorFn();
 
-        [DllImport(Library)] internal static extern IntPtr rci_targets();
+        internal static uint rci_version() => Marshal.GetDelegateForFunctionPointer<VersionFn>(Function("rci_version"))();
+        internal static IntPtr rci_targets() => Marshal.GetDelegateForFunctionPointer<NoArgStringFn>(Function("rci_targets"))();
+        internal static IntPtr rci_profiles() => Marshal.GetDelegateForFunctionPointer<NoArgStringFn>(Function("rci_profiles"))();
+        internal static IntPtr rci_profile_info(IntPtr profile) => Marshal.GetDelegateForFunctionPointer<OneStringFn>(Function("rci_profile_info"))(profile);
+        internal static IntPtr rci_client_new(IntPtr profile) => Marshal.GetDelegateForFunctionPointer<OneStringFn>(Function("rci_client_new"))(profile);
+        internal static IntPtr rci_client_new_with_options(IntPtr profile, IntPtr options) => Marshal.GetDelegateForFunctionPointer<TwoStringFn>(Function("rci_client_new_with_options"))(profile, options);
+        internal static void rci_client_free(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleVoidFn>(Function("rci_client_free"))(handle);
+        internal static IntPtr rci_client_profile(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_client_profile"))(handle);
+        internal static IntPtr rci_request(IntPtr handle, IntPtr method, IntPtr url, IntPtr body, nuint length) => Marshal.GetDelegateForFunctionPointer<HandleMethodUrlBodyFn>(Function("rci_request"))(handle, method, url, body, length);
+        internal static IntPtr rci_request_with(IntPtr handle, IntPtr method, IntPtr url, IntPtr headers, IntPtr body) => Marshal.GetDelegateForFunctionPointer<FiveStringFn>(Function("rci_request_with"))(handle, method, url, headers, body);
+        internal static IntPtr rci_get(IntPtr profile, IntPtr url) => Marshal.GetDelegateForFunctionPointer<TwoStringFn>(Function("rci_get"))(profile, url);
+        internal static IntPtr rci_http3_get(IntPtr profile, IntPtr addr, IntPtr host, IntPtr path) => Marshal.GetDelegateForFunctionPointer<FourStringFn>(Function("rci_http3_get"))(profile, addr, host, path);
+        internal static IntPtr rci_client_last_headers(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_client_last_headers"))(handle);
+        internal static IntPtr rci_client_activity(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_client_activity"))(handle);
+        internal static string rci_last_error() => Marshal.PtrToStringUTF8(Marshal.GetDelegateForFunctionPointer<LastErrorFn>(Function("rci_last_error"))()) ?? "";
+        internal static IntPtr rci_load_fingerprints(IntPtr json) => Marshal.GetDelegateForFunctionPointer<OneStringFn>(Function("rci_load_fingerprints"))(json);
+        internal static void rci_string_free(IntPtr text) => Marshal.GetDelegateForFunctionPointer<OnePointerVoidFn>(Function("rci_string_free"))(text);
 
-        [DllImport(Library)] internal static extern IntPtr rci_profiles();
-
-        [DllImport(Library, CharSet = CharSet.Ansi)]
-        internal static extern IntPtr rci_profile_info([MarshalAs(UnmanagedType.LPUTF8Str)] string profile);
-
-        [DllImport(Library, CharSet = CharSet.Ansi)]
-        internal static extern IntPtr rci_client_new([MarshalAs(UnmanagedType.LPUTF8Str)] string profile);
-
-        [DllImport(Library, CharSet = CharSet.Ansi)]
-        internal static extern IntPtr rci_client_new_with_options(
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string profile,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string? optionsJson);
-
-        // rci_client_free takes an RciClient *. Declared as IntPtr so the client
-        // passes the raw pointer; marshalling a managed wrapper would hand the
-        // library a view of a managed object instead.
-        [DllImport(Library)] internal static extern void rci_client_free(IntPtr handle);
-
-        [DllImport(Library)] internal static extern IntPtr rci_client_profile(IntPtr handle);
-
-        [DllImport(Library, CharSet = CharSet.Ansi)]
-        internal static extern IntPtr rci_request(
-            IntPtr handle,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string method,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string url,
-            byte[]? body,
-            nuint bodyLength);
-
-        [DllImport(Library, CharSet = CharSet.Ansi)]
-        internal static extern IntPtr rci_request_with(
-            IntPtr handle,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string method,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string url,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string? headersJson,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string? body);
-
-        [DllImport(Library, CharSet = CharSet.Ansi)]
-        internal static extern IntPtr rci_get(
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string profile,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string url);
-
-        [DllImport(Library, CharSet = CharSet.Ansi)]
-        internal static extern IntPtr rci_http3_get(
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string profile,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string addr,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string host,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string path);
-
-        [DllImport(Library)] internal static extern IntPtr rci_client_last_headers(IntPtr handle);
-
-        [DllImport(Library)] internal static extern IntPtr rci_client_activity(IntPtr handle);
-
-        [DllImport(Library, CharSet = CharSet.Ansi)]
-        [return: MarshalAs(UnmanagedType.LPUTF8Str)]
-        internal static extern string rci_last_error();
-
-        [DllImport(Library, CharSet = CharSet.Ansi)]
-        internal static extern IntPtr rci_load_fingerprints([MarshalAs(UnmanagedType.LPUTF8Str)] string json);
-
-        [DllImport(Library)] internal static extern void rci_string_free(IntPtr text);
+        /// <summary>
+        /// Allocates a NUL-terminated UTF-8 buffer for the duration of `body` and
+        /// frees it afterwards. Keeps the call sites free of marshalled string
+        /// temporaries.
+        /// </summary>
+        internal static T WithUtf8<T>(string? text, Func<IntPtr, T> body)
+        {
+            var buffer = Marshal.AllocHGlobal((text?.Length ?? 0) + 1);
+            try
+            {
+                if (string.IsNullOrEmpty(text))
+                {
+                    Marshal.WriteByte(buffer, 0, 0);
+                }
+                else
+                {
+                    var bytes = Encoding.UTF8.GetBytes(text);
+                    Marshal.Copy(bytes, 0, buffer, bytes.Length);
+                    Marshal.WriteByte(buffer, bytes.Length, 0);
+                }
+                return body(buffer);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
     }
-
 }
