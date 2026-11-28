@@ -154,10 +154,22 @@ repository:
   dependency. `tests.cpp` runs 29 checks and compiles with `-Wall -Wextra
   -Werror`.
 
+- `ruby/rci.rb` — Fiddle from the standard library, no gem. `tests/test_rci.rb`
+  runs 30 checks; Fiddle has no typed declarations, so the binding carries the
+  argument counts and its first check compares them against `rci.h`.
+- `csharp/Rci.cs` — P/Invoke, no NuGet. `tests/` runs 29 checks. The native
+  handle is an `IntPtr` with an interlocked release flag; a `SafeHandle` was
+  tried and removed because its finalizer could free the client while the
+  library was still finishing a request that threw, which the C allocator
+  reported as an intermittent "double free" at process exit.
+- `dart/lib/rci.dart` — `dart:ffi` plus `package:ffi`. `test/rci_test.dart`
+  runs 28 checks; `package:ffi` must be imported without `show`, because the
+  UTF-8 helpers are extension methods.
+
 All of them run against the offline server (`python/testserver.py`, or
 `local_echo_server.py` in the skill) in CI as well as locally; the Go, Node,
-  PHP and C++ ones are new on 2026-11-29 and were exercised from both the
-  repository and a packed archive. The Python and Java suites were last run
+PHP, C++, Ruby, C# and Dart ones are new on 2026-11-29 and were exercised from
+both the repository and a packed archive. The Python and Java suites were last run
   against the locally built library on 2026-11-26 (19/1 skipped and 16/1
   skipped without the HTTP/3 opt-in). `tools/gen_signatures.py --check` is the gate that keeps
 `rci.h` and the Java declarations in step.

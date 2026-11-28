@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>rust_curl_impersonate_csharp</AssemblyName>
+    <RootNamespace>Rci</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- The test harness lives in tests/ and has its own project. -->
+    <Compile Remove="tests/**" />
+  </ItemGroup>
+</Project>

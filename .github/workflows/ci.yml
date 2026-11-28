@@ -121,6 +121,54 @@ jobs:
       - name: Build and run the consumer
         run: cd consumer && cargo run --quiet
 
+  # C# and Dart need an SDK the runner does not preinstall, so they get a job
+  # of their own instead of growing the C ABI job's setup. Their declarations
+  # are hand-written (P/Invoke and lookupFunction have no reflection), which is
+  # what the rci.h comparison in each test file is for.
+  sdk-bindings:
+    name: Ruby, C# and Dart bindings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-sdk-bindings
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.2"
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+      - name: Build the library
+        run: cargo build -p rust-curl-impersonate-ffi --release
+      - name: The Ruby, C# and Dart bindings
+        shell: bash
+        run: |
+          set -e
+          python3 -I bindings/ffi/python/testserver.py 8765 > /tmp/testserver-sdk.log 2>&1 &
+          for _ in $(seq 1 20); do
+            curl -sf http://127.0.0.1:8765/index.html >/dev/null && break
+            sleep 0.5
+          done
+          lib="${{ github.workspace }}/target/release/librust_curl_impersonate_ffi.so"
+
+          ( cd bindings/ffi/ruby
+            RCI_LIB="$lib" RCI_HEADER="${{ github.workspace }}/bindings/ffi/rci.h" \
+              ruby tests/test_rci.rb )
+
+          ( cd bindings/ffi/csharp
+            RCI_LIB="$lib" RCI_HEADER="${{ github.workspace }}/bindings/ffi/rci.h" \
+              dotnet run -c Release --nologo --project tests )
+
+          ( cd bindings/ffi/dart
+            dart pub get
+            RCI_LIB="$lib" RCI_HEADER="${{ github.workspace }}/bindings/ffi/rci.h" \
+              dart run test/rci_test.dart )
+
   # The C ABI is what every non-Rust binding loads, so it gets its own gate:
   # the bytes a shared library exports, the header it ships, and a runtime
   # call through it. A shape change without a version bump fails here.
@@ -270,6 +318,15 @@ jobs:
               tests.cpp -L "${{ github.workspace }}/target/release" \
               -lrust_curl_impersonate_ffi -Wl,-rpath,"${{ github.workspace }}/target/release" -o /tmp/cpp-binding-tests
             /tmp/cpp-binding-tests )
+
+          # Ruby (Fiddle, standard library only)
+          for ruby in ruby3.3 ruby3.2 ruby; do
+            if command -v "$ruby" >/dev/null; then
+              ( cd bindings/ffi/ruby
+                RCI_LIB="$lib" RCI_HEADER="${{ github.workspace }}/bindings/ffi/rci.h" "$ruby" tests/test_rci.rb )
+              break
+            fi
+          done
 
       - name: Header compiles as C and C++
         run: |

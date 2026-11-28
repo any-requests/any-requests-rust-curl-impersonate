@@ -50,6 +50,9 @@ GO_FILES = ("go.mod", "rci.go", "cgo.go", "json.go", "load.go", "rci_test.go", "
 NODE_FILES = ("package.json", "rci.js", "rci.test.js", "README.md")
 PHP_FILES = ("rci.php", "tests.php", "README.md")
 CPP_FILES = ("rci.hpp", "tests.cpp", "README.md")
+RUBY_FILES = ("rci.rb", "tests", "README.md")
+CSHARP_FILES = ("Rci.cs", "Rci.csproj", "README.md", "tests")
+DART_FILES = ("pubspec.yaml", "lib", "test", "README.md")
 
 
 def find_library(release_dir):
@@ -218,6 +221,9 @@ def stage(target, version, target_dir, out_dir):
         ("node", NODE_FILES),
         ("php", PHP_FILES),
         ("cpp", CPP_FILES),
+        ("ruby", RUBY_FILES),
+        ("csharp", CSHARP_FILES),
+        ("dart", DART_FILES),
     ):
         source_root = os.path.join(ROOT, "bindings", "ffi", "c" if directory == "cpp" else directory)
         target_root = os.path.join(stage_dir, directory)
@@ -227,7 +233,9 @@ def stage(target, version, target_dir, out_dir):
                 shutil.copytree(
                     source,
                     os.path.join(target_root, name),
-                    ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "node_modules"),
+                    ignore=shutil.ignore_patterns(
+                        "__pycache__", ".pytest_cache", "node_modules", "bin", "obj", ".dart_tool"
+                    ),
                 )
             elif os.path.exists(source):
                 os.makedirs(target_root, exist_ok=True)
@@ -271,6 +279,12 @@ REQUIRED = {
     "node/rci.js",
     "php/rci.php",
     "cpp/tests.cpp",
+    "ruby/rci.rb",
+    "ruby/tests/test_rci.rb",
+    "csharp/Rci.cs",
+    "dart/lib/rci.dart",
+    "dart/test/rci_test.dart",
+    "dart/pubspec.yaml",
     "USING_THIS_ARCHIVE.md",
     "EMBEDDING.md",
     "README.md",

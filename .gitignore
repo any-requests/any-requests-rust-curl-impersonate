@@ -23,3 +23,11 @@ server-url.txt
 # Node binding dependencies
 /bindings/ffi/node/node_modules/
 /bindings/ffi/node/package-lock.json
+
+# Ruby binding output (none) and .NET/Dart build output
+/bindings/ffi/csharp/bin/
+/bindings/ffi/csharp/obj/
+/bindings/ffi/csharp/tests/bin/
+/bindings/ffi/csharp/tests/obj/
+/bindings/ffi/dart/.dart_tool/
+/bindings/ffi/dart/pubspec.lock

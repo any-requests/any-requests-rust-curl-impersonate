@@ -302,6 +302,9 @@ false`、`fidelity: "close"`。
 | Node | `node/rci.js` + koffi | 13 项 | `bindings/ffi/node/README.md` |
 | PHP | `php/rci.php` | 30 项 | `bindings/ffi/php/README.md` |
 | C++ | `include/rci.hpp`（仓库里是 `bindings/ffi/c/`） | 29 项 | `bindings/ffi/c/README.md` |
+| Ruby | `ruby/rci.rb`（Fiddle，标准库） | 30 项 | `bindings/ffi/ruby/README.md` |
+| C# / .NET | `csharp/Rci.cs`（P/Invoke） | 29 项 | `bindings/ffi/csharp/README.md` |
+| Dart | `dart/lib/rci.dart`（dart:ffi） | 28 项 | `bindings/ffi/dart/README.md` |
 
 每个封装都做同样的四件事：释放所有 `char *`、把 `{"error": ...}` 变成异常、
 非 UTF-8 身体解十六进制、把句柄生命周期绑到语言的作用域；选项名用类型或白名单
