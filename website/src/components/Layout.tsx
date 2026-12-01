@@ -5,28 +5,36 @@ import { MenuOutlined } from "@ant-design/icons";
 import { GitHubBadge } from "./GitHubBadge";
 import { ClientMenu, FamilyNavList } from "./ClientMenu";
 import { SiteFooter } from "./SiteFooter";
+import { LanguageSwitch } from "./LanguageSwitch";
+import { useMessages } from "../i18n";
 
 // Shared page frame: the header, the page body. Each page supplies its own
 // sections.
 
-const NAV = [
-  { to: "/problem", label: "解决什么问题" },
-  { to: "/library", label: "指纹库" },
-  { to: "/usage", label: "用法" },
-  { to: "/evidence", label: "可信度" },
-  { to: "/verification", label: "实测" },
-  { to: "/limits", label: "边界" },
-];
+function NavLinks() {
+  const { t } = useMessages();
+  const nav = t.layout.nav;
+  return [
+    { to: "/problem", label: nav.problem },
+    { to: "/library", label: nav.library },
+    { to: "/usage", label: nav.usage },
+    { to: "/evidence", label: nav.evidence },
+    { to: "/verification", label: nav.verification },
+    { to: "/limits", label: nav.limits },
+  ];
+}
 
 // Under 1000px the wordmark, the links and the badge no longer fit on one line
 // (the badge alone is ~270px, and a star count widens it), so the header keeps
-// the wordmark, the badge and one button: a sheet listing the same links, one
-// line each.
+// the wordmark, the badge, the language control and one button: a sheet
+// listing the same links, one line each.
 
 function MobileSheet() {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const location = useLocation();
+  const { t } = useMessages();
+  const nav = NavLinks();
 
   // A navigation is also a dismissal.
   useEffect(() => {
@@ -58,17 +66,17 @@ function MobileSheet() {
         className="mobile-nav__trigger"
         aria-expanded={open}
         aria-controls="mobile-nav-sheet"
-        aria-label="打开导航"
+        aria-label={t.layout.openNav}
         onClick={() => setOpen((value) => !value)}
       >
         <MenuOutlined />
       </button>
       {open ? (
         <div className="mobile-nav__sheet" id="mobile-nav-sheet">
-          <span className="mobile-nav__group">客户端</span>
+          <span className="mobile-nav__group">{t.layout.clients}</span>
           <FamilyNavList />
-          <span className="mobile-nav__group">页面</span>
-          {NAV.map((item) => (
+          <span className="mobile-nav__group">{t.layout.groups.pages}</span>
+          {nav.map((item) => (
             <Link
               key={item.to}
               to={item.to}
@@ -81,7 +89,7 @@ function MobileSheet() {
             to="/clients"
             className={`mobile-nav__link${location.pathname === "/clients" ? " is-current" : ""}`}
           >
-            全部客户端与覆盖范围
+            {t.layout.allClients}
           </Link>
         </div>
       ) : null}
@@ -91,6 +99,7 @@ function MobileSheet() {
 
 export function Layout({ children }: { children: ReactNode }) {
   const location = useLocation();
+  const nav = NavLinks();
 
   return (
     <>
@@ -102,7 +111,7 @@ export function Layout({ children }: { children: ReactNode }) {
           </Link>
           <nav className="site-header__links">
             <ClientMenu />
-            {NAV.map((item) => (
+            {nav.map((item) => (
               <Link
                 key={item.to}
                 to={item.to}
@@ -112,6 +121,7 @@ export function Layout({ children }: { children: ReactNode }) {
               </Link>
             ))}
           </nav>
+          <LanguageSwitch />
           <GitHubBadge />
           <MobileSheet />
         </div>

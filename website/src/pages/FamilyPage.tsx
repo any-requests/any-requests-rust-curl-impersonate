@@ -1,6 +1,5 @@
 import { useMemo, useState } from "react";
 import { Input, Table, Typography } from "antd";
-import { Link } from "react-router-dom";
 import type { FamilyPage as FamilySpec } from "../data/families";
 import { aliasesOf, recordsOf } from "../data/families";
 import { traitsFor } from "../data/traits";
@@ -13,44 +12,10 @@ import { SharedFingerprints } from "../components/SharedFingerprints";
 import { FeatureCoverage } from "../components/FeatureCoverage";
 import { familyIcon } from "../components/icons";
 import { CodeBlock, Comment, Str } from "../components/CodeBlock";
+import { fillLink, fmt, useMessages } from "../i18n";
 
 // One page per client family: what makes that family's hello its own, which
 // records belong to it, and how far apart the versions inside it are.
-
-/** The chip label for a record's family, as the library names it in Chinese. */
-function familyLabel(family: string): string {
-  const labels: Record<string, string> = {
-    chrome: "Chrome",
-    firefox: "Firefox",
-    safari: "Safari",
-    ios: "iOS",
-    android: "Android",
-    okhttp: "OkHttp",
-    go: "Go",
-    python: "Python",
-    node: "Node",
-    php: "PHP",
-    java: "Java",
-    dotnet: ".NET",
-    ruby: "Ruby",
-    curl: "curl",
-    wget: "wget",
-    openssl: "OpenSSL",
-    rust: "Rust",
-    perl: "Perl",
-    erlang: "Erlang",
-    bun: "Bun",
-    deno: "Deno",
-    dart: "Dart",
-    cloudflare: "Cloudflare",
-    edge: "Edge",
-    brave: "Brave",
-    opera: "Opera",
-    "360": "360",
-    qq: "QQ",
-  };
-  return labels[family] ?? family;
-}
 
 /**
  * Ranks a record by version in a way that survives the library's mixed
@@ -68,6 +33,13 @@ function versionRank(record: { name: string; version: string }): number {
 }
 
 export function FamilyPage({ spec }: { spec: FamilySpec }) {
+  const { t } = useMessages();
+  const f = t.family;
+  const familyText = t.data.families[spec.key as keyof typeof t.data.families];
+  const labelOf = (family: string): string => {
+    const labels = t.data.familyLabels as Record<string, string | undefined>;
+    return labels[family] ?? family;
+  };
   const all = useMemo(() => recordsOf(spec), [spec]);
   const [query, setQuery] = useState("");
 
@@ -82,7 +54,7 @@ export function FamilyPage({ spec }: { spec: FamilySpec }) {
     );
   }, [all, query]);
 
-  const traits = useMemo(() => traitsFor(spec.members), [spec]);
+  const traits = useMemo(() => traitsFor(t, spec.members), [t, spec]);
 
   // Records the anatomy panel can switch between: the ones that captured a
   // real TLS layer, newest versions first, capped so the switch stays readable.
@@ -115,10 +87,9 @@ export function FamilyPage({ spec }: { spec: FamilySpec }) {
       .map(({ record }) => ({
         key: record.name,
         label:
-          familyLabel(record.family) +
-          (record.version ? ` ${record.version.split(".")[0]}` : ""),
+          labelOf(record.family) + (record.version ? ` ${record.version.split(".")[0]}` : ""),
       }));
-  }, [all]);
+  }, [all, t]);
   const aliasList = aliasesOf(spec);
 
   // A handful of records spread across the family for the version comparison:
@@ -146,12 +117,12 @@ export function FamilyPage({ spec }: { spec: FamilySpec }) {
       }
     }
     return names.slice(0, 40);
-  }, [all]);
+  }, [all, t]);
   const exact = all.filter((record) => record.fidelity === "exact").length;
 
   const columns = [
     {
-      title: "记录",
+      title: f.table.records,
       dataIndex: "name",
       key: "name",
       render: (value: string) => (
@@ -163,7 +134,7 @@ export function FamilyPage({ spec }: { spec: FamilySpec }) {
         a.name.localeCompare(b.name),
     },
     {
-      title: "客户端",
+      title: f.table.client,
       dataIndex: "client",
       key: "client",
       render: (value: string, record: FingerprintRecord) => (
@@ -178,7 +149,7 @@ export function FamilyPage({ spec }: { spec: FamilySpec }) {
       ),
     },
     {
-      title: "JA4",
+      title: f.table.ja4,
       dataIndex: "ja4",
       key: "ja4",
       render: (value: string) =>
@@ -191,7 +162,7 @@ export function FamilyPage({ spec }: { spec: FamilySpec }) {
         ),
     },
     {
-      title: "保真度",
+      title: f.table.fidelity,
       dataIndex: "fidelity",
       key: "fidelity",
       width: 92,
@@ -204,22 +175,22 @@ export function FamilyPage({ spec }: { spec: FamilySpec }) {
       <section className="hero hero--compact">
         <div className="family-hero">
           <span className="family-hero__icon">{familyIcon(spec.members[0])}</span>
-          <div className="hero__eyebrow">{spec.nav}</div>
+          <div className="hero__eyebrow">{familyText.nav}</div>
         </div>
-        <h1 className="hero__title">{spec.title}</h1>
-        <p className="hero__lede">{spec.lede}</p>
+        <h1 className="hero__title">{familyText.title}</h1>
+        <p className="hero__lede">{familyText.lede}</p>
         <div className="chip-row">
-          <span className="chip">{all.length} 条记录</span>
-          <span className="chip">{exact} 条 exact</span>
+          <span className="chip">{fmt(f.records, { n: all.length })}</span>
+          <span className="chip">{fmt(f.exact, { n: exact })}</span>
           {spec.members.length > 1 ? (
-            <span className="chip">{spec.members.length} 个家族</span>
+            <span className="chip">{fmt(f.families, { n: spec.members.length })}</span>
           ) : null}
         </div>
       </section>
 
       <section className="section">
-        <span className="section__kicker">这一族的握手有什么不同</span>
-        <h2 className="section__title">三个能把它认出来的特征</h2>
+        <span className="section__kicker">{f.traits.kicker}</span>
+        <h2 className="section__title">{f.traits.title}</h2>
         <div className="issue-grid">
           {traits.map((trait) => (
             <div className="issue-card" key={trait.title}>
@@ -233,25 +204,24 @@ export function FamilyPage({ spec }: { spec: FamilySpec }) {
       {anatomyPicks.length > 0 ? (
         <HandshakeAnatomy
           picks={anatomyPicks}
-          kicker="这一族在线上发的是什么"
-          title="拆开一条，看它到底发了什么"
-          lede="下面选的是这一族里最新的几条记录。cipher 列表、扩展顺序、命名组与 key share 都按抓包原样列出；换一条记录，整块内容跟着换。"
+          kicker={f.anatomy.kicker}
+          title={f.anatomy.title}
+          lede={f.anatomy.lede}
         />
       ) : null}
 
       <section className="section">
         <div className="section__head">
-          <span className="section__kicker">全部记录</span>
-          <h2 className="section__title">{all.length} 条来自真实抓包</h2>
+          <span className="section__kicker">{f.all.kicker}</span>
+          <h2 className="section__title">{fmt(f.all.title, { n: all.length })}</h2>
           <Typography.Paragraph className="section__lede">
-            同一族内的版本差异往往只有一两个扩展，所以记录按名称、客户端或 JA4 都能搜。
-            {aliasList.length > 0
-              ? `另有 ${aliasList.length} 个别名指向这里的基础记录。`
-              : ""}
+            {fmt(f.all.lede, {
+              alias: aliasList.length > 0 ? fmt(f.all.aliasNote, { n: aliasList.length }) : "",
+            })}
           </Typography.Paragraph>
           <Input
             allowClear
-            placeholder="搜索名称、客户端或 JA4"
+            placeholder={f.all.search}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             style={{ maxWidth: 340 }}
@@ -271,34 +241,38 @@ export function FamilyPage({ spec }: { spec: FamilySpec }) {
 
       <VersionDiff names={diffNames} />
 
-      <SharedFingerprints names={diffNames} familyLabel={spec.nav} />
+      <SharedFingerprints names={diffNames} familyLabel={familyText.nav} />
 
       <FeatureCoverage members={spec.members} />
 
       <section className="section">
-        <span className="section__kicker">怎么选</span>
-        <h2 className="section__title">按版本挑，而不是挑一个近似的</h2>
+        <span className="section__kicker">{f.pick.kicker}</span>
+        <h2 className="section__title">{f.pick.title}</h2>
         <CodeBlock>
-          <Comment>{"// 记录名就是 Profile::find 的参数\n"}</Comment>
+          <Comment>{f.pick.comment}</Comment>
           {all.slice(0, 2).map((record) => (
             <span key={record.name}>
               {"let client = Client::new(Profile::find("}
               <Str>{`"${record.name}"`}</Str>
-              {").expect(\"记录存在\"))?;\n"}
+              {").unwrap())?;"}
+              <Comment>{f.pick.exists}</Comment>
+              {"\n"}
             </span>
           ))}
           {aliasList.slice(0, 1).map((alias) => (
             <span key={alias.name}>
-              <Comment>{"// 别名\n"}</Comment>
+              <Comment>{f.pick.aliasComment}</Comment>
               {"let client = Client::new(Profile::find("}
               <Str>{`"${alias.name}"`}</Str>
-              {").expect(\"记录存在\"))?;\n"}
+              {").unwrap())?;"}
+              <Comment>{f.pick.exists}</Comment>
+              {"\n"}
             </span>
           ))}
         </CodeBlock>
         {traits.length > 0 ? (
           <p className="note" style={{ marginTop: 16 }}>
-            <Link to="/library">指纹库</Link> 页可以按家族筛选，并只看 exact 的记录。
+            {fillLink(f.pick.libraryNote, f.pick.libraryLink, "/library")}
           </p>
         ) : null}
       </section>

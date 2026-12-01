@@ -3,6 +3,7 @@ import { Link, useLocation } from "react-router-dom";
 import { DownOutlined } from "@ant-design/icons";
 import { FAMILY_PAGES, recordsOf } from "../data/families";
 import { familyIcon } from "./icons";
+import { fmt, useMessages } from "../i18n";
 
 // The header's family menu. Android used to be the only client named up top,
 // which made the other families look optional; this gives every family the
@@ -16,27 +17,35 @@ import { familyIcon } from "./icons";
 /** The six family entries, shared by the desktop panel and the mobile sheet. */
 export function FamilyNavList() {
   const location = useLocation();
+  const { t } = useMessages();
+  const families = t.data.families;
 
   return (
     <div className="client-menu__grid">
-      {FAMILY_PAGES.map((page) => (
-        <Link
-          key={page.key}
-          to={page.path}
-          className={`client-menu__item${location.pathname === page.path ? " is-current" : ""}`}
-        >
-          <span className="client-menu__icon">{familyIcon(page.members[0])}</span>
-          <span className="client-menu__text">
-            <span className="client-menu__label">{page.nav}</span>
-            <span className="client-menu__count">{recordsOf(page).length} 条记录</span>
-          </span>
-        </Link>
-      ))}
+      {FAMILY_PAGES.map((page) => {
+        const text = families[page.key as keyof typeof families];
+        return (
+          <Link
+            key={page.key}
+            to={page.path}
+            className={`client-menu__item${location.pathname === page.path ? " is-current" : ""}`}
+          >
+            <span className="client-menu__icon">{familyIcon(page.members[0])}</span>
+            <span className="client-menu__text">
+              <span className="client-menu__label">{text.nav}</span>
+              <span className="client-menu__count">
+                {fmt(t.layout.familyRecords, { n: recordsOf(page).length })}
+              </span>
+            </span>
+          </Link>
+        );
+      })}
     </div>
   );
 }
 
 export function ClientMenu() {
+  const { t } = useMessages();
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const location = useLocation();
@@ -76,14 +85,14 @@ export function ClientMenu() {
         aria-controls="client-menu-panel"
         onClick={() => setOpen((value) => !value)}
       >
-        客户端
+        {t.layout.clients}
         <DownOutlined className="client-menu__caret" />
       </button>
       {open ? (
         <div className="client-menu__panel" id="client-menu-panel">
           <FamilyNavList />
           <Link to="/clients" className="client-menu__all">
-            全部客户端与覆盖范围
+            {t.layout.allClients}
           </Link>
         </div>
       ) : null}

@@ -1,25 +1,22 @@
 import { Tag } from "antd";
 import type { Fidelity } from "../data/library";
+import { useMessages } from "../i18n";
 
 // Fidelity says how closely the record reproduces its capture: exact means
 // every cipher, extension, signature algorithm and the HTTP/2 or quic
 // parameters match; close means something a build cannot send was dropped and
 // the record names what.
 
-const LABELS: Record<string, { text: string; hint: string }> = {
-  exact: { text: "exact", hint: "与抓包逐字节一致" },
-  close: {
-    text: "close",
-    hint: "少数参数无法发出，记录中已注明",
-  },
-  partial: { text: "partial", hint: "只保留了部分参数" },
-};
-
+// The short tag text stays in English on both languages: exact / close /
+// partial are the vocabulary the crate itself uses in its deviations output,
+// so translating them would disconnect the page from the JSON. Only the
+// tooltip is localised.
 export function FidelityTag({ value }: { value: Fidelity }) {
-  const entry = LABELS[value] ?? {
-    text: value || "—",
-    hint: "未标注",
-  };
+  const t = useMessages().t.fidelity.tags;
+  const entry =
+    value === "exact" || value === "close" || value === "partial"
+      ? { text: value, hint: t[value].hint }
+      : { text: value || "—", hint: t.unmarked };
   return (
     <Tag
       bordered={false}

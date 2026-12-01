@@ -1,17 +1,14 @@
 import { useMemo, useState } from "react";
 import { Button, Input, Segmented, Select, Table, Tag, Typography } from "antd";
 import { Link } from "react-router-dom";
-import { aliases, records } from "../data/library";
+import { aliases, familyLabel, records } from "../data/library";
 import type { FingerprintRecord } from "../data/library";
 import { familyOf } from "../data/families";
 import { FidelityTag } from "./FidelityTag";
+import { fmt, useMessages } from "../i18n";
 
 // The whole built-in library, searchable. The list is generated from the
 // crate, so what the site shows is what the library ships.
-
-const families = Array.from(new Set(records.map((r) => r.family).filter(Boolean)).values())
-  .sort()
-  .map((family) => ({ label: family, value: family }));
 
 // Only a family with a page of its own gets a link here. The runtimes page
 // owns seventeen families, and repeating "运行时" on every row would say
@@ -23,85 +20,34 @@ function specificPage(family: string) {
     : undefined;
 }
 
-const platforms = Array.from(
-  new Set(records.map((r) => r.platform).filter(Boolean)).values(),
-)
-  .sort()
-  .map((platform) => ({ label: platform, value: platform }));
-
-const columns = [
-  {
-    title: "名称",
-    dataIndex: "name",
-    key: "name",
-    render: (value: string, record: FingerprintRecord) => (
-      <span className="mono" style={{ fontSize: 12.5 }}>
-        {value}
-        {specificPage(record.family) ? (
-          <Link
-            to={specificPage(record.family)!.path}
-            className="library__family-link"
-            title={`去看 ${specificPage(record.family)!.title}`}
-          >
-            {specificPage(record.family)!.nav}
-          </Link>
-        ) : null}
-      </span>
-    ),
-    sorter: (a: FingerprintRecord, b: FingerprintRecord) => a.name.localeCompare(b.name),
-  },
-  {
-    title: "客户端",
-    dataIndex: "client",
-    key: "client",
-    render: (value: string, record: FingerprintRecord) => (
-      <>
-        <div>{value}</div>
-        {record.version ? (
-          <div className="note" style={{ fontSize: 12 }}>
-            {record.version}
-          </div>
-        ) : null}
-      </>
-    ),
-  },
-  {
-    title: "平台",
-    dataIndex: "platform",
-    key: "platform",
-    width: 110,
-    filters: Array.from(new Set(records.map((r) => r.platform).filter(Boolean)))
-      .sort()
-      .map((platform) => ({ text: platform, value: platform })),
-    onFilter: (value: unknown, record: FingerprintRecord) => record.platform === value,
-  },
-  {
-    title: "JA4",
-    dataIndex: "ja4",
-    key: "ja4",
-    render: (value: string) =>
-      value ? (
-        <span className="mono" style={{ fontSize: 12 }}>
-          {value}
-        </span>
-      ) : (
-        "—"
-      ),
-  },
-  {
-    title: "保真度",
-    dataIndex: "fidelity",
-    key: "fidelity",
-    width: 100,
-    render: (value: FingerprintRecord["fidelity"]) => <FidelityTag value={value} />,
-  },
-];
-
 export function LibraryExplorer() {
+  const { t } = useMessages();
+  const l = t.library.explorer;
   const [query, setQuery] = useState("");
   const [family, setFamily] = useState<string | undefined>();
   const [fidelity, setFidelity] = useState<"all" | "exact" | "other">("all");
   const [platform, setPlatform] = useState<string | undefined>();
+
+  const families = useMemo(
+    () =>
+      Array.from(new Set(records.map((r) => r.family).filter(Boolean)))
+        .map((key) => ({ label: familyLabel(t, key), value: key }))
+        .sort((a, b) => a.label.localeCompare(b.label)),
+    [t],
+  );
+
+  // Platform names are the same in both bundles (Linux, macOS, Android …);
+  // the split panel's labels are the shared vocabulary for them.
+  const platforms = useMemo(
+    () =>
+      Array.from(new Set(records.map((r) => r.platform).filter(Boolean)))
+        .map((key): { label: string; value: string } => ({
+          label: (t.platformSplit.names as Record<string, string>)[key] ?? key,
+          value: key,
+        }))
+        .sort((a, b) => a.label.localeCompare(b.label)),
+    [t],
+  );
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -119,26 +65,104 @@ export function LibraryExplorer() {
     });
   }, [query, family, platform, fidelity]);
 
+  const columns = useMemo(
+    () => [
+      {
+        title: l.columns.name,
+        dataIndex: "name",
+        key: "name",
+        render: (value: string, record: FingerprintRecord) => {
+          const page = specificPage(record.family);
+          return (
+            <span className="mono" style={{ fontSize: 12.5 }}>
+              {value}
+              {page ? (
+                <Link
+                  to={page.path}
+                  className="library__family-link"
+                  title={fmt(l.visit, {
+                    title: t.data.families[page.key as keyof typeof t.data.families].title,
+                  })}
+                >
+                  {t.data.families[page.key as keyof typeof t.data.families].nav}
+                </Link>
+              ) : null}
+            </span>
+          );
+        },
+        sorter: (a: FingerprintRecord, b: FingerprintRecord) => a.name.localeCompare(b.name),
+      },
+      {
+        title: l.columns.client,
+        dataIndex: "client",
+        key: "client",
+        render: (value: string, record: FingerprintRecord) => (
+          <>
+            <div>{value}</div>
+            {record.version ? (
+              <div className="note" style={{ fontSize: 12 }}>
+                {record.version}
+              </div>
+            ) : null}
+          </>
+        ),
+      },
+      {
+        title: l.columns.platform,
+        dataIndex: "platform",
+        key: "platform",
+        width: 110,
+        filters: Array.from(new Set(records.map((r) => r.platform).filter(Boolean)))
+          .sort()
+          .map((key) => ({
+            text: (t.platformSplit.names as Record<string, string>)[key] ?? key,
+            value: key,
+          })),
+        onFilter: (value: unknown, record: FingerprintRecord) => record.platform === value,
+      },
+      {
+        title: l.columns.ja4,
+        dataIndex: "ja4",
+        key: "ja4",
+        render: (value: string) =>
+          value ? (
+            <span className="mono" style={{ fontSize: 12 }}>
+              {value}
+            </span>
+          ) : (
+            "—"
+          ),
+      },
+      {
+        title: l.columns.fidelity,
+        dataIndex: "fidelity",
+        key: "fidelity",
+        width: 100,
+        render: (value: FingerprintRecord["fidelity"]) => <FidelityTag value={value} />,
+      },
+    ],
+    [l, t],
+  );
+
   return (
     <section className="section" id="library">
-      <span className="section__kicker">内置指纹库</span>
-      <h2 className="section__title">全部 {records.length} 条记录，全部来自抓包</h2>
+      <span className="section__kicker">{l.kicker}</span>
+      <h2 className="section__title">{fmt(l.title, { n: records.length })}</h2>
       <Typography.Paragraph className="section__lede">
-        每条记录都由真实客户端的一次握手做成，另有 {aliases.length} 个别名指向同一份线路参数。
-        审计脚本会从记录所引用的抓包里重新计算一遍 JA4，算不出来的记录会让构建失败。
+        {fmt(l.lede, { aliases: aliases.length })}
       </Typography.Paragraph>
 
       <div style={{ display: "flex", gap: 12, marginBottom: 18, flexWrap: "wrap" }}>
         <Input
           allowClear
-          placeholder="搜索名称、客户端或 JA4"
+          placeholder={l.search}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           style={{ maxWidth: 340 }}
         />
         <Select
           allowClear
-          placeholder="按家族筛选"
+          placeholder={l.familyFilter}
           options={families}
           value={family}
           onChange={(value) => setFamily(value)}
@@ -146,7 +170,7 @@ export function LibraryExplorer() {
         />
         <Select
           allowClear
-          placeholder="按平台筛选"
+          placeholder={l.platformFilter}
           options={platforms}
           value={platform}
           onChange={(value) => setPlatform(value)}
@@ -156,13 +180,13 @@ export function LibraryExplorer() {
           value={fidelity}
           onChange={(value) => setFidelity(value as typeof fidelity)}
           options={[
-            { label: "全部", value: "all" },
-            { label: "逐字节一致", value: "exact" },
-            { label: "有差额", value: "other" },
+            { label: l.all, value: "all" },
+            { label: l.exact, value: "exact" },
+            { label: l.other, value: "other" },
           ]}
         />
         <Tag bordered={false} style={{ alignSelf: "center" }}>
-          匹配 {filtered.length} 条
+          {fmt(l.matched, { n: filtered.length })}
         </Tag>
         {query || family || platform || fidelity !== "all" ? (
           <Button
@@ -175,15 +199,15 @@ export function LibraryExplorer() {
               setFidelity("all");
             }}
           >
-            清除筛选
+            {l.clear}
           </Button>
         ) : null}
       </div>
 
       {filtered.length === 0 ? (
         <p className="library__empty">
-          没有记录同时满足这些条件。放宽平台或保真度再看一次，或者{" "}
-          <Link to="/clients">按客户端</Link>浏览。
+          {l.empty}{" "}
+          <Link to="/clients">{l.byClients}</Link>
         </p>
       ) : null}
 
@@ -194,6 +218,8 @@ export function LibraryExplorer() {
           columns={columns}
           dataSource={filtered}
           pagination={{ pageSize: 20, showSizeChanger: false }}
+          // Without this the table keeps its own width on a phone and
+          // stretches the whole page sideways.
           scroll={{ x: 820 }}
         />
       ) : null}

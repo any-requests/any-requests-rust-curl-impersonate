@@ -1,20 +1,17 @@
 import { useMemo, useState } from "react";
 import { handshakes } from "../data/handshakes";
+import { fmt, useMessages } from "../i18n";
 
 // One JA4, taken apart. Its three underscores divide the string into what the
 // server can fingerprint: a coarse type letter, the cipher and extension counts,
 // and two hash prefixes — one over the ciphers and extensions, one over the
 // signature algorithms and SNI.
 
-const LETTERS: Record<string, string> = {
-  t: "TLS over TCP",
-  q: "QUIC（HTTP/3）",
-  d: "DTLS",
-};
-
 const EXAMPLES = ["chrome158", "firefox160", "ios_safari26", "android_okhttp13", "go1.26"];
 
 export function Ja4Breakdown() {
+  const { t } = useMessages();
+  const j = t.ja4;
   const [name, setName] = useState("chrome158");
   const record = useMemo(
     () => handshakes.find((handshake) => handshake.name === name && handshake.ja4),
@@ -33,41 +30,44 @@ export function Ja4Breakdown() {
   const parts = [
     {
       value: a,
-      label: "协议与计数",
-      note: `${LETTERS[a[0]] ?? a[0]}，TLS ${version === "13" ? "1.3" : version === "12" ? "1.2" : "1.0"}。这一段是可读的计数，后面两段才是哈希。`,
+      label: j.parts.a.label,
+      note: fmt(j.parts.a.note, {
+        letter: (j.letters as Record<string, string>)[a[0]] ?? a[0],
+        version: version === "13" ? "1.3" : version === "12" ? "1.2" : "1.0",
+      }),
       detail: [
-        { k: "SNI", v: sni === "d" ? "带了主机名" : "没带" },
-        { k: "cipher 数", v: String(ciphers) },
-        { k: "扩展数", v: String(extensions) },
-        { k: "ALPN", v: alpn || "无" },
+        { k: j.parts.a.sni, v: sni === "d" ? j.parts.a.sniYes : j.parts.a.sniNo },
+        { k: j.parts.a.ciphers, v: String(ciphers) },
+        { k: j.parts.a.extensions, v: String(extensions) },
+        { k: j.parts.a.alpn, v: alpn || j.parts.a.alpnNone },
       ],
     },
     {
       value: b,
-      label: "cipher 与扩展的哈希",
-      note: "把 cipher 列表与扩展列表规范化后取 SHA-256 的前 12 字节。",
+      label: j.parts.b.label,
+      note: j.parts.b.note,
       detail: [
-        { k: "来源", v: Boolean(record.ja4r) ? "见下方原始码点" : "抓包里没有 ja4_r" },
-        { k: "参与字段", v: "cipher 列表 + 扩展列表" },
+        {
+          k: j.parts.b.source,
+          v: Boolean(record.ja4r) ? j.parts.b.sourceRaw : j.parts.b.sourceNone,
+        },
+        { k: j.parts.b.fields, v: j.parts.b.fieldsValue },
       ],
     },
     {
       value: c,
-      label: "签名算法与 SNI 的哈希",
-      note: "只覆盖签名算法列表与 SNI 值，所以同样的 cipher 换一组签名算法也会变。",
-      detail: [{ k: "参与字段", v: "签名算法列表 + SNI" }],
+      label: j.parts.c.label,
+      note: j.parts.c.note,
+      detail: [{ k: j.parts.c.fields, v: j.parts.c.fieldsValue }],
     },
   ];
 
   return (
     <section className="section ja4">
       <div className="section__head">
-        <span className="section__kicker">JA4 是怎么算出来的</span>
-        <h2 className="section__title">一串哈希里的三段，各看什么</h2>
-        <p className="section__lede">
-          JA4 由三个下划线分成四块。第一块是协议、版本与两个计数；后两块是哈希前缀。
-          选一条记录，看它的 JA4 每一段对应到握手里的哪一栏。
-        </p>
+        <span className="section__kicker">{j.kicker}</span>
+        <h2 className="section__title">{j.title}</h2>
+        <p className="section__lede">{j.lede}</p>
       </div>
 
       <div className="ja4__switch">
@@ -116,9 +116,7 @@ export function Ja4Breakdown() {
 
       {record.ja4r ? (
         <div className="ja4__raw">
-          <span className="ja4__raw-label">
-            `ja4_r` 是同一串指纹的可读版本：cipher 与扩展用码点而不是计数。
-          </span>
+          <span className="ja4__raw-label">{j.rawLabel}</span>
           <span className="mono ja4__raw-value">{record.ja4r.split("_").slice(1, 3).join("_")}</span>
         </div>
       ) : null}

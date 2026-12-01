@@ -1,5 +1,7 @@
 import raw from "./handshakes.json";
 import type { Fidelity } from "./library";
+import { fmt } from "../i18n";
+import type { Bundle, Messages } from "../i18n";
 
 // The wire-level view of each record: the cipher list, extension order, groups,
 // signature algorithms and the opening HTTP/2 frame. Generated from the crate
@@ -82,13 +84,16 @@ export function cipherKind(suite: string): "tls13" | "chacha" | "cbc" | "dhe" | 
 
 /** What actually differs between records: a short, mechanical summary. */
 export interface Difference {
-  label: string;
+  /** A label key under `t.diff.labels`, so the page translates it. */
+  label: keyof Messages["diff"]["labels"];
   from: string;
   to: string;
 }
 
-function shortList(value: string[]): string {
-  return value.length <= 3 ? value.join("、") : `${value.length} 个`;
+function shortList(bundle: Bundle, value: string[]): string {
+  return value.length <= 3
+    ? bundle.list(value)
+    : fmt(bundle.t.diff.values.many, { n: value.length });
 }
 
 /**
@@ -97,55 +102,59 @@ function shortList(value: string[]): string {
  * HTTP/2 settings. Each line names a field a server could fingerprint, so a
  * reader can see whether a version bump matters for their target.
  */
-export function differencesBetween(a: Handshake, b: Handshake): Difference[] {
+export function differencesBetween(bundle: Bundle, a: Handshake, b: Handshake): Difference[] {
+  const t = bundle.t.diff;
+  const v = t.values;
   const out: Difference[] = [];
   if (a.ciphers.length !== b.ciphers.length) {
-    out.push({ label: "cipher 数量", from: String(a.ciphers.length), to: String(b.ciphers.length) });
+    out.push({ label: "cipherCount", from: String(a.ciphers.length), to: String(b.ciphers.length) });
   }
   if (a.ciphers.join() !== b.ciphers.join()) {
-    // Naming the first index that differs is more useful than "不同": a
+    // Naming the first index that differs is more useful than "different": a
     // reader can count how far the two lists agree before they diverge.
     const common = Math.min(a.ciphers.length, b.ciphers.length);
     let at = 0;
     while (at < common && a.ciphers[at] === b.ciphers[at]) at += 1;
     out.push({
-      label: "cipher 顺序",
-      from: at === 0 ? "开头就不同" : `前 ${at} 个相同`,
-      to: `第 ${at + 1} 个起不同`,
+      label: "cipherOrder",
+      from: at === 0 ? v.firstDiff : fmt(v.samePrefix, { n: at }),
+      to: fmt(v.fromIndex, { n: at + 1 }),
     });
   }
   // Each side lists what the other lacks, so the row reads "mine has X that
-  // yours does not" rather than a direction-dependent "少了/多了".
+  // yours does not" rather than a direction-dependent "less/more".
   const onlyInA = a.extensionOrder.filter((id) => !b.extensionOrder.includes(id));
   const onlyInB = b.extensionOrder.filter((id) => !a.extensionOrder.includes(id));
   if (onlyInA.length || onlyInB.length) {
     out.push({
-      label: "独家扩展",
-      from: onlyInA.length ? `有 ${onlyInA.join("、")}` : "—",
-      to: onlyInB.length ? `有 ${onlyInB.join("、")}` : "—",
+      label: "exclusive",
+      from: onlyInA.length ? fmt(v.has, { ids: bundle.list(onlyInA) }) : v.none,
+      to: onlyInB.length ? fmt(v.has, { ids: bundle.list(onlyInB) }) : v.none,
     });
   }
   if (a.keyShares.join() !== b.keyShares.join()) {
-    out.push({ label: "key share", from: shortList(a.keyShares), to: shortList(b.keyShares) });
+    out.push({ label: "keyShare", from: shortList(bundle, a.keyShares), to: shortList(bundle, b.keyShares) });
   }
   if (a.alpn.join() !== b.alpn.join()) {
-    out.push({ label: "ALPN", from: a.alpn.join(",") || "无", to: b.alpn.join(",") || "无" });
+    out.push({ label: "alpn", from: a.alpn.join(", ") || v.none, to: b.alpn.join(", ") || v.none });
   }
-  for (const flag of ["grease", "echGrease", "alps", "permuteExtensions"] as const) {
+  const FLAGS = ["grease", "echGrease", "alps", "permuteExtensions"] as const;
+  for (const flag of FLAGS) {
     if (a[flag] !== b[flag]) {
-      out.push({ label: flag, from: a[flag] ? "带" : "不带", to: b[flag] ? "带" : "不带" });
+      // The flag names are the field names, shared by both bundles.
+      out.push({ label: flag as never, from: a[flag] ? v.on : v.off, to: b[flag] ? v.on : v.off });
     }
   }
   if (a.http2 && b.http2) {
     const left = a.http2.settings.map((s) => `${s.id}:${s.value}`).join(";");
     const right = b.http2.settings.map((s) => `${s.id}:${s.value}`).join(";");
     if (left !== right) {
-      out.push({ label: "HTTP/2 SETTINGS", from: left || "无", to: right || "无" });
+      out.push({ label: "settings", from: left || v.none, to: right || v.none });
     }
     if (a.http2.pseudoOrder !== b.http2.pseudoOrder) {
-      out.push({ label: "伪头顺序", from: a.http2.pseudoOrder, to: b.http2.pseudoOrder });
+      out.push({ label: "pseudo", from: a.http2.pseudoOrder, to: b.http2.pseudoOrder });
     }
   }
-  if (!out.length) out.push({ label: "线路参数", from: "一致", to: "一致" });
+  if (!out.length) out.push({ label: "params", from: v.identical, to: v.identical });
   return out;
 }

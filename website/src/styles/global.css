@@ -111,6 +111,49 @@ body {
   white-space: nowrap;
 }
 
+/* --- language switch ----------------------------------------------------- */
+
+.lang-switch {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+  background: var(--paper);
+  color: var(--ink-soft);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.lang-switch:hover {
+  border-color: var(--accent);
+  background: var(--paper-raised);
+  color: var(--ink);
+}
+
+.lang-switch__label {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+.lang-switch__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  min-width: 108px;
+}
+
+.lang-switch__check {
+  color: var(--accent);
+  font-size: 12px;
+}
+
 .site-header__links a {
   color: var(--ink-muted);
   text-decoration: none;
@@ -296,7 +339,8 @@ body {
 /* Keyboard focus stays visible on the custom controls, which browsers draw
    differently from links. */
 .client-menu__trigger:focus-visible,
-.mobile-nav__trigger:focus-visible {
+.mobile-nav__trigger:focus-visible,
+.lang-switch:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
   border-radius: 4px;
@@ -493,11 +537,12 @@ body {
 
 /* The six links plus the family menu stop fitting before the phone breakpoint,
    so the header switches to a sheet rather than waiting for 640. */
-/* The wordmark, the six links and the badge need up to ~985px together: the
-   badge alone is ~270px, it grows with the star count, and none of its parts
-   may wrap. Below 1000 the header keeps the wordmark and the badge, and
-   everything else moves into the sheet. */
-@media (max-width: 1000px) {
+/* The wordmark, the six links, the language button and the badge need more
+   than 1000px together: English nav labels ("The problem", "Verified") are
+   wider than the Chinese ones, and with the language button the row runs out
+   of room around 1100. Below 1140 the header keeps the wordmark, the language
+   button and the badge, and everything else moves into the sheet. */
+@media (max-width: 1140px) {
   .site-header__inner {
     gap: 12px;
   }
@@ -507,9 +552,13 @@ body {
   .mobile-nav {
     display: block;
   }
-  /* The badge takes the free space, so the sheet button sits at the edge. */
-  .github-badge {
+  /* The language control sits next to the badge, and the pair takes the
+     free space so the sheet button stays at the edge. */
+  .lang-switch {
     margin-left: auto;
+  }
+  .github-badge {
+    margin-left: 0;
   }
 }
 
@@ -1056,6 +1105,11 @@ body {
 
 @media (max-width: 640px) {
   .github-badge__name {
+    display: none;
+  }
+  /* Two controls and a menu button need the room; the language label alone
+     still says which language is on. */
+  .lang-switch__label {
     display: none;
   }
 }

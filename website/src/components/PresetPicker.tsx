@@ -2,17 +2,11 @@ import { useMemo, useState } from "react";
 import { Segmented } from "antd";
 import { Link } from "react-router-dom";
 import { handshakes } from "../data/handshakes";
+import { useMessages } from "../i18n";
 
 // "Which name should I pass to Profile::find?" answered by the kind of target
 // rather than by an alphabetical list. Each answer is a record the library
 // actually ships, and clicking through lands on the family page that owns it.
-
-const SCENARIOS = [
-  { value: "browser", label: "要过浏览器风控" },
-  { value: "runtime", label: "服务端在认语言版本" },
-  { value: "mobile", label: "请求看起来来自手机" },
-  { value: "h3", label: "要走 HTTP/3" },
-];
 
 const FAMILY_OF: Record<string, "browser" | "runtime" | "mobile"> = {
   chrome: "browser",
@@ -45,15 +39,17 @@ const FAMILY_OF: Record<string, "browser" | "runtime" | "mobile"> = {
   cloudflare: "runtime",
 };
 
-const ADVICE: Record<string, string> = {
-  browser: "浏览器记录来自官方构建的真实进程。服务端如果比对 cipher 顺序或 GREASE 位置，只有这一组能对上。",
-  runtime: "同一语言的不同版本常常只差一两个扩展。先确认对面认的是哪个版本，再选记录，别拿一个近似版本顶替。",
-  mobile: "手机上的握手由系统版本和内置栈一起决定。同一台手机，OkHttp、平台 Conscrypt、WebView、Cronet 可以发出四种不同的握手。",
-  h3: "带 QUIC 配置的记录可以和 HTTP/3 一起用。没有 QUIC 配置的记录要求只走 HTTP/3 会失败，不会悄悄退回 h2。",
-};
+const H3_PRESETS = ["chrome145", "chrome146", "chrome150", "firefox147"];
 
 export function PresetPicker() {
-  const [scenario, setScenario] = useState("browser");
+  const { t } = useMessages();
+  const p = t.usage.picker;
+  type Scenario = keyof typeof p.scenarios;
+  const [scenario, setScenario] = useState<Scenario>("browser");
+  const scenarios = (Object.keys(p.scenarios) as (keyof typeof p.scenarios)[]).map((value) => ({
+    value,
+    label: p.scenarios[value],
+  }));
 
   const picks = useMemo(() => {
     if (scenario === "h3") {
@@ -96,25 +92,23 @@ export function PresetPicker() {
   return (
     <section className="section picker">
       <div className="section__head">
-        <span className="section__kicker">按场景挑</span>
-        <h2 className="section__title">你要像谁，就从哪一组里挑</h2>
-        <p className="section__lede">{ADVICE[scenario]}</p>
+        <span className="section__kicker">{p.kicker}</span>
+        <h2 className="section__title">{p.title}</h2>
+        <p className="section__lede">{p.advice[scenario]}</p>
       </div>
 
       <Segmented
         className="picker__switch"
         value={scenario}
-        onChange={(value) => setScenario(String(value))}
-        options={SCENARIOS}
+        onChange={(value) => setScenario(String(value) as Scenario)}
+        options={scenarios}
       />
 
       {scenario === "h3" ? (
         <div className="picker__presets">
-          <span className="picker__presets-label">
-            此外，这些 curl-impersonate 预设自带 QUIC 配置，可以直接用：
-          </span>
+          <span className="picker__presets-label">{p.presetsNote}</span>
           <div className="anatomy__tags">
-            {["chrome145", "chrome146", "chrome150", "firefox147"].map((preset) => (
+            {H3_PRESETS.map((preset) => (
               <span className="anatomy__tag anatomy__tag--mono" key={preset}>
                 {preset}
               </span>
@@ -124,7 +118,7 @@ export function PresetPicker() {
       ) : null}
 
       {picks.length === 0 ? (
-        <p className="anatomy__aside">这一组目前没有可用的记录。</p>
+        <p className="anatomy__aside">{p.empty}</p>
       ) : (
         <div className="picker__grid">
           {picks.map((pick) => (
@@ -133,7 +127,7 @@ export function PresetPicker() {
               <span className="picker__client">{pick.client}</span>
               <span className="picker__meta">
                 {pick.version || "—"}
-                {pick.http3 ? " · 带 HTTP/3" : ""}
+                {pick.http3 ? p.hasH3 : ""}
                 {pick.fidelity !== "exact" ? ` · ${pick.fidelity}` : ""}
               </span>
             </Link>

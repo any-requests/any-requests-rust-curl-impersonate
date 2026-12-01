@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { GithubOutlined, StarFilled } from "@ant-design/icons";
 import { isFresh, readStarRecord, writeStarRecord } from "../data/starCache";
+import { fmt, useMessages } from "../i18n";
 
 // A GitHub repository badge in the header: the mark, the repository name and
 // its star count, fetched from the GitHub API.
@@ -54,6 +55,7 @@ function fetchStars(): Promise<number | null> {
 }
 
 export function GitHubBadge() {
+  const t = useMessages().t.github;
   // `null` means "not known yet"; the badge renders without a count until it
   // is, so the header never reserves space it then throws away.
   const [stars, setStars] = useState<number | null>(null);
@@ -86,7 +88,7 @@ export function GitHubBadge() {
       href={URL}
       target="_blank"
       rel="noreferrer noopener"
-      title={`${REPO} · ${stars === null ? "星标数未知" : `${stars} 个 star`}`}
+      title={`${REPO} · ${stars === null ? t.unknownStars : fmt(t.stars, { n: stars })}`}
     >
       <GithubOutlined className="github-badge__mark" />
       <span className="github-badge__name">{REPO.split("/")[1]}</span>

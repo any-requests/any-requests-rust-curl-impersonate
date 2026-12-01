@@ -2,16 +2,16 @@ import { useMemo, useState } from "react";
 import { Segmented, Typography } from "antd";
 import { records } from "../data/library";
 import type { FingerprintRecord } from "../data/library";
+import { useMessages } from "../i18n";
 
 // A ClientHello the visitor can change. JA4's a-segment is a count of ciphers
 // and extensions, so switching those two currencies redraws the fingerprint in
 // front of them: the bars change length and the hash changes with it.
 
-const MONO_SAMPLE = 'ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256';
+const MONO_SAMPLE = "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256";
 
 interface Variant {
   key: string;
-  label: string;
   why: string;
   record: FingerprintRecord;
 }
@@ -20,35 +20,13 @@ function pick(name: string): FingerprintRecord | undefined {
   return records.find((record) => record.name === name);
 }
 
-const VARIANTS: Variant[] = [
-  {
-    key: "android_webview125",
-    label: "WebView 125",
-    why: "Chromium 的栈：17 个扩展，带 ALPS 与 ECH GREASE，padding 由报文大小决定。",
-  },
-  {
-    key: "android_conscrypt13",
-    label: "平台 Conscrypt",
-    why: "Android 自带的 TLS provider：多两个 ECDSA CBC 套件，ALPN 只给 http/1.1。",
-  },
-  {
-    key: "android_okhttp13",
-    label: "OkHttp 4.12",
-    why: "OkHttp 走平台栈时是这套；13 个扩展，h2 与 http/1.1 都报。",
-  },
-  {
-    key: "android_okhttp5",
-    label: "OkHttp 5.0",
-    why: "5.x 去掉了 session_ticket，扩展少一个，a 段从 t13d1513 变成 t13d1512。",
-  },
-  {
-    key: "android_cronet76",
-    label: "Cronet 76",
-    why: "2020 年的 Chromium：没有 ALPS，套件多一个，a 段是 t13d1615。",
-  },
-]
-  .map((spec) => ({ ...spec, record: pick(spec.key) }))
-  .filter((variant): variant is Variant => Boolean(variant.record));
+const KEYS = [
+  "android_webview125",
+  "android_conscrypt13",
+  "android_okhttp13",
+  "android_okhttp5",
+  "android_cronet76",
+];
 
 function segment(ja4: string, index: number): string {
   return ja4.split("_")[index] ?? "";
@@ -67,6 +45,17 @@ function aParts(ja4: string) {
 }
 
 export function HelloExplorer() {
+  const { t } = useMessages();
+  const h = t.hello;
+
+  const candidates = KEYS.map((key) => ({
+    key,
+    why: (h.why as Record<string, string>)[key] ?? "",
+    record: pick(key),
+  }));
+  const VARIANTS = candidates.filter((variant): variant is Variant => Boolean(variant.record));
+
+  const labels = h.labels as Record<string, string>;
   const [selected, setSelected] = useState<string>(VARIANTS[0]?.key ?? "");
   const variant = VARIANTS.find((item) => item.key === selected) ?? VARIANTS[0];
 
@@ -78,19 +67,16 @@ export function HelloExplorer() {
   return (
     <section className="section hello-explorer" id="hello">
       <div className="section__head">
-        <span className="section__kicker">同一个系统，不同的握手</span>
-        <h2 className="section__title">换一个库，指纹就换了一组数字</h2>
-        <Typography.Paragraph className="section__lede">
-          下面都是 Android 13 上的真实抓包。切换库，看 a 段的套件与扩展计数怎么走，
-          以及它把 JA4 的尾部哈希带到哪里去。
-        </Typography.Paragraph>
+        <span className="section__kicker">{h.kicker}</span>
+        <h2 className="section__title">{h.title}</h2>
+        <Typography.Paragraph className="section__lede">{h.lede}</Typography.Paragraph>
       </div>
 
       <Segmented
         className="hello-explorer__switch"
         value={selected}
         onChange={(value) => setSelected(String(value))}
-        options={VARIANTS.map((item) => ({ label: item.label, value: item.key }))}
+        options={VARIANTS.map((item) => ({ label: labels[item.key] ?? item.key, value: item.key }))}
       />
 
       <div className="hello-explorer__body">
@@ -106,7 +92,7 @@ export function HelloExplorer() {
 
         <div className="hello-explorer__bars">
           <div className="bar-row">
-            <span className="bar-row__label">套件</span>
+            <span className="bar-row__label">{h.suites}</span>
             <span className="bar-track">
               <span
                 className="bar-fill"
@@ -116,7 +102,7 @@ export function HelloExplorer() {
             <span className="bar-row__value">{shape.ciphers}</span>
           </div>
           <div className="bar-row">
-            <span className="bar-row__label">扩展</span>
+            <span className="bar-row__label">{h.extensions}</span>
             <span className="bar-track">
               <span
                 className="bar-fill bar-fill--ext"
@@ -126,15 +112,15 @@ export function HelloExplorer() {
             <span className="bar-row__value">{shape.extensions}</span>
           </div>
           <div className="hello-explorer__facts">
-            <span>TLS {shape.version === "13" ? "1.3" : "1.2"}</span>
-            <span>{shape.sni === "d" ? "带 SNI" : "不带 SNI"}</span>
-            <span>ALPN {shape.alpn || "00"}</span>
+            <span>{shape.version === "13" ? h.tls13 : h.tls12}</span>
+            <span>{shape.sni === "d" ? h.sniYes : h.sniNo}</span>
+            <span>{h.alpn.replace("{value}", shape.alpn || "00")}</span>
           </div>
         </div>
       </div>
 
       <div className="hello-explorer__sample">
-        <span className="hello-explorer__sample-label">其中一个签名算法列表（真实抓包）</span>
+        <span className="hello-explorer__sample-label">{h.sampleLabel}</span>
         <span className="mono">{MONO_SAMPLE}</span>
       </div>
     </section>

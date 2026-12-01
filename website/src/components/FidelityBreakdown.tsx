@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { records } from "../data/library";
 import { FidelityTag } from "./FidelityTag";
-import { familySummary } from "../data/library";
+import { familyLabel, familySummary } from "../data/library";
+import { fmt, useMessages } from "../i18n";
 
 // Where the exact / close / partial split falls, family by family. The numbers
 // are counted from the library at render time, so they follow the records.
@@ -9,13 +10,10 @@ import { familySummary } from "../data/library";
 const LEVELS = ["exact", "close", "partial"] as const;
 type Level = (typeof LEVELS)[number];
 
-const LEVEL_LABEL: Record<Level, string> = {
-  exact: "逐字节一致",
-  close: "少数项发不出",
-  partial: "缺项较多",
-};
-
 export function FidelityBreakdown() {
+  const { t } = useMessages();
+  const f = t.library.fidelity;
+  const LEVEL_LABEL = f.levels as Record<Level, string>;
   const [level, setLevel] = useState<Level | null>(null);
 
   const rows = familySummary.map((family) => {
@@ -38,13 +36,9 @@ export function FidelityBreakdown() {
   return (
     <section className="section">
       <div className="section__head">
-        <span className="section__kicker">按家族看</span>
-        <h2 className="section__title">哪一族真的逐字节一致</h2>
-        <p className="section__lede">
-          条形的总长是这个家族的记录数，颜色是保真度。exact 表示抓包里的字段 BoringSSL 全部发得出；
-          close 是少数项发不出、差额写在 deviations 里；partial 是缺得较多、形状已明显不同。
-          点一下图例只看某一档，能看出 exact 集中在找得到同一实现的家族，partial 集中在 OpenSSL 系的运行时。
-        </p>
+        <span className="section__kicker">{f.kicker}</span>
+        <h2 className="section__title">{f.title}</h2>
+        <p className="section__lede">{f.lede}</p>
       </div>
 
       <div className="fab__legend">
@@ -53,7 +47,7 @@ export function FidelityBreakdown() {
           className={`fab__legend-item${level === null ? " is-on" : ""}`}
           onClick={() => setLevel(null)}
         >
-          全部 {records.length}
+          {fmt(f.all, { n: records.length })}
         </button>
         {LEVELS.map((entry) => (
           <button
@@ -63,7 +57,10 @@ export function FidelityBreakdown() {
             onClick={() => setLevel(entry)}
           >
             <FidelityTag value={entry} />
-            {LEVEL_LABEL[entry]} {records.filter((record) => record.fidelity === entry).length}
+            {fmt(f.entry, {
+              label: LEVEL_LABEL[entry],
+              n: records.filter((record) => record.fidelity === entry).length,
+            })}
           </button>
         ))}
       </div>
@@ -71,7 +68,7 @@ export function FidelityBreakdown() {
       <div className="fab__rows">
         {shown.map((row) => (
           <div className="fab__row" key={row.family.key}>
-            <span className="fab__name">{row.family.label}</span>
+            <span className="fab__name">{familyLabel(t, row.family.key)}</span>
             <span className="fab__bar" style={{ width: `${(widthOf(row) / max) * 100}%` }}>
               {(level ? [level] : LEVELS).map((entry) =>
                 row.counts[entry] > 0 ? (
@@ -79,7 +76,7 @@ export function FidelityBreakdown() {
                     key={entry}
                     className={`fab__seg fab__seg--${entry}`}
                     style={{ flexGrow: row.counts[entry] }}
-                    title={`${LEVEL_LABEL[entry]} ${row.counts[entry]} 条`}
+                    title={fmt(f.tooltip, { label: LEVEL_LABEL[entry], n: row.counts[entry] })}
                   />
                 ) : null,
               )}

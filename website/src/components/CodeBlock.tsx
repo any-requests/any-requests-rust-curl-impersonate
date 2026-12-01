@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { CheckOutlined, CopyOutlined } from "@ant-design/icons";
+import { useMessages } from "../i18n";
 
 // A dark code panel. The tokens inside are plain spans, because the snippet
 // is authored here rather than parsed; keeping it simple avoids a highlighter
@@ -12,6 +13,7 @@ import { CheckOutlined, CopyOutlined } from "@ant-design/icons";
 export function CodeBlock({ children }: { children: ReactNode }) {
   const ref = useRef<HTMLPreElement>(null);
   const [copied, setCopied] = useState(false);
+  const t = useMessages().t.code;
 
   const copy = async () => {
     const text = ref.current?.textContent ?? "";
@@ -29,9 +31,9 @@ export function CodeBlock({ children }: { children: ReactNode }) {
       <pre className="code" ref={ref}>
         {children}
       </pre>
-      <button type="button" className="code__copy" onClick={copy} aria-label="复制这段代码">
+      <button type="button" className="code__copy" onClick={copy} aria-label={t.copyLabel}>
         {copied ? <CheckOutlined /> : <CopyOutlined />}
-        <span>{copied ? "已复制" : "复制"}</span>
+        <span>{copied ? t.copied : t.copy}</span>
       </button>
     </div>
   );
