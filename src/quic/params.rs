@@ -115,11 +115,7 @@ pub struct EncodedParams {
 /// `source_connection_id` supplies the bytes for `15:AUTO`. `15:` with an empty
 /// value encodes a zero-length connection id, which is how Chrome's older
 /// presets force an empty source connection id.
-pub fn encode(
-    spec: &str,
-    source_connection_id: &[u8],
-    rng: &mut impl Rng,
-) -> Result<EncodedParams, ParamError> {
+pub fn encode(spec: &str, source_connection_id: &[u8], rng: &mut impl Rng) -> Result<EncodedParams, ParamError> {
     let mut out = EncodedParams {
         bytes: Vec::new(),
         params: Vec::new(),
@@ -179,23 +175,13 @@ pub fn encode(
             continue;
         }
 
-        if let Some(text) =
-            value_text.filter(|text| text.starts_with("0x") || text.starts_with("0X"))
-        {
-            append(
-                &mut out,
-                id,
-                &decode_hex(&text[2..]).ok_or(ParamError::BadValue(id))?,
-            );
+        if let Some(text) = value_text.filter(|text| text.starts_with("0x") || text.starts_with("0X")) {
+            append(&mut out, id, &decode_hex(&text[2..]).ok_or(ParamError::BadValue(id))?);
             continue;
         }
 
         let number = match value_text {
-            Some(text)
-                if id == INITIAL_RTT
-                    && (text.eq_ignore_ascii_case("AUTO")
-                        || text.eq_ignore_ascii_case("RANDOM")) =>
-            {
+            Some(text) if id == INITIAL_RTT && (text.eq_ignore_ascii_case("AUTO") || text.eq_ignore_ascii_case("RANDOM")) => {
                 initial_rtt(rng)
             }
             Some(text) => parse_u64(text)?,
@@ -225,11 +211,7 @@ pub fn forces_empty_source_connection_id(spec: &str) -> bool {
 /// randomizes the destination between 8 and 20 bytes and uses a 3-byte source.
 /// Anything else uses the maximum length for both, unless the parameters force
 /// an empty source connection id.
-pub fn connection_id_lengths(
-    profile: Option<&str>,
-    spec: &str,
-    rng: &mut impl Rng,
-) -> (usize, usize) {
+pub fn connection_id_lengths(profile: Option<&str>, spec: &str, rng: &mut impl Rng) -> (usize, usize) {
     match profile {
         Some("webkit") => (8, 0),
         Some("firefox") => {
@@ -364,10 +346,7 @@ fn append(out: &mut EncodedParams, id: u64, value: &[u8]) {
     write_varint(&mut out.bytes, id);
     write_varint(&mut out.bytes, value.len() as u64);
     out.bytes.extend_from_slice(value);
-    out.params.push(EncodedParam {
-        id,
-        value: value.to_vec(),
-    });
+    out.params.push(EncodedParam { id, value: value.to_vec() });
 }
 
 fn grease(rng: &mut impl Rng) -> (u64, Vec<u8>) {
@@ -418,9 +397,7 @@ fn parse_version(token: &str, allow_grease: bool, rng: &mut impl Rng) -> Result<
         }
         return Ok(version);
     }
-    parse_u64(token)?
-        .try_into()
-        .map_err(|_| ParamError::BadNumber)
+    parse_u64(token)?.try_into().map_err(|_| ParamError::BadNumber)
 }
 
 fn parse_u64(text: &str) -> Result<u64, ParamError> {
@@ -446,10 +423,7 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
     if text.is_empty() || text.len() % 2 != 0 {
         return None;
     }
-    (0..text.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(&text[index..index + 2], 16).ok())
-        .collect()
+    (0..text.len()).step_by(2).map(|index| u8::from_str_radix(&text[index..index + 2], 16).ok()).collect()
 }
 
 fn random_u64(rng: &mut impl Rng) -> u64 {
@@ -532,12 +506,7 @@ mod tests {
             0x00, // grease length 1
             0xab, // grease value
         ]);
-        let encoded = encode(
-            "1:30000;15:;17:1@1,GREASE;12583:AUTO;18258:1;GREASE",
-            b"source-id",
-            &mut rng,
-        )
-        .unwrap();
+        let encoded = encode("1:30000;15:;17:1@1,GREASE;12583:AUTO;18258:1;GREASE", b"source-id", &mut rng).unwrap();
 
         assert_eq!(encoded.max_idle_timeout, Some(Duration::from_millis(30000)));
         assert_eq!(encoded.initial_rtt, Some(Duration::from_micros(291_240)));
@@ -549,10 +518,7 @@ mod tests {
             }
         );
         // chosen version 1, available version 1, then the grease version.
-        assert_eq!(
-            encoded.params[2].value,
-            [0, 0, 0, 1, 0, 0, 0, 1, 0x0a, 0x0a, 0xfa, 0x1a]
-        );
+        assert_eq!(encoded.params[2].value, [0, 0, 0, 1, 0, 0, 0, 1, 0x0a, 0x0a, 0xfa, 0x1a]);
         // 18258 is four big-endian bytes, not a varint.
         assert_eq!(
             encoded.params[4],
@@ -563,9 +529,7 @@ mod tests {
         );
         assert_eq!(encoded.params[5].id, 27);
         assert_eq!(encoded.params[5].value, vec![0xab]);
-        assert!(forces_empty_source_connection_id(
-            "1:30000;15:;17:1@1,GREASE"
-        ));
+        assert!(forces_empty_source_connection_id("1:30000;15:;17:1@1,GREASE"));
     }
 
     #[test]
@@ -624,15 +588,9 @@ mod tests {
     #[test]
     fn firefox_connection_id_length_stays_between_8_and_20() {
         let mut short = ScriptedRng::new(&[0x00]);
-        assert_eq!(
-            connection_id_lengths(Some("firefox"), "", &mut short),
-            (8, 3)
-        );
+        assert_eq!(connection_id_lengths(Some("firefox"), "", &mut short), (8, 3));
         let mut long = ScriptedRng::new(&[0xff]);
-        assert_eq!(
-            connection_id_lengths(Some("firefox"), "", &mut long),
-            (20, 3)
-        );
+        assert_eq!(connection_id_lengths(Some("firefox"), "", &mut long), (20, 3));
         let mut rng = ScriptedRng::new(&[]);
         assert_eq!(connection_id_lengths(Some("webkit"), "", &mut rng), (8, 0));
         assert_eq!(connection_id_lengths(None, "15:", &mut rng), (20, 0));
@@ -647,5 +605,131 @@ mod tests {
         assert_eq!(initial_packet_number(-1, &mut high), 1024);
         let mut rng = ScriptedRng::new(&[]);
         assert_eq!(initial_packet_number(1, &mut rng), 1);
+    }
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+
+    #[test]
+    fn a_token_with_no_colon_is_a_zero_value() {
+        let mut rng = ScriptedRng::new(&[]);
+        let encoded = encode("4", b"", &mut rng).unwrap();
+        assert_eq!(encoded.initial_max_data, Some(0));
+    }
+
+    #[test]
+    fn a_bad_source_connection_id_value_is_rejected() {
+        let mut rng = ScriptedRng::new(&[]);
+        assert_eq!(encode("15:maybe", b"", &mut rng), Err(ParamError::BadValue(0x0f)));
+    }
+
+    #[test]
+    fn a_google_version_without_a_value_or_too_large_is_rejected() {
+        let mut rng = ScriptedRng::new(&[]);
+        assert_eq!(encode("18258", b"", &mut rng), Err(ParamError::BadValue(0x4752)));
+        let mut rng = ScriptedRng::new(&[]);
+        assert_eq!(encode("18258:4294967296", b"", &mut rng), Err(ParamError::BadValue(0x4752)));
+    }
+
+    #[test]
+    fn a_value_past_a_varint_is_out_of_range() {
+        let mut rng = ScriptedRng::new(&[]);
+        assert_eq!(encode("1:4611686018427387904", b"", &mut rng), Err(ParamError::OutOfRange(1)));
+    }
+
+    #[test]
+    fn a_version_list_rejects_missing_halves_and_empty_alternatives() {
+        let mut rng = ScriptedRng::new(&[0; 8]);
+        // No `@` at all.
+        assert_eq!(encode("17:1", b"", &mut rng).unwrap_err(), ParamError::BadNumber);
+        // A version list is recognized by `@`, so an empty chosen side is bad.
+        assert_eq!(encode("17:@1", b"", &mut rng).unwrap_err(), ParamError::BadNumber);
+        let mut rng = ScriptedRng::new(&[0; 8]);
+        assert_eq!(encode("17:1@", b"", &mut rng).unwrap_err(), ParamError::BadNumber);
+        let mut rng = ScriptedRng::new(&[0; 8]);
+        assert_eq!(encode("17:1@1,", b"", &mut rng).unwrap_err(), ParamError::BadNumber);
+    }
+
+    #[test]
+    fn parse_u64_accepts_hex_and_chosen_forms() {
+        assert_eq!(parse_u64("0x10").unwrap(), 16);
+        assert_eq!(parse_u64("0X10").unwrap(), 16);
+        assert_eq!(parse_u64("1@9").unwrap(), 1);
+        assert!(parse_u64("").is_err());
+        assert!(parse_u64("@1").is_err(), "chosen side is empty");
+        assert!(parse_u64("zz").is_err());
+        assert!(parse_u64("0xzz").is_err());
+    }
+
+    #[test]
+    fn decode_hex_rejects_empty_and_odd_lengths() {
+        assert!(decode_hex("").is_none());
+        assert!(decode_hex("abc").is_none());
+        assert!(decode_hex("zz").is_none());
+        assert_eq!(decode_hex("aabb").unwrap(), vec![0xaa, 0xbb]);
+    }
+
+    #[test]
+    fn an_initial_max_datagram_size_is_recorded_and_applied() {
+        let mut rng = ScriptedRng::new(&[]);
+        let encoded = encode("32:1200", b"", &mut rng).unwrap();
+        assert_eq!(encoded.max_datagram_frame_size, Some(1200));
+        let mut config = quinn::TransportConfig::default();
+        apply_flow_control(&encoded, &mut config);
+    }
+
+    #[test]
+    fn flow_control_values_are_applied_without_panicking() {
+        let mut rng = ScriptedRng::new(&[]);
+        let encoded = encode("1:30000;4:1048576;5:65536;8:100;9:100;12583:333000", b"", &mut rng).unwrap();
+        let mut config = quinn::TransportConfig::default();
+        apply_flow_control(&encoded, &mut config);
+        assert_eq!(encoded.max_idle_timeout, Some(Duration::from_millis(30000)));
+        assert_eq!(encoded.initial_max_data, Some(1048576));
+        assert_eq!(encoded.initial_rtt, Some(Duration::from_micros(333000)));
+    }
+
+    #[test]
+    fn a_version_list_with_hex_chosen_value_encodes_it() {
+        let mut rng = ScriptedRng::new(&[0; 4]);
+        let encoded = encode("17:0x00000001@0x00000001,GREASE", b"", &mut rng).unwrap();
+        assert_eq!(encoded.params[0].value[..4], [0, 0, 0, 1]);
+        assert_eq!(encoded.params[0].value[4..8], [0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn a_grease_id_lands_on_the_31_step_lattice() {
+        // All-zero entropy gives N = 0, so the id is the base 27.
+        let mut rng = ScriptedRng::new(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0xaa]);
+        let encoded = encode("GREASE", b"", &mut rng).unwrap();
+        assert_eq!(encoded.params[0].id, 27);
+        assert_eq!(encoded.params[0].value, vec![0xaa]);
+    }
+
+    #[test]
+    fn server_only_parameters_reject_a_numeric_value() {
+        // Version-information ids (0x11, 0xff73db) are a list, not a number,
+        // so they take the version path and fail differently.
+        for id in [0u64, 2, 0x0d, 0x10] {
+            let mut rng = ScriptedRng::new(&[0; 8]);
+            assert_eq!(encode(&format!("{id}:1"), b"", &mut rng), Err(ParamError::ServerOnly(id)), "{id}");
+        }
+    }
+
+    #[test]
+    fn initial_rtt_is_drawn_from_the_jitter_window() {
+        let mut rng = ScriptedRng::new(&[0x00, 0x00]);
+        assert_eq!(initial_rtt(&mut rng), 283_000);
+        let mut rng = ScriptedRng::new(&[0xff, 0xff]);
+        // (0xffff) % 100001 is 65535, so 283000 + 65535.
+        assert_eq!(initial_rtt(&mut rng), 348_535);
+    }
+
+    #[test]
+    fn a_connection_id_length_for_an_unknown_profile_is_full_length() {
+        let mut rng = ScriptedRng::new(&[]);
+        assert_eq!(connection_id_lengths(Some("unknown"), "", &mut rng), (20, 20));
     }
 }

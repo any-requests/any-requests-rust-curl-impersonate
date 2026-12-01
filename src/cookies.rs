@@ -23,11 +23,7 @@ pub fn cookie_headers(raw: &str, split: bool) -> Vec<String> {
     if !split {
         return vec![raw.to_string()];
     }
-    raw.split(';')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(str::to_string)
-        .collect()
+    raw.split(';').map(str::trim).filter(|part| !part.is_empty()).map(str::to_string).collect()
 }
 
 /// Cookie store the shipped client installs.
@@ -64,10 +60,7 @@ impl CookieStore for ChangeLog {
             let Some((action, line, name, value)) = netscape_change(uri, text) else {
                 continue;
             };
-            self.changes
-                .lock()
-                .expect("cookie changes")
-                .push(policy::cookie_change_line(&action, &line));
+            self.changes.lock().expect("cookie changes").push(policy::cookie_change_line(&action, &line));
             let mut jar = self.jar.lock().expect("cookie jar");
             jar.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
             if action == "SET" {
@@ -85,26 +78,13 @@ impl CookieStore for ChangeLog {
             Version::HTTP_2 | Version::HTTP_3 => CookieProtocol::Http2,
             _ => CookieProtocol::Http1,
         };
-        let combined = jar
-            .iter()
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect::<Vec<_>>()
-            .join("; ");
+        let combined = jar.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join("; ");
         let split = policy::split_for(protocol, self.split_cookies);
         let values = cookie_headers(&combined, split);
         if split {
-            Cookies::Uncompressed(
-                values
-                    .into_iter()
-                    .filter_map(|value| HeaderValue::from_str(&value).ok())
-                    .collect(),
-            )
+            Cookies::Uncompressed(values.into_iter().filter_map(|value| HeaderValue::from_str(&value).ok()).collect())
         } else {
-            values
-                .first()
-                .and_then(|value| HeaderValue::from_str(value).ok())
-                .map(Cookies::Compressed)
-                .unwrap_or(Cookies::Empty)
+            values.first().and_then(|value| HeaderValue::from_str(value).ok()).map(Cookies::Compressed).unwrap_or(Cookies::Empty)
         }
     }
 }
@@ -167,9 +147,140 @@ mod tests {
 
     #[test]
     fn unsplit_keeps_one_header() {
-        assert_eq!(
-            cookie_headers("a=1; b=2", false),
-            vec!["a=1; b=2".to_string()]
+        assert_eq!(cookie_headers("a=1; b=2", false), vec!["a=1; b=2".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+
+    #[test]
+    fn split_drops_empty_pieces() {
+        assert_eq!(cookie_headers("a=1;;  ; b=2", true), vec!["a=1".to_string(), "b=2".to_string()]);
+        assert_eq!(cookie_headers("", true), Vec::<String>::new(), "nothing to send");
+    }
+
+    #[test]
+    fn a_non_utf8_header_is_skipped() {
+        // A non-UTF-8 `Set-Cookie` cannot be parsed into a Netscape line, so it
+        // must not be recorded and must not reach the jar.
+        let log = ChangeLog::new(true);
+        let uri = Uri::from_static("https://example.com/");
+        let invalid = HeaderValue::from_bytes(b"bad=\xff").unwrap();
+        let valid = HeaderValue::from_static("good=1");
+        let header = [&invalid, &valid];
+        CookieStore::set_cookies(&log, &mut header.into_iter(), &uri);
+        let lines = log.lines();
+        assert_eq!(lines.len(), 1, "only the UTF-8 header is recorded");
+        assert!(lines[0].contains("good"));
+    }
+
+    #[test]
+    fn a_netscape_line_records_the_origin_host_without_the_leading_dot() {
+        let uri = Uri::from_static("https://.EXAMPLE.com/some/path");
+        let line = |cookie: &str| netscape_change(&uri, cookie).map(|change| change.1);
+        // An expired cookie is a DELETE line with an empty value.
+        let deleted = netscape_change(&uri, "gone=; Max-Age=0; Path=/x").unwrap();
+        assert_eq!(deleted.0, "DELETE");
+        assert_eq!(deleted.3, "");
+        assert!(deleted.1.contains("/x"));
+        // A cookie with no semicolon has no attributes and defaults to path /.
+        assert!(line("plain=1").unwrap().contains("\t/\tFALSE\t0\tplain\t1"));
+        // A Secure cookie flips the flag column.
+        assert!(line("s=1; Secure").unwrap().contains("\tTRUE\t"));
+        // A cookie without an `=` is ignored.
+        assert_eq!(netscape_change(&uri, "novalue"), None);
+        // A leading dot on the domain is stripped.
+        let dotted = netscape_change(&uri, "d=1; Domain=.other.example").unwrap();
+        assert!(dotted.1.starts_with("other.example\t"));
+        assert_eq!(dotted.2, "d");
+    }
+
+    #[test]
+    fn set_cookies_records_lines_and_the_jar_survives_both_actions() {
+        let log = ChangeLog::new(true);
+        let uri = Uri::from_static("https://example.com/");
+        let keep = HeaderValue::from_static("id=1; Path=/");
+        let drop = HeaderValue::from_static("id=; Max-Age=0");
+        let header = [&keep, &drop];
+        CookieStore::set_cookies(&log, &mut header.into_iter(), &uri);
+        let lines = log.lines();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("SET\t"));
+        assert!(lines[1].starts_with("DELETE\t"));
+        // The DELETE removed the cookie, so no Cookie header is produced.
+        assert!(
+            matches!(CookieStore::cookies(&log, &uri, Version::HTTP_2), Cookies::Empty),
+            "a deleted cookie leaves an empty jar"
         );
+
+        let log = ChangeLog::new(false);
+        let header = [&HeaderValue::from_static("a=1")];
+        CookieStore::set_cookies(&log, &mut header.into_iter(), &uri);
+        // An unsplit jar produces a single compressed header.
+        let cookies = CookieStore::cookies(&log, &uri, Version::HTTP_11);
+        assert!(matches!(cookies, Cookies::Compressed(_)), "the header is compressed");
+        if let Cookies::Compressed(value) = cookies {
+            assert_eq!(value.to_str().unwrap(), "a=1");
+        }
+    }
+}
+
+#[cfg(test)]
+mod branch_tests {
+    use super::*;
+
+    #[test]
+    fn a_header_that_is_not_a_cookie_line_is_skipped() {
+        // `netscape_change` returns `None` for these, so `set_cookies` records
+        // nothing and leaves the jar empty.
+        let log = ChangeLog::new(true);
+        let uri = Uri::from_static("https://example.com/");
+        let no_equals = HeaderValue::from_static("novalue");
+        let empty_name = HeaderValue::from_static("=value");
+        let headers = [&no_equals, &empty_name];
+        CookieStore::set_cookies(&log, &mut headers.into_iter(), &uri);
+        assert!(log.lines().is_empty(), "neither line is a cookie");
+    }
+
+    #[test]
+    fn attributes_without_a_value_do_not_change_the_line() {
+        // `Secure` and `HttpOnly` have no `=`, and `Path=/` carries its own
+        // value; the parser keeps the source defaults for the rest.
+        let uri = Uri::from_static("https://example.com/");
+        let change = netscape_change(&uri, "id=1; HttpOnly; Secure; Path=/home").unwrap();
+        assert_eq!(change.0, "SET");
+        assert!(change.1.contains("/home"));
+        assert!(change.1.contains("\tTRUE\t"), "Secure set");
+    }
+
+    #[test]
+    fn a_max_age_other_than_zero_keeps_the_cookie() {
+        let uri = Uri::from_static("https://example.com/");
+        let change = netscape_change(&uri, "id=1; Max-Age=60").unwrap();
+        assert_eq!(change.0, "SET", "a positive max-age is not a delete");
+        assert_eq!(change.3, "1");
+    }
+
+    #[test]
+    fn a_domain_attribute_can_be_empty_and_falls_back_to_the_origin() {
+        let uri = Uri::from_static("https://example.com/");
+        let change = netscape_change(&uri, "id=1; Domain=").unwrap();
+        assert!(change.1.starts_with("example.com\t"));
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    #[test]
+    fn a_cookie_line_for_a_uri_without_a_host_starts_empty() {
+        // A relative URI has no host; the origin that the domain column would
+        // name is then empty, and the line still parses.
+        let uri = Uri::from_static("/relative/path");
+        let change = netscape_change(&uri, "id=1").unwrap();
+        assert!(change.1.starts_with("\tFALSE\t/"), "{:?}", change.1);
     }
 }

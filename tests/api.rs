@@ -59,10 +59,7 @@ async fn presets_keep_their_tls_inputs_on_tcp_and_quic() {
     assert!(tls.key_shares.is_none());
     assert!(tls.trust_anchors.is_none());
     assert!(tls.enforce_rsa_key_usage.is_none());
-    assert_eq!(
-        algorithms(&chrome),
-        vec![CertificateCompressionAlgorithm::BROTLI]
-    );
+    assert_eq!(algorithms(&chrome), vec![CertificateCompressionAlgorithm::BROTLI]);
     for name in ["mldsa44", "mldsa65", "mldsa87"] {
         assert!(chrome.prepared().deviation().unwrap().contains(name));
         assert!(!tls.sigalgs_list.as_deref().unwrap().contains(name));
@@ -85,13 +82,7 @@ async fn presets_keep_their_tls_inputs_on_tcp_and_quic() {
 
     let chrome151 = client("chrome151");
     assert_eq!(
-        chrome151
-            .prepared()
-            .emulation()
-            .tls_options
-            .as_ref()
-            .unwrap()
-            .record_size_limit,
+        chrome151.prepared().emulation().tls_options.as_ref().unwrap().record_size_limit,
         Some(0)
     );
 
@@ -118,13 +109,7 @@ async fn presets_keep_their_tls_inputs_on_tcp_and_quic() {
     assert_eq!(quic.cert_compression.len(), 3);
     assert!(quic.delegated_credentials.is_some());
     assert!(!quic.extension_permutation.is_empty());
-    assert!(
-        !client("safari270")
-            .http3_endpoint()
-            .unwrap()
-            .quic_tls()
-            .session_ticket
-    );
+    assert!(!client("safari270").http3_endpoint().unwrap().quic_tls().session_ticket);
 
     let chrome152 = client("chrome152").http3_endpoint().unwrap();
     assert_eq!(chrome152.quic_tls().record_size_limit, Some(0));
@@ -133,12 +118,7 @@ async fn presets_keep_their_tls_inputs_on_tcp_and_quic() {
 #[tokio::test]
 async fn caller_overrides_reach_the_tcp_and_quic_handshakes() {
     let profile = Profile::find("chrome150").unwrap();
-    let cipher = profile
-        .emulation()
-        .tls_options
-        .unwrap()
-        .cipher_list
-        .unwrap();
+    let cipher = profile.emulation().tls_options.unwrap().cipher_list.unwrap();
     let mldsa = sigalgs_installable("mldsa44:ecdsa_secp256r1_sha256");
     let client = Client::builder(profile)
         .sigalgs(if mldsa {
@@ -166,11 +146,7 @@ async fn caller_overrides_reach_the_tcp_and_quic_handshakes() {
     // The caller asked for ML-DSA + ECDSA. BoringSSL has no name for ML-DSA,
     // so the whole list becomes raw codepoints in request order and the
     // ClientHello can carry them.
-    let expected: &[u16] = if mldsa {
-        &[0x0904, 0x0905, 0x0906, 0x0403]
-    } else {
-        &[0x0403]
-    };
+    let expected: &[u16] = if mldsa { &[0x0904, 0x0905, 0x0906, 0x0403] } else { &[0x0403] };
     assert_eq!(tls.sigalgs_raw.as_deref(), Some(expected));
     assert!(tls.sigalgs_list.is_none());
     assert!(tls.alps_protocols.is_none());
@@ -180,17 +156,12 @@ async fn caller_overrides_reach_the_tcp_and_quic_handshakes() {
     assert_eq!(tls.grease_enabled, Some(false));
     assert!(!tls.enable_signed_cert_timestamps);
     assert!(!tls.enable_ocsp_stapling);
-    assert_eq!(
-        tls.delegated_credentials.as_deref(),
-        Some("ecdsa_secp256r1_sha256")
-    );
+    assert_eq!(tls.delegated_credentials.as_deref(), Some("ecdsa_secp256r1_sha256"));
     assert_eq!(tls.record_size_limit, Some(0));
     assert_eq!(tls.enforce_rsa_key_usage, Some(false));
     let ids = anchor_ids(tls.trust_anchors.as_deref().unwrap());
     assert_eq!(
-        ids.iter()
-            .map(|id| id.as_slice())
-            .collect::<std::collections::BTreeSet<_>>(),
+        ids.iter().map(|id| id.as_slice()).collect::<std::collections::BTreeSet<_>>(),
         [
             &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x01, 0x02][..],
             &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x01, 0x03][..],
@@ -200,18 +171,11 @@ async fn caller_overrides_reach_the_tcp_and_quic_handshakes() {
     );
     assert_eq!(
         tls.extension_permutation.as_ref().unwrap().as_ref(),
-        &[
-            ExtensionType::from(0u16),
-            ExtensionType::from(5u16),
-            ExtensionType::from(10u16),
-        ]
+        &[ExtensionType::from(0u16), ExtensionType::from(5u16), ExtensionType::from(10u16),]
     );
     assert_eq!(
         algorithms(&client),
-        vec![
-            CertificateCompressionAlgorithm::ZLIB,
-            CertificateCompressionAlgorithm::ZSTD,
-        ]
+        vec![CertificateCompressionAlgorithm::ZLIB, CertificateCompressionAlgorithm::ZSTD,]
     );
 
     let quic = client.http3_endpoint().unwrap().quic_tls().clone();
@@ -222,79 +186,31 @@ async fn caller_overrides_reach_the_tcp_and_quic_handshakes() {
     assert!(!quic.session_ticket);
     assert_eq!(quic.record_size_limit, Some(0));
     assert_eq!(quic.enforce_rsa_key_usage, Some(false));
-    assert_eq!(
-        quic.cert_compression,
-        vec!["zlib".to_string(), "zstd".to_string()]
-    );
+    assert_eq!(quic.cert_compression, vec!["zlib".to_string(), "zstd".to_string()]);
     let quic_ids = anchor_ids(quic.trust_anchors.as_deref().unwrap());
     assert_eq!(quic_ids.len(), 2);
-    assert!(quic_ids
-        .iter()
-        .any(|id| id.as_slice() == [0x2b, 0x06, 0x01, 0x04, 0x01, 0x01, 0x02]));
+    assert!(quic_ids.iter().any(|id| id.as_slice() == [0x2b, 0x06, 0x01, 0x04, 0x01, 0x01, 0x02]));
 
     let empty = Client::builder(profile).trust_anchors("").build().unwrap();
     assert_eq!(
-        empty
-            .prepared()
-            .emulation()
-            .tls_options
-            .as_ref()
-            .unwrap()
-            .trust_anchors
-            .as_deref(),
+        empty.prepared().emulation().tls_options.as_ref().unwrap().trust_anchors.as_deref(),
         Some(&[][..])
     );
-    assert_eq!(
-        empty
-            .http3_endpoint()
-            .unwrap()
-            .quic_tls()
-            .trust_anchors
-            .as_deref(),
-        Some(&[][..])
-    );
+    assert_eq!(empty.http3_endpoint().unwrap().quic_tls().trust_anchors.as_deref(), Some(&[][..]));
 
-    let limited = Client::builder(Profile::find("firefox133").unwrap())
-        .key_shares_limit(1)
-        .build()
-        .unwrap();
+    let limited = Client::builder(Profile::find("firefox133").unwrap()).key_shares_limit(1).build().unwrap();
     assert_eq!(
-        limited
-            .prepared()
-            .emulation()
-            .tls_options
-            .as_ref()
-            .unwrap()
-            .key_shares
-            .as_ref()
-            .unwrap()
-            .len(),
+        limited.prepared().emulation().tls_options.as_ref().unwrap().key_shares.as_ref().unwrap().len(),
         1
     );
-    let quic_limited = Client::builder(Profile::find("firefox147").unwrap())
-        .key_shares_limit(1)
-        .build()
-        .unwrap();
-    assert_eq!(
-        quic_limited
-            .http3_endpoint()
-            .unwrap()
-            .quic_tls()
-            .key_shares
-            .len(),
-        1
-    );
+    let quic_limited = Client::builder(Profile::find("firefox147").unwrap()).key_shares_limit(1).build().unwrap();
+    assert_eq!(quic_limited.http3_endpoint().unwrap().quic_tls().key_shares.len(), 1);
 }
 
 #[tokio::test]
 async fn http3_tls_overrides_stay_on_the_quic_path() {
     let profile = Profile::find("chrome150").unwrap();
-    let tcp_curves = profile
-        .emulation()
-        .tls_options
-        .unwrap()
-        .curves_list
-        .unwrap();
+    let tcp_curves = profile.emulation().tls_options.unwrap().curves_list.unwrap();
     let client = Client::builder(profile)
         .sigalgs("ecdsa_secp256r1_sha256")
         .http3_curves("X25519")
@@ -307,36 +223,15 @@ async fn http3_tls_overrides_stay_on_the_quic_path() {
         .build()
         .unwrap();
     assert_eq!(
-        client
-            .prepared()
-            .emulation()
-            .tls_options
-            .as_ref()
-            .unwrap()
-            .curves_list
-            .as_deref(),
+        client.prepared().emulation().tls_options.as_ref().unwrap().curves_list.as_deref(),
         Some(tcp_curves.as_ref())
     );
     // A name list becomes raw codepoints, so ML-DSA can ride along.
     assert_eq!(
-        client
-            .prepared()
-            .emulation()
-            .tls_options
-            .as_ref()
-            .unwrap()
-            .sigalgs_raw
-            .as_deref(),
+        client.prepared().emulation().tls_options.as_ref().unwrap().sigalgs_raw.as_deref(),
         Some(&[0x0403u16][..])
     );
-    assert!(client
-        .prepared()
-        .emulation()
-        .tls_options
-        .as_ref()
-        .unwrap()
-        .extension_permutation
-        .is_none());
+    assert!(client.prepared().emulation().tls_options.as_ref().unwrap().extension_permutation.is_none());
 
     let endpoint = client.http3_endpoint().unwrap();
     let quic = endpoint.quic_tls();
@@ -344,32 +239,18 @@ async fn http3_tls_overrides_stay_on_the_quic_path() {
     // The caller asked for mldsa44 first; it now survives into the QUIC
     // ClientHello instead of being dropped.
     assert_eq!(quic.sigalgs, "mldsa44:rsa_pss_rsae_sha256");
-    assert_eq!(
-        quic.sigalgs_codes.as_deref(),
-        Some(&[0x0904u16, 0x0804][..])
-    );
+    assert_eq!(quic.sigalgs_codes.as_deref(), Some(&[0x0904u16, 0x0804][..]));
     assert_eq!(
         quic.extension_permutation,
-        vec![
-            ExtensionType::from(0u16),
-            ExtensionType::from(5u16),
-            ExtensionType::from(10u16),
-        ]
+        vec![ExtensionType::from(0u16), ExtensionType::from(5u16), ExtensionType::from(10u16),]
     );
-    assert_eq!(
-        endpoint.settings_for_send(),
-        &[H3Setting::Value(1, 9), H3Setting::Grease]
-    );
+    assert_eq!(endpoint.settings_for_send(), &[H3Setting::Value(1, 9), H3Setting::Grease]);
     assert_eq!(endpoint.transport_parameters(), "1:30000");
     assert!(!endpoint.transport_parameter_bytes().is_empty());
     assert_eq!(endpoint.connection_id_lengths().1, 3);
     assert!((8..=20).contains(&endpoint.connection_id_lengths().0));
     let headers = endpoint.assemble_headers("example.com", "/", None);
-    let pseudos: Vec<_> = headers
-        .iter()
-        .filter(|(name, _)| name.starts_with(':'))
-        .map(|(name, _)| name.as_str())
-        .collect();
+    let pseudos: Vec<_> = headers.iter().filter(|(name, _)| name.starts_with(':')).map(|(name, _)| name.as_str()).collect();
     assert_eq!(pseudos, [":method", ":path", ":authority", ":scheme"]);
 }
 
@@ -385,12 +266,7 @@ fn http2_overrides_keep_unset_fields() {
         .stream_exclusive(0)
         .build()
         .unwrap();
-    let http2 = client
-        .prepared()
-        .emulation()
-        .http2_options
-        .as_ref()
-        .unwrap();
+    let http2 = client.prepared().emulation().http2_options.as_ref().unwrap();
     assert_eq!(http2.header_table_size, Some(4096));
     assert_eq!(http2.initial_window_size, 1000);
     assert_eq!(http2.initial_conn_window_size, 999);
@@ -414,29 +290,11 @@ fn http2_overrides_keep_unset_fields() {
     assert_eq!(encoded[0] & 0x80, 0);
     assert_eq!(encoded[4], 255);
 
-    assert!(Client::builder(profile)
-        .build()
-        .unwrap()
-        .prepared()
-        .pseudo_order()
-        .is_none());
-    assert!(
-        expect_builder_error(Client::builder(profile).http2_pseudo_order("mpasd").build())
-            .is_builder()
-    );
-    assert!(
-        expect_builder_error(Client::builder(profile).stream_exclusive(2).build()).is_builder()
-    );
-    assert!(
-        expect_builder_error(Client::builder(profile).initial_packet_number(-2).build())
-            .is_builder()
-    );
-    assert!(expect_builder_error(
-        Client::builder(profile)
-            .initial_packet_number(2_147_483_648)
-            .build()
-    )
-    .is_builder());
+    assert!(Client::builder(profile).build().unwrap().prepared().pseudo_order().is_none());
+    assert!(expect_builder_error(Client::builder(profile).http2_pseudo_order("mpasd").build()).is_builder());
+    assert!(expect_builder_error(Client::builder(profile).stream_exclusive(2).build()).is_builder());
+    assert!(expect_builder_error(Client::builder(profile).initial_packet_number(-2).build()).is_builder());
+    assert!(expect_builder_error(Client::builder(profile).initial_packet_number(2_147_483_648).build()).is_builder());
 }
 
 fn store_cookies(client: &Client, version: wreq::Version) -> Vec<String> {
@@ -451,18 +309,13 @@ fn store_cookies(client: &Client, version: wreq::Version) -> Vec<String> {
     CookieStore::set_cookies(store, &mut values.into_iter(), &uri);
     match CookieStore::cookies(store, &uri, version) {
         Cookies::Compressed(value) => vec![value.to_str().unwrap().to_string()],
-        Cookies::Uncompressed(values) => values
-            .iter()
-            .map(|value| value.to_str().unwrap().to_string())
-            .collect(),
+        Cookies::Uncompressed(values) => values.iter().map(|value| value.to_str().unwrap().to_string()).collect(),
         Cookies::Empty => Vec::new(),
         _ => panic!("unexpected cookie serialization"),
     }
 }
 
-fn expect_builder_error(
-    result: Result<Client, rust_curl_impersonate::Error>,
-) -> rust_curl_impersonate::Error {
+fn expect_builder_error(result: Result<Client, rust_curl_impersonate::Error>) -> rust_curl_impersonate::Error {
     match result {
         Err(err) => err,
         Ok(_) => panic!("expected a builder error"),
@@ -481,12 +334,7 @@ async fn headers_cookies_boundaries_and_http3_selection() {
         .split_cookies(false)
         .build()
         .unwrap();
-    let names: Vec<_> = client
-        .prepared()
-        .regular_headers()
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect();
+    let names: Vec<_> = client.prepared().regular_headers().iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names[0], "x-added");
     assert_eq!(names[1], "user-agent");
     assert_eq!(client.prepared().extra_header("user-agent"), Some("Lab"));
@@ -495,47 +343,20 @@ async fn headers_cookies_boundaries_and_http3_selection() {
     let boundary = client.multipart().unwrap().boundary().to_string();
     assert!(boundary.starts_with("------geckoformboundary"));
 
-    let h1 = client
-        .request_cookies_for(
-            wreq::Method::GET,
-            "https://example.com",
-            "a=1; b=2",
-            CookieProtocol::Http1,
-        )
-        .build()
-        .unwrap();
-    let h1_cookies: Vec<_> = h1
-        .headers()
-        .get_all(wreq::header::COOKIE)
-        .iter()
-        .map(|value| value.to_str().unwrap().to_string())
-        .collect();
+    let h1 = client.request_cookies_for(wreq::Method::GET, "https://example.com", "a=1; b=2", CookieProtocol::Http1).build().unwrap();
+    let h1_cookies: Vec<_> = h1.headers().get_all(wreq::header::COOKIE).iter().map(|value| value.to_str().unwrap().to_string()).collect();
     assert_eq!(h1_cookies, ["a=1; b=2"]);
 
     let split = Client::new(profile).unwrap();
-    let h2 = split
-        .request_cookies(wreq::Method::GET, "https://example.com", "a=1; b=2")
-        .build()
-        .unwrap();
-    let h2_cookies: Vec<_> = h2
-        .headers()
-        .get_all(wreq::header::COOKIE)
-        .iter()
-        .map(|value| value.to_str().unwrap().to_string())
-        .collect();
+    let h2 = split.request_cookies(wreq::Method::GET, "https://example.com", "a=1; b=2").build().unwrap();
+    let h2_cookies: Vec<_> = h2.headers().get_all(wreq::header::COOKIE).iter().map(|value| value.to_str().unwrap().to_string()).collect();
     assert_eq!(h2_cookies, ["a=1", "b=2"]);
     assert_eq!(
         store_cookies(&split, wreq::Version::HTTP_2),
         vec!["a=1".to_string(), "b=2".to_string()]
     );
-    let merged = Client::builder(profile)
-        .split_cookies(false)
-        .build()
-        .unwrap();
-    assert_eq!(
-        store_cookies(&merged, wreq::Version::HTTP_2),
-        vec!["a=1; b=2".to_string()]
-    );
+    let merged = Client::builder(profile).split_cookies(false).build().unwrap();
+    assert_eq!(store_cookies(&merged, wreq::Version::HTTP_2), vec!["a=1; b=2".to_string()]);
     let endpoint = split.http3_endpoint().unwrap();
     let h3: Vec<_> = endpoint
         .assemble_headers("example.com", "/", Some("a=1; b=2"))
@@ -547,35 +368,21 @@ async fn headers_cookies_boundaries_and_http3_selection() {
 
     let chrome152 = client_named("chrome152");
     let negotiated = chrome152.headers_after_negotiation(true).unwrap();
-    assert!(negotiated
-        .iter()
-        .any(|(name, value)| name.eq_ignore_ascii_case("sec-fetch-mode") && value == "cors"));
+    assert!(negotiated.iter().any(|(name, value)| name.eq_ignore_ascii_case("sec-fetch-mode") && value == "cors"));
     let fallback = chrome152.headers_after_negotiation(false).unwrap();
-    assert!(fallback
-        .iter()
-        .any(|(name, value)| name.eq_ignore_ascii_case("sec-fetch-mode") && value == "navigate"));
+    assert!(fallback.iter().any(|(name, value)| name.eq_ignore_ascii_case("sec-fetch-mode") && value == "navigate"));
     assert!(chrome152
         .prepared()
         .regular_headers()
         .iter()
-        .any(|(name, value)| {
-            name.eq_ignore_ascii_case("sec-fetch-mode") && value == "navigate"
-        }));
+        .any(|(name, value)| { name.eq_ignore_ascii_case("sec-fetch-mode") && value == "navigate" }));
     let ios = client_named("safari270_ios");
     let ios_fallback = ios.headers_after_negotiation(false).unwrap();
-    assert!(ios_fallback.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("sec-fetch-mode") && value == "navigate"
-    }));
-    assert!(ios_fallback
-        .iter()
-        .any(|(name, value)| name.eq_ignore_ascii_case("priority") && value == "u=0, i"));
+    assert!(ios_fallback.iter().any(|(name, value)| { name.eq_ignore_ascii_case("sec-fetch-mode") && value == "navigate" }));
+    assert!(ios_fallback.iter().any(|(name, value)| name.eq_ignore_ascii_case("priority") && value == "u=0, i"));
     let ios_http3 = ios.headers_after_negotiation(true).unwrap();
-    assert!(ios_http3
-        .iter()
-        .all(|(name, _)| !name.eq_ignore_ascii_case("sec-fetch-mode")));
-    assert!(ios_http3
-        .iter()
-        .any(|(name, value)| name.eq_ignore_ascii_case("priority") && value == "u=3"));
+    assert!(ios_http3.iter().all(|(name, _)| !name.eq_ignore_ascii_case("sec-fetch-mode")));
+    assert!(ios_http3.iter().any(|(name, value)| name.eq_ignore_ascii_case("priority") && value == "u=3"));
     assert!(chrome152
         .http3_endpoint()
         .unwrap()
@@ -587,19 +394,12 @@ async fn headers_cookies_boundaries_and_http3_selection() {
     assert!(firefox.prepared().http3().is_none());
     assert!(firefox.http3_endpoint().is_err());
     assert!(firefox.headers_after_negotiation(true).is_err());
-    assert!(firefox
-        .headers_after_negotiation(false)
-        .unwrap()
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case("user-agent")));
+    assert!(firefox.headers_after_negotiation(false).unwrap().iter().any(|(name, _)| name.eq_ignore_ascii_case("user-agent")));
     assert!(profile::http3("firefox154").is_none());
     assert!(profile::http3("firefox155").is_none());
 
-    let replaced = Client::builder(Profile::find("chrome152").unwrap())
-        .http3_header("x-h3", "1")
-        .http3_header_order("x-h3")
-        .build()
-        .unwrap();
+    let replaced =
+        Client::builder(Profile::find("chrome152").unwrap()).http3_header("x-h3", "1").http3_header_order("x-h3").build().unwrap();
     let fields = replaced.headers_after_negotiation(true).unwrap();
     assert_eq!(fields, vec![("x-h3".to_string(), "1".to_string())]);
     assert_eq!(
@@ -631,8 +431,7 @@ fn impersonate_register_and_websocket_overrides() {
     assert_eq!(from_env.profile().target(), "firefox133");
     assert!(from_env.prepared().regular_headers().is_empty());
 
-    let registered =
-        Profile::register("lab-browser-240", Profile::find("chrome150").unwrap()).unwrap();
+    let registered = Profile::register("lab-browser-240", Profile::find("chrome150").unwrap()).unwrap();
     assert_eq!(registered.target(), "chrome150");
     assert_eq!(registered.name(), "lab-browser-240");
     assert_eq!(TARGETS.len(), 48);
@@ -640,11 +439,7 @@ fn impersonate_register_and_websocket_overrides() {
     let client = Client::new(Profile::find("lab-browser-240").unwrap()).unwrap();
     assert_eq!(client.prepared().name(), "lab-browser-240");
     assert_eq!(client.profile().target(), "chrome150");
-    assert!(client
-        .prepared()
-        .cipher_list()
-        .unwrap()
-        .contains("TLS_AES_128_GCM_SHA256"));
+    assert!(client.prepared().cipher_list().unwrap().contains("TLS_AES_128_GCM_SHA256"));
 
     let profile = Profile::find("chrome150").unwrap();
     let ws = Client::builder(profile)
@@ -654,46 +449,17 @@ fn impersonate_register_and_websocket_overrides() {
         .ws_cert_compression("zlib")
         .build()
         .unwrap();
-    assert!(
-        ws.prepared()
-            .emulation()
-            .tls_options
-            .as_ref()
-            .unwrap()
-            .session_ticket
-    );
-    let ws_tls = ws
-        .prepared()
-        .websocket_emulation()
-        .unwrap()
-        .tls_options
-        .as_ref()
-        .unwrap();
+    assert!(ws.prepared().emulation().tls_options.as_ref().unwrap().session_ticket);
+    let ws_tls = ws.prepared().websocket_emulation().unwrap().tls_options.as_ref().unwrap();
     assert!(!ws_tls.session_ticket);
     assert_eq!(
-        ws_tls
-            .certificate_compressors
-            .as_ref()
-            .unwrap()
-            .iter()
-            .map(|compressor| compressor.algorithm())
-            .collect::<Vec<_>>(),
+        ws_tls.certificate_compressors.as_ref().unwrap().iter().map(|compressor| compressor.algorithm()).collect::<Vec<_>>(),
         vec![CertificateCompressionAlgorithm::ZLIB]
     );
-    let names: Vec<_> = ws
-        .prepared()
-        .websocket_emulation()
-        .unwrap()
-        .headers
-        .keys()
-        .map(|name| name.as_str().to_string())
-        .collect();
+    let names: Vec<_> = ws.prepared().websocket_emulation().unwrap().headers.keys().map(|name| name.as_str().to_string()).collect();
     assert_eq!(names, ["x-ws"]);
     let upgrade = ws.websocket_deflate("wss://example.com");
-    assert_eq!(
-        upgrade.extensions(),
-        "permessage-deflate; client_max_window_bits"
-    );
+    assert_eq!(upgrade.extensions(), "permessage-deflate; client_max_window_bits");
     assert_eq!(upgrade.headers(), [("x-ws".to_string(), "1".to_string())]);
 
     let mut codec = upgrade.accepted_codec();
@@ -721,42 +487,25 @@ fn impersonate_register_and_websocket_overrides() {
 fn delegated_dns_and_credential_isolation() {
     let profile = Profile::find("chrome150").unwrap();
     for scheme in ["http", "https", "socks4a", "socks5h"] {
-        let delegated = Client::builder(profile)
-            .proxy_url(&format!("{scheme}://127.0.0.1:9"))
-            .unwrap()
-            .build()
-            .unwrap();
+        let delegated = Client::builder(profile).proxy_url(&format!("{scheme}://127.0.0.1:9")).unwrap().build().unwrap();
         let addrs = delegated.lookup_origin("localhost");
         assert!(addrs.is_empty(), "{scheme} resolved the origin: {addrs:?}");
         assert!(
-            !delegated
-                .direct_queries()
-                .iter()
-                .any(|name| name == "localhost"),
+            !delegated.direct_queries().iter().any(|name| name == "localhost"),
             "{scheme} still asked the system resolver: {:?}",
             delegated.direct_queries()
         );
     }
 
-    let local = Client::builder(profile)
-        .proxy_url("socks5://127.0.0.1:9")
-        .unwrap()
-        .build()
-        .unwrap();
+    let local = Client::builder(profile).proxy_url("socks5://127.0.0.1:9").unwrap().build().unwrap();
     let addrs = local.lookup_origin("localhost");
     assert!(
         addrs.iter().any(|addr| addr.ip().is_loopback()),
         "local SOCKS did not resolve localhost: {addrs:?}"
     );
-    assert!(local
-        .direct_queries()
-        .iter()
-        .any(|name| name == "localhost"));
+    assert!(local.direct_queries().iter().any(|name| name == "localhost"));
 
-    let isolated = Client::builder(profile)
-        .proxy_credential_no_reuse(true)
-        .build()
-        .unwrap();
+    let isolated = Client::builder(profile).proxy_credential_no_reuse(true).build().unwrap();
     isolated.proxy_credentials("ann", "one");
     let generation = isolated.session_generation();
     assert!(isolated.session_accepts(generation));
@@ -789,51 +538,29 @@ async fn delegated_proxy_hostname_is_resolved_and_the_origin_is_not() {
                         break;
                     }
                 }
-                let _ = socket
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
-                    )
-                    .await;
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK").await;
             });
         }
     });
 
     let profile = Profile::find("chrome150").unwrap();
-    let client = Client::builder(profile)
-        .proxy_url(&format!("http://localhost:{port}"))
-        .unwrap()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .unwrap();
-    let response = client
-        .get("http://example.com/")
-        .send()
-        .await
-        .expect("proxy connection");
+    let client =
+        Client::builder(profile).proxy_url(&format!("http://localhost:{port}")).unwrap().timeout(Duration::from_secs(2)).build().unwrap();
+    let response = client.get("http://example.com/").send().await.expect("proxy connection");
     assert!(response.status().is_success());
     let queries = client.direct_queries();
     assert!(
-        queries
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case("localhost")),
+        queries.iter().any(|name| name.eq_ignore_ascii_case("localhost")),
         "proxy host was not resolved: {queries:?}"
     );
     assert!(
-        !queries
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case("example.com")),
+        !queries.iter().any(|name| name.eq_ignore_ascii_case("example.com")),
         "origin was resolved while connecting: {queries:?}"
     );
     let origin = client.lookup_origin("example.com");
+    assert!(origin.is_empty(), "delegated origin lookup returned {origin:?}");
     assert!(
-        origin.is_empty(),
-        "delegated origin lookup returned {origin:?}"
-    );
-    assert!(
-        !client
-            .direct_queries()
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case("example.com")),
+        !client.direct_queries().iter().any(|name| name.eq_ignore_ascii_case("example.com")),
         "origin lookup called the system resolver: {:?}",
         client.direct_queries()
     );
@@ -870,8 +597,7 @@ async fn redirects_and_cookie_changes_use_the_installed_policy() {
                     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: id=1; Path=/\r\nSet-Cookie: gone=; Max-Age=0; Path=/\r\nConnection: close\r\n\r\nOK"
                         .to_string()
                 } else {
-                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
-                        .to_string()
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".to_string()
                 };
                 let _ = socket.write_all(body.as_bytes()).await;
             });
@@ -879,43 +605,26 @@ async fn redirects_and_cookie_changes_use_the_installed_policy() {
     });
 
     let profile = Profile::find("chrome150").unwrap();
-    let safe = Client::builder(profile)
-        .follow_safe(true)
-        .timeout(Duration::from_secs(2))
-        .build()
-        .unwrap();
+    let safe = Client::builder(profile).follow_safe(true).timeout(Duration::from_secs(2)).build().unwrap();
     let initial = safe.get(format!("http://127.0.0.1:{port}/ok")).send().await;
     assert!(initial.unwrap().status().is_success());
     let blocked = safe.get(format!("http://127.0.0.1:{port}/go")).send().await;
     assert!(blocked.is_err());
     let history = safe.redirect_history();
     assert!(
-        history
-            .iter()
-            .any(|line| line.starts_with("302\t") && line.contains("/go")),
+        history.iter().any(|line| line.starts_with("302\t") && line.contains("/go")),
         "{history:?}"
     );
 
-    let cookies = Client::builder(profile)
-        .timeout(Duration::from_secs(2))
-        .build()
-        .unwrap();
-    cookies
-        .get(format!("http://127.0.0.1:{port}/set"))
-        .send()
-        .await
-        .unwrap();
+    let cookies = Client::builder(profile).timeout(Duration::from_secs(2)).build().unwrap();
+    cookies.get(format!("http://127.0.0.1:{port}/set")).send().await.unwrap();
     let changes = cookies.cookie_changes();
     assert!(
-        changes
-            .iter()
-            .any(|line| line.starts_with("SET\t") && line.contains("id\t1")),
+        changes.iter().any(|line| line.starts_with("SET\t") && line.contains("id\t1")),
         "{changes:?}"
     );
     assert!(
-        changes
-            .iter()
-            .any(|line| line.starts_with("DELETE\t") && line.contains("gone")),
+        changes.iter().any(|line| line.starts_with("DELETE\t") && line.contains("gone")),
         "{changes:?}"
     );
 }
@@ -931,83 +640,35 @@ async fn caller_supplied_chrome_reaches_the_handshake() {
     let exposed_tls = exposed.tls_options.as_ref().unwrap();
     let exposed_http2 = exposed.http2_options.as_ref().unwrap();
     let chrome150_cipher = chrome150.prepared().cipher_list().unwrap().to_string();
-    assert_eq!(
-        chrome150_cipher.as_str(),
-        exposed_tls.cipher_list.as_deref().unwrap()
-    );
+    assert_eq!(chrome150_cipher.as_str(), exposed_tls.cipher_list.as_deref().unwrap());
     let chrome150_table = exposed_http2.header_table_size;
     assert_eq!(
-        chrome150
-            .prepared()
-            .emulation()
-            .http2_options
-            .as_ref()
-            .unwrap()
-            .header_table_size,
+        chrome150.prepared().emulation().http2_options.as_ref().unwrap().header_table_size,
         chrome150_table
     );
-    let chrome150_ua = exposed
-        .headers
-        .get("user-agent")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(
-        chrome150.prepared().extra_header("user-agent"),
-        Some(chrome150_ua.as_str())
-    );
-    assert!(
-        chrome150
-            .prepared()
-            .emulation()
-            .tls_options
-            .as_ref()
-            .unwrap()
-            .enable_ocsp_stapling
-    );
+    let chrome150_ua = exposed.headers.get("user-agent").unwrap().to_str().unwrap().to_string();
+    assert_eq!(chrome150.prepared().extra_header("user-agent"), Some(chrome150_ua.as_str()));
+    assert!(chrome150.prepared().emulation().tls_options.as_ref().unwrap().enable_ocsp_stapling);
     let chrome150_h3 = chrome150.http3_endpoint().unwrap();
-    assert!(
-        chrome150_h3.quic_tls().status_request,
-        "chrome150 QUIC leaves OCSP stapling on"
-    );
-    assert_eq!(
-        chrome150_h3.quic_tls().curves,
-        chrome150.prepared().http3().unwrap().curves
-    );
-    assert_eq!(
-        chrome150_h3.profile().settings,
-        chrome150.prepared().http3().unwrap().settings
-    );
+    assert!(chrome150_h3.quic_tls().status_request, "chrome150 QUIC leaves OCSP stapling on");
+    assert_eq!(chrome150_h3.quic_tls().curves, chrome150.prepared().http3().unwrap().curves);
+    assert_eq!(chrome150_h3.profile().settings, chrome150.prepared().http3().unwrap().settings);
 
     // The vendored BoringSSL carries Chromium's codepoints through, so putting
     // the three ML-DSA names around the preset list must install exactly that
     // list - ML-DSA included. A list made only of names is expressed as raw
     // code points, which is how BoringSSL accepts them.
-    let preset_sigalgs = exposed_tls
-        .sigalgs_list
-        .as_deref()
-        .or_else(|| exposed_tls.sigalgs_raw.as_deref().map(|_| "preset"))
-        .unwrap()
-        .to_string();
+    let preset_sigalgs =
+        exposed_tls.sigalgs_list.as_deref().or_else(|| exposed_tls.sigalgs_raw.as_deref().map(|_| "preset")).unwrap().to_string();
     let resigned = if sigalgs_installable("mldsa44:ecdsa_secp256r1_sha256") {
         let with_mldsa = format!("mldsa44:{preset_sigalgs}:mldsa65:mldsa87");
-        Client::builder(Profile::find("chrome150").unwrap())
-            .sigalgs(&with_mldsa)
-            .build()
-            .unwrap()
+        Client::builder(Profile::find("chrome150").unwrap()).sigalgs(&with_mldsa).build().unwrap()
     } else {
-        Client::builder(Profile::find("chrome150").unwrap())
-            .sigalgs(&preset_sigalgs)
-            .build()
-            .unwrap()
+        Client::builder(Profile::find("chrome150").unwrap()).sigalgs(&preset_sigalgs).build().unwrap()
     };
     let installed_emulation = resigned.prepared().emulation();
     let installed_tls = installed_emulation.tls_options.as_ref().unwrap();
-    let codes = installed_tls
-        .sigalgs_raw
-        .as_deref()
-        .expect("the list is installed as code points");
+    let codes = installed_tls.sigalgs_raw.as_deref().expect("the list is installed as code points");
     if sigalgs_installable("mldsa44:ecdsa_secp256r1_sha256") {
         for code in [0x0904u16, 0x0905, 0x0906] {
             assert!(codes.contains(&code), "ML-DSA {code:#x} was not installed");
@@ -1015,34 +676,21 @@ async fn caller_supplied_chrome_reaches_the_handshake() {
     } else {
         assert!(!codes.contains(&0x0904u16), "stock BoringSSL drops ML-DSA");
     }
-    assert_eq!(
-        resigned.prepared().cipher_list(),
-        Some(chrome150_cipher.as_str())
-    );
+    assert_eq!(resigned.prepared().cipher_list(), Some(chrome150_cipher.as_str()));
 
     let h3_sigalgs = chrome150_h3.quic_tls().sigalgs.clone();
     let h3_with = format!("mldsa44:{h3_sigalgs}:mldsa65:mldsa87");
-    let h3_resigned = Client::builder(Profile::find("chrome150").unwrap())
-        .http3_sigalgs(&h3_with)
-        .build()
-        .unwrap();
+    let h3_resigned = Client::builder(Profile::find("chrome150").unwrap()).http3_sigalgs(&h3_with).build().unwrap();
     let h3_endpoint = h3_resigned.http3_endpoint().unwrap();
     // Same rule on QUIC: the ML-DSA codepoints survive.
     for code in [0x0904u16, 0x0905, 0x0906] {
         assert!(
-            h3_endpoint
-                .quic_tls()
-                .sigalgs_codes
-                .as_deref()
-                .is_some_and(|codes| codes.contains(&code)),
+            h3_endpoint.quic_tls().sigalgs_codes.as_deref().is_some_and(|codes| codes.contains(&code)),
             "ML-DSA {code:#x} was not installed on QUIC"
         );
     }
     assert!(h3_endpoint.quic_tls().status_request);
-    assert_eq!(
-        h3_resigned.prepared().cipher_list(),
-        Some(chrome150_cipher.as_str())
-    );
+    assert_eq!(h3_resigned.prepared().cipher_list(), Some(chrome150_cipher.as_str()));
 
     let chrome150_headers = before[0].1.clone();
     assert!(
@@ -1050,9 +698,7 @@ async fn caller_supplied_chrome_reaches_the_handshake() {
         "chrome150 cipher list is a captured preset, not a single suite"
     );
     assert!(
-        chrome150_headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("user-agent") && value == &chrome150_ua
-        }),
+        chrome150_headers.iter().any(|(name, value)| { name.eq_ignore_ascii_case("user-agent") && value == &chrome150_ua }),
         "chrome150 header table is the captured preset"
     );
 
@@ -1087,12 +733,7 @@ async fn caller_supplied_chrome_reaches_the_handshake() {
 
     let client = Client::new(Profile::find("lab-chrome-next").unwrap()).unwrap();
     let tls = client.prepared().emulation().tls_options.as_ref().unwrap();
-    let http2 = client
-        .prepared()
-        .emulation()
-        .http2_options
-        .as_ref()
-        .unwrap();
+    let http2 = client.prepared().emulation().http2_options.as_ref().unwrap();
     assert_eq!(tls.cipher_list.as_deref(), Some(supplied_cipher));
     assert_ne!(tls.cipher_list.as_deref(), Some(chrome150_cipher.as_str()));
     assert_ne!(http2.header_table_size, chrome150_table);
@@ -1123,56 +764,29 @@ async fn caller_supplied_chrome_reaches_the_handshake() {
         client.prepared().regular_headers(),
         [("x-lab-future".to_string(), "next".to_string())]
     );
-    assert!(chrome150_headers
-        .iter()
-        .all(|(name, value)| { !(name.eq_ignore_ascii_case("x-lab-future") && value == "next") }));
+    assert!(chrome150_headers.iter().all(|(name, value)| { !(name.eq_ignore_ascii_case("x-lab-future") && value == "next") }));
     assert!(client.prepared().http3().is_none());
     assert!(client.http3_endpoint().is_err());
 
     let again = Client::new(Profile::find("lab-chrome-next").unwrap()).unwrap();
     assert_eq!(again.prepared().cipher_list(), Some(supplied_cipher));
     assert_eq!(
-        again
-            .prepared()
-            .emulation()
-            .http2_options
-            .as_ref()
-            .unwrap()
-            .header_table_size,
+        again.prepared().emulation().http2_options.as_ref().unwrap().header_table_size,
         Some(8192)
     );
     assert_eq!(again.prepared().extra_header("x-lab-future"), Some("next"));
 
-    let overridden = Client::builder(Profile::find("lab-chrome-next").unwrap())
-        .http2_settings("1:2048")
-        .build()
-        .unwrap();
+    let overridden = Client::builder(Profile::find("lab-chrome-next").unwrap()).http2_settings("1:2048").build().unwrap();
     assert_eq!(
-        overridden
-            .prepared()
-            .emulation()
-            .http2_options
-            .as_ref()
-            .unwrap()
-            .header_table_size,
+        overridden.prepared().emulation().http2_options.as_ref().unwrap().header_table_size,
         Some(2048)
     );
     assert_eq!(overridden.prepared().cipher_list(), Some(supplied_cipher));
     assert_eq!(
-        overridden
-            .prepared()
-            .emulation()
-            .tls_options
-            .as_ref()
-            .unwrap()
-            .sigalgs_raw
-            .as_deref(),
+        overridden.prepared().emulation().tls_options.as_ref().unwrap().sigalgs_raw.as_deref(),
         Some(installed_codes)
     );
-    assert_eq!(
-        overridden.prepared().extra_header("x-lab-future"),
-        Some("next")
-    );
+    assert_eq!(overridden.prepared().extra_header("x-lab-future"), Some("next"));
     assert!(overridden.prepared().pseudo_order().is_none());
     assert!(overridden.prepared().http3().is_none());
 
@@ -1190,30 +804,17 @@ async fn caller_supplied_chrome_reaches_the_handshake() {
     assert_eq!(endpoint.quic_tls().ciphers, supplied_cipher);
     assert_ne!(endpoint.quic_tls().ciphers, chrome150_cipher);
     assert!(endpoint.quic_tls().sigalgs.is_empty());
-    assert_eq!(
-        endpoint.settings_for_send(),
-        &[H3Setting::Value(1, 111), H3Setting::Value(6, 222)]
-    );
+    assert_eq!(endpoint.settings_for_send(), &[H3Setting::Value(1, 111), H3Setting::Value(6, 222)]);
     assert_eq!(endpoint.initial_packet_number(), Some(17));
     assert_eq!(endpoint.profile().transport_parameters, "");
     assert_eq!(endpoint.profile().pseudo_order, "");
     assert!(endpoint.profile().headers.is_empty());
     let fields = endpoint.assemble_headers("example.com", "/", None);
-    assert!(
-        fields.is_empty(),
-        "unset pseudo-order and headers stay unset: {fields:?}"
-    );
-    let pairs: Vec<(&str, &str)> = fields
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
+    assert!(fields.is_empty(), "unset pseudo-order and headers stay unset: {fields:?}");
+    let pairs: Vec<(&str, &str)> = fields.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
     let frame = rust_curl_impersonate::quic::h3::headers_frame(&pairs);
     assert!(!frame.is_empty(), "HEADERS frame");
-    assert!(
-        frame.len() < 6,
-        "empty header block is shorter than 6 bytes, got {}",
-        frame.len()
-    );
+    assert!(frame.len() < 6, "empty header block is shorter than 6 bytes, got {}", frame.len());
     assert!(endpoint.profile().cid_profile.is_none());
     assert!(endpoint.profile().extension_permutation.is_empty());
     assert!(
@@ -1232,20 +833,9 @@ async fn caller_supplied_chrome_reaches_the_handshake() {
     let ocsp_client = Client::new(Profile::find(ocsp_off.name()).unwrap()).unwrap();
     let ocsp_endpoint = ocsp_client.http3_endpoint().unwrap();
     assert!(!ocsp_endpoint.quic_tls().status_request);
-    assert!(
-        !ocsp_client
-            .prepared()
-            .emulation()
-            .tls_options
-            .as_ref()
-            .unwrap()
-            .enable_ocsp_stapling
-    );
+    assert!(!ocsp_client.prepared().emulation().tls_options.as_ref().unwrap().enable_ocsp_stapling);
     assert_eq!(ocsp_endpoint.quic_tls().curves, "X25519");
-    assert_eq!(
-        ocsp_endpoint.settings_for_send(),
-        endpoint.settings_for_send()
-    );
+    assert_eq!(ocsp_endpoint.settings_for_send(), endpoint.settings_for_send());
     assert_eq!(ocsp_endpoint.initial_packet_number(), Some(17));
 
     assert!(chrome150_h3.quic_tls().status_request);
@@ -1273,12 +863,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// Stock BoringSSL rejects them; scripts/boringssl/chrome4832.patch makes them
 /// pass through. Probing keeps the test suite meaningful under both builds.
 fn sigalgs_installable(list: &str) -> bool {
-    rust_curl_impersonate::Client::builder(
-        rust_curl_impersonate::Profile::find("chrome150").unwrap(),
-    )
-    .sigalgs(list)
-    .build()
-    .is_ok()
+    rust_curl_impersonate::Client::builder(rust_curl_impersonate::Profile::find("chrome150").unwrap()).sigalgs(list).build().is_ok()
 }
 
 #[test]
@@ -1290,15 +875,7 @@ fn http1_only_override_narrows_the_offered_alpn() {
     let profile = Profile::find("chrome150").unwrap();
     let client = Client::builder(profile).http1_only(true).build().unwrap();
     assert!(client.prepared().http1_only());
-    let alpn = client
-        .prepared()
-        .emulation()
-        .tls_options
-        .as_ref()
-        .unwrap()
-        .alpn_protocols
-        .clone()
-        .expect("chrome150 offers ALPN");
+    let alpn = client.prepared().emulation().tls_options.as_ref().unwrap().alpn_protocols.clone().expect("chrome150 offers ALPN");
     assert_eq!(
         alpn.as_ref(),
         &[wreq::tls::AlpnProtocol::HTTP1][..],
@@ -1309,14 +886,7 @@ fn http1_only_override_narrows_the_offered_alpn() {
     let no_alpn = Profile::find("node22_https").unwrap();
     let client = Client::builder(no_alpn).http1_only(true).build().unwrap();
     assert_eq!(
-        client
-            .prepared()
-            .emulation()
-            .tls_options
-            .as_ref()
-            .unwrap()
-            .alpn_protocols
-            .as_deref(),
+        client.prepared().emulation().tls_options.as_ref().unwrap().alpn_protocols.as_deref(),
         Some(&[][..]),
         "an empty list must not gain an entry"
     );

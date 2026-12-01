@@ -8,6 +8,7 @@ are emitted as Http3Profile values consumed by the QUIC transport.
 """
 
 import re
+import subprocess
 import sys
 
 H2 = {
@@ -452,6 +453,10 @@ use wreq::tls::{{AlpsProtocol, ExtensionType, KeyShare, TlsOptions, TlsVersion}}
 use wreq::{{header, Emulation}};
 
 use super::compress::{{BrotliCompressor, ZlibCompressor, ZstdCompressor}};
+# `H3Setting` and `Http3Profile` live in `profile/shared.rs`, below both this
+# table and the modules that read it. Importing them here keeps the generated
+# file from owning types its consumers also need.
+use super::shared::{{H3Setting, Http3Profile}};
 
 /// Every browser target recorded in curl-impersonate's `lib/impersonate.c`.
 pub const TARGETS: &[&str] = &[
@@ -474,70 +479,6 @@ pub fn deviation(target: &str) -> Option<&'static str> {{
     }})
 }}
 
-/// One HTTP/3 SETTINGS entry, in the order curl-impersonate sends it.
-///
-/// `Grease` stands for the literal `GREASE` token, which curl-impersonate turns
-/// into a random setting id of the form `0x1f * N + 0x21` with a random value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum H3Setting {{
-    /// A setting with a fixed id and value.
-    Value(u64, u64),
-    /// A GREASE setting whose id and value are chosen per connection.
-    Grease,
-}}
-
-/// The QUIC-only settings of one browser preset.
-///
-/// curl-impersonate keeps these separate from the TLS and HTTP/2 settings and
-/// applies them only after HTTP/3 is negotiated. An empty `key_shares` or
-/// `cert_compression` means the preset sets no limit or no compression.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Http3Profile {{
-    /// TLS GREASE, matching the preset's `tls_grease`.
-    pub grease: bool,
-    /// Signed certificate timestamps extension.
-    pub signed_cert_timestamps: bool,
-    /// TLS session ticket extension.
-    pub session_ticket: bool,
-    /// Key exchange groups for the QUIC ClientHello.
-    pub curves: &'static str,
-    /// Signature algorithms for the QUIC ClientHello, with ML-DSA names removed.
-    pub sigalgs: &'static str,
-    /// Cipher list, shared with the TLS preset.
-    pub ciphers: &'static str,
-    /// BoringSSL's permuted-extension behavior.
-    pub permute_extensions: bool,
-    /// ECH grease extension.
-    pub ech_grease: bool,
-    /// Use the new ALPS codepoint.
-    pub new_alps: bool,
-    /// Delegated credentials signature algorithms, when the preset sets them.
-    pub delegated_credentials: Option<&'static str>,
-    /// Record size limit. `Some(0)` means the extension is not sent.
-    pub record_size_limit: Option<u16>,
-    /// ClientHello extension order for the QUIC handshake.
-    pub extension_permutation: &'static [ExtensionType],
-    /// Key shares, truncated to the preset's `tls_key_shares_limit`.
-    pub key_shares: &'static [KeyShare],
-    /// Certificate compression algorithms, in preset order.
-    pub cert_compression: &'static [&'static str],
-    /// HTTP/3 SETTINGS, in preset order.
-    pub settings: &'static [H3Setting],
-    /// QUIC transport parameters in curl-impersonate's `id:value` syntax.
-    pub transport_parameters: &'static str,
-    /// Connection id length profile, `webkit` or `firefox`.
-    pub cid_profile: Option<&'static str>,
-    /// Initial packet number. `-1` is Neqo's biased random range 1..=1024.
-    pub initial_packet_number: Option<i64>,
-    /// HTTP/3 pseudo-header order, letters `m`, `a`, `s`, `p`.
-    pub pseudo_order: &'static str,
-    /// HTTP/3 header order. `None` keeps the preset's HTTP header order.
-    pub header_order: Option<&'static str>,
-    /// HTTP/3 request headers. The preset's own `http3_headers` when set, else
-    /// the default headers.
-    pub headers: &'static [(&'static str, &'static str)],
-}}
-
 /// The HTTP/3 settings of a preset, when it carries any.
 pub fn http3(target: &str) -> Option<Http3Profile> {{
     match target {{
@@ -548,6 +489,22 @@ pub fn http3(target: &str) -> Option<Http3Profile> {{
 
 {chr(10).join(parts)}
 {chr(10).join(http3_parts)}"""
+    # Emit text the formatter would produce, so `rustfmt --check` in CI stays
+    # green after a regeneration instead of failing on the whole file. The
+    # formatter is the single source of layout; this script owns only content.
+    try:
+        result = subprocess.run(
+            ["rustfmt", "--edition", "2021"],
+            input=text, capture_output=True, text=True, check=False,
+        )
+        if result.returncode == 0:
+            text = result.stdout
+        else:
+            # A machine without rustfmt still gets the file; the CI check
+            # reports the drift rather than the generator hiding it.
+            print("warning: rustfmt not available; output is unformatted", file=sys.stderr)
+    except OSError:
+        print("warning: rustfmt not available; output is unformatted", file=sys.stderr)
     sys.stdout.write(text)
 
 

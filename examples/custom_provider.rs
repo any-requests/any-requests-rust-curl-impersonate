@@ -20,9 +20,7 @@
 
 use std::time::Duration;
 
-use rust_curl_impersonate::fingerprint::provider::{
-    register_provider, FingerprintProvider, PRIORITY_USER,
-};
+use rust_curl_impersonate::fingerprint::provider::{register_provider, FingerprintProvider, PRIORITY_USER};
 use rust_curl_impersonate::fingerprint::Fingerprint;
 
 /// A provider that fetches records from a service speaking a private protocol.
@@ -66,9 +64,7 @@ impl FingerprintProvider for CustomProvider {
             client: "Custom protocol client".to_string(),
             version: "1.0".to_string(),
             tls: rust_curl_impersonate::fingerprint::TlsFingerprint {
-                ciphers: Some(
-                    "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:TLS_AES_128_GCM_SHA256".to_string(),
-                ),
+                ciphers: Some("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:TLS_AES_128_GCM_SHA256".to_string()),
                 curves: Some("X25519:P-256".to_string()),
                 alpn: Some(vec!["h2".to_string(), "http/1.1".to_string()]),
                 ..Default::default()
@@ -96,23 +92,16 @@ fn main() -> Result<(), String> {
     })?;
 
     // The names it supplied resolve through the normal path.
-    let profile = rust_curl_impersonate::Profile::find("custom_hello")
-        .expect("a custom provider's record resolves");
+    let profile = rust_curl_impersonate::Profile::find("custom_hello").expect("a custom provider's record resolves");
     println!(
         "custom_hello -> target {}, family {}, tls ciphers {:?}",
         profile.target(),
         profile.family(),
-        profile
-            .emulation()
-            .tls_options
-            .unwrap()
-            .cipher_list
-            .as_deref()
+        profile.emulation().tls_options.unwrap().cipher_list.as_deref()
     );
 
     // The alias resolves to the same wire settings.
-    let compact = rust_curl_impersonate::Profile::find("custom_hello_compact")
-        .expect("the alias record resolves");
+    let compact = rust_curl_impersonate::Profile::find("custom_hello_compact").expect("the alias record resolves");
     assert_eq!(compact.target(), "custom_hello");
 
     // Refresh calls `load` again; the same provider object is reused.
@@ -124,9 +113,7 @@ fn main() -> Result<(), String> {
 
     println!(
         "provider registered: {}",
-        rust_curl_impersonate::fingerprint::providers()
-            .iter()
-            .any(|info| info.id == "custom-server")
+        rust_curl_impersonate::fingerprint::providers().iter().any(|info| info.id == "custom-server")
     );
     Ok(())
 }

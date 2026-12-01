@@ -7,7 +7,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::profile::H3Setting;
+use crate::profile::shared::H3Setting;
 
 /// `name` or `name:yes` / `name:no`. `yes` installs the preset's base headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,25 +35,16 @@ pub fn parse_impersonate(spec: &str) -> Result<ImpersonateSpec, String> {
 
 /// An explicit target wins. The environment value is used only when the caller
 /// did not choose one.
-pub fn select_impersonate<'a>(
-    explicit: Option<&'a str>,
-    environment: Option<&'a str>,
-) -> Option<&'a str> {
+pub fn select_impersonate<'a>(explicit: Option<&'a str>, environment: Option<&'a str>) -> Option<&'a str> {
     explicit.or(environment)
 }
 
 /// Replace a matching default, drop it when the caller value is empty, and
 /// keep every other default. New names are appended.
-pub fn merge_headers(
-    defaults: &[(String, String)],
-    caller: &[(String, String)],
-) -> Vec<(String, String)> {
+pub fn merge_headers(defaults: &[(String, String)], caller: &[(String, String)]) -> Vec<(String, String)> {
     let mut out = defaults.to_vec();
     for (name, value) in caller {
-        if let Some(index) = out
-            .iter()
-            .position(|(existing, _)| existing.eq_ignore_ascii_case(name))
-        {
+        if let Some(index) = out.iter().position(|(existing, _)| existing.eq_ignore_ascii_case(name)) {
             if value.is_empty() {
                 out.remove(index);
             } else {
@@ -69,30 +60,17 @@ pub fn merge_headers(
 /// `order` is a comma-separated header list. Named headers move to the front.
 /// Headers the order does not mention keep their relative order after that.
 pub fn order_headers(headers: &[(String, String)], order: &str) -> Vec<(String, String)> {
-    let wanted: Vec<&str> = order
-        .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .collect();
+    let wanted: Vec<&str> = order.split(',').map(str::trim).filter(|part| !part.is_empty()).collect();
     let mut out = Vec::with_capacity(headers.len());
     for name in wanted {
-        if let Some(header) = headers
-            .iter()
-            .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
-        {
-            if !out
-                .iter()
-                .any(|(existing, _): &(String, String)| existing.eq_ignore_ascii_case(name))
-            {
+        if let Some(header) = headers.iter().find(|(existing, _)| existing.eq_ignore_ascii_case(name)) {
+            if !out.iter().any(|(existing, _): &(String, String)| existing.eq_ignore_ascii_case(name)) {
                 out.push(header.clone());
             }
         }
     }
     for header in headers {
-        if !out
-            .iter()
-            .any(|(existing, _)| existing.eq_ignore_ascii_case(&header.0))
-        {
+        if !out.iter().any(|(existing, _)| existing.eq_ignore_ascii_case(&header.0)) {
             out.push(header.clone());
         }
     }
@@ -170,9 +148,7 @@ pub fn setting_pairs(spec: &str) -> Result<Vec<SettingPair>, String> {
             return Err(format!("setting {token} is not id:value"));
         };
         let id = id.parse::<u64>().map_err(|_| format!("setting id {id}"))?;
-        let value = value
-            .parse::<u64>()
-            .map_err(|_| format!("setting value {value}"))?;
+        let value = value.parse::<u64>().map_err(|_| format!("setting value {value}"))?;
         pairs.push(SettingPair { id, value });
     }
     if pairs.is_empty() {
@@ -200,9 +176,7 @@ pub fn http3_settings(spec: &str) -> Result<Vec<H3Setting>, String> {
             return Err(format!("http3 setting {token} is not id:value"));
         };
         let id = id.parse::<u64>().map_err(|_| format!("setting id {id}"))?;
-        let value = value
-            .parse::<u64>()
-            .map_err(|_| format!("setting value {value}"))?;
+        let value = value.parse::<u64>().map_err(|_| format!("setting value {value}"))?;
         settings.push(H3Setting::Value(id, value));
     }
     if settings.is_empty() {
@@ -221,12 +195,16 @@ pub fn extension_ids(spec: &str) -> Result<Vec<u16>, String> {
         if part.is_empty() {
             return Err("extension order has an empty id".to_string());
         }
-        let id = part
-            .parse::<u16>()
-            .map_err(|_| format!("extension id {part}"))?;
+        let id = part.parse::<u16>().map_err(|_| format!("extension id {part}"))?;
         ids.push(id);
     }
     Ok(ids)
+}
+
+/// Extension ids as the transport's `ExtensionType`, so the three records
+/// that install a captured order share one conversion.
+pub fn extension_types(spec: &str) -> Result<Vec<wreq::tls::ExtensionType>, String> {
+    Ok(extension_ids(spec)?.into_iter().map(wreq::tls::ExtensionType::from).collect())
 }
 
 /// `0..=2147483647` or `-1`. Anything else is an argument error.
@@ -277,10 +255,7 @@ pub fn sigalg_code(name: &str) -> Option<u16> {
 /// through to the extension, so a Chrome 156+ ClientHello can carry them the
 /// way the browser does. GREASE values (`0x2a2a`) are also kept.
 pub fn install_sigalgs(list: &str) -> String {
-    list.split(':')
-        .filter(|name| !name.is_empty())
-        .collect::<Vec<_>>()
-        .join(":")
+    list.split(':').filter(|name| !name.is_empty()).collect::<Vec<_>>().join(":")
 }
 
 /// The same list as raw code points, when every name has one.
@@ -288,11 +263,19 @@ pub fn install_sigalgs(list: &str) -> String {
 /// BoringSSL resolves names through its own table, which has no ML-DSA entry.
 /// Turning the list into code points lets `SSL_CTX_set_verify_algorithm_prefs`
 /// carry them verbatim.
+/// The error for a signature list whose names BoringSSL does not all know.
+///
+/// `SSL_CTX_set1_sigalgs_list` silently drops names it cannot resolve, so a
+/// list with one bad name would send a shorter list and a list with no good
+/// names would send none — neither is the record the caller asked for. Callers
+/// that accept a name list reject it up front instead.
+pub fn unknown_sigalgs_message(list: &str) -> String {
+    let unknown: Vec<&str> = list.split(':').filter(|name| !name.is_empty()).filter(|name| sigalg_code(name).is_none()).collect();
+    format!("signature algorithm list has no BoringSSL code point: {}", unknown.join(", "))
+}
+
 pub fn sigalg_codes(list: &str) -> Option<Vec<u16>> {
-    list.split(':')
-        .filter(|name| !name.is_empty())
-        .map(sigalg_code)
-        .collect()
+    list.split(':').filter(|name| !name.is_empty()).map(sigalg_code).collect()
 }
 
 /// Certificate compression names the handshake knows.
@@ -396,9 +379,7 @@ fn encode_relative_oid(relative: &str) -> Result<Vec<u8>, String> {
         if piece.is_empty() {
             return Err("empty oid arc".to_string());
         }
-        let arc = piece
-            .parse::<u64>()
-            .map_err(|_| format!("oid arc {piece}"))?;
+        let arc = piece.parse::<u64>().map_err(|_| format!("oid arc {piece}"))?;
         arcs.push(arc);
     }
     let mut out = vec![(arcs[0] * 40 + arcs[1]) as u8];
@@ -495,10 +476,7 @@ pub fn negotiated_headers(
         // not "send no headers". Returning it verbatim would strip every
         // regular header from the request.
         if let Some(headers) = profile_http3.filter(|headers| !headers.is_empty()) {
-            return headers
-                .iter()
-                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
-                .collect();
+            return headers.iter().map(|(name, value)| ((*name).to_string(), (*value).to_string())).collect();
         }
     }
     regular.to_vec()
@@ -519,10 +497,7 @@ mod tests {
             ("accept".to_string(), "*/*".to_string()),
         ];
         let empty: &[(&str, &str)] = &[];
-        assert_eq!(
-            negotiated_headers(true, None, Some(empty), &regular),
-            regular
-        );
+        assert_eq!(negotiated_headers(true, None, Some(empty), &regular), regular);
 
         let own: &[(&str, &str)] = &[("user-agent", "QUIC UA")];
         assert_eq!(
@@ -548,6 +523,199 @@ mod tests {
     }
 
     #[test]
+    fn impersonate_flag_rejects_anything_but_yes_or_no() {
+        assert!(parse_impersonate("chrome150:maybe").is_err());
+        assert!(parse_impersonate("").is_err());
+        assert!(parse_impersonate(":yes").is_err());
+        let plain = parse_impersonate("chrome150").unwrap();
+        assert_eq!(plain.name, "chrome150");
+        assert!(plain.base_headers);
+        let no = parse_impersonate("chrome150:no").unwrap();
+        assert!(!no.base_headers);
+        assert_eq!(select_impersonate(Some("a"), Some("b")), Some("a"), "explicit wins");
+        assert_eq!(select_impersonate(None, Some("b")), Some("b"));
+        assert_eq!(select_impersonate(None, None), None);
+    }
+
+    #[test]
+    fn merge_headers_replaces_drops_and_appends() {
+        let defaults = vec![
+            ("user-agent".to_string(), "ua".to_string()),
+            ("accept".to_string(), "*/*".to_string()),
+        ];
+        let caller = vec![
+            ("User-Agent".to_string(), "lab".to_string()),
+            ("accept".to_string(), String::new()),
+            ("x-extra".to_string(), "1".to_string()),
+            ("x-empty".to_string(), String::new()),
+        ];
+        let merged = merge_headers(&defaults, &caller);
+        assert_eq!(
+            merged,
+            vec![
+                ("user-agent".to_string(), "lab".to_string()),
+                ("x-extra".to_string(), "1".to_string()),
+            ],
+            "a matching name is replaced case-insensitively, an empty value is \
+             removed, and an empty value for a new name is not appended"
+        );
+    }
+
+    #[test]
+    fn header_order_moves_known_names_and_keeps_the_rest() {
+        let headers = vec![
+            ("a".to_string(), "1".to_string()),
+            ("b".to_string(), "2".to_string()),
+            ("c".to_string(), "3".to_string()),
+        ];
+        let ordered = order_headers(&headers, " c , missing ,a");
+        assert_eq!(
+            ordered,
+            vec![
+                ("c".to_string(), "3".to_string()),
+                ("a".to_string(), "1".to_string()),
+                ("b".to_string(), "2".to_string()),
+            ]
+        );
+        // A name listed twice appears once.
+        let repeated = order_headers(&headers, "a,a");
+        assert_eq!(repeated.len(), 3);
+    }
+
+    #[test]
+    fn split_for_keeps_http11_combined() {
+        assert!(!split_for(CookieProtocol::Http1, true));
+        assert!(split_for(CookieProtocol::Http2, true));
+        assert!(split_for(CookieProtocol::Http3, true));
+        assert!(!split_for(CookieProtocol::Http2, false));
+    }
+
+    #[test]
+    fn pseudo_letters_accept_both_spellings() {
+        assert_eq!(pseudo_letters("amps").unwrap(), vec!['a', 'm', 'p', 's']);
+        assert_eq!(pseudo_letters("a,m,p,s").unwrap(), vec!['a', 'm', 'p', 's']);
+        assert!(pseudo_letters("").is_err());
+        assert!(pseudo_letters(" , ").is_err(), "only separators");
+        assert!(pseudo_letters("amx").is_err(), "unknown letter");
+        assert!(pseudo_letters("mm").is_err(), "repeat");
+    }
+
+    #[test]
+    fn setting_pairs_parse_and_reject_http3_only_syntax() {
+        let pairs = setting_pairs("1:65536; 2:1;").unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0], SettingPair { id: 1, value: 65536 });
+        assert!(setting_pairs("").is_err());
+        assert!(setting_pairs(" ;; ").is_err(), "only separators");
+        assert!(setting_pairs("GREASE").is_err(), "http3-only token");
+        assert!(setting_pairs("1").is_err(), "no value");
+        assert!(setting_pairs("x:1").is_err(), "bad id");
+        assert!(setting_pairs("1:x").is_err(), "bad value");
+    }
+
+    #[test]
+    fn http3_settings_expand_grease_and_reject_bad_tokens() {
+        let settings = http3_settings("1:9;grease").unwrap();
+        assert_eq!(settings, vec![H3Setting::Value(1, 9), H3Setting::Grease]);
+        assert!(http3_settings("").is_err());
+        assert!(http3_settings(" ; ").is_err());
+        assert!(http3_settings("1").is_err());
+        assert!(http3_settings("x:9").is_err());
+        assert!(http3_settings("1:x").is_err());
+    }
+
+    #[test]
+    fn extension_ids_are_decimal_and_dash_separated() {
+        assert_eq!(extension_ids("0-5-10").unwrap(), vec![0, 5, 10]);
+        assert!(extension_ids("").is_err());
+        assert!(extension_ids("0--1").is_err(), "empty id");
+        assert!(extension_ids("0-x").is_err(), "bad id");
+        assert!(extension_ids("70000").is_err(), "past u16");
+    }
+
+    #[test]
+    fn initial_packet_number_is_bounded() {
+        assert!(check_initial_packet_number(-1).is_ok());
+        assert!(check_initial_packet_number(0).is_ok());
+        assert!(check_initial_packet_number(2_147_483_647).is_ok());
+        assert!(check_initial_packet_number(-2).is_err());
+        assert!(check_initial_packet_number(2_147_483_648).is_err());
+    }
+
+    #[test]
+    fn connection_id_profile_is_webkit_or_firefox() {
+        assert_eq!(cid_profile("webkit").unwrap(), "webkit");
+        assert_eq!(cid_profile("firefox").unwrap(), "firefox");
+        assert!(cid_profile("chrome").is_err());
+    }
+
+    #[test]
+    fn signature_algorithm_names_map_to_code_points() {
+        assert_eq!(sigalg_code("ecdsa_secp256r1_sha256"), Some(0x0403));
+        assert_eq!(sigalg_code("rsa_pkcs1_sha1"), Some(0x0201));
+        assert_eq!(sigalg_code("mldsa87"), Some(0x0906));
+        assert_eq!(sigalg_code("unknown"), None);
+        assert_eq!(install_sigalgs("a::b:"), "a:b");
+        assert_eq!(sigalg_codes("mldsa44:rsa_pss_rsae_sha256").unwrap(), vec![0x0904, 0x0804]);
+        assert!(sigalg_codes("grease_0a0a").is_none());
+    }
+
+    #[test]
+    fn certificate_compression_names_reject_unknown_algorithms() {
+        assert_eq!(cert_compression_names("zlib,brotli:zstd").unwrap(), vec!["zlib", "brotli", "zstd"]);
+        assert!(cert_compression_names("").is_err());
+        assert!(cert_compression_names("lzma").is_err());
+    }
+
+    #[test]
+    fn trust_anchors_reject_bad_oids_and_shuffle_when_asked() {
+        assert!(trust_anchors("1..2").is_err(), "empty arc");
+        assert!(trust_anchors("1,x").is_err(), "non-numeric arc");
+        assert!(trust_anchors("1.2,").is_err(), "trailing empty oid");
+        // Two ids are shuffled into wire order; both survive.
+        let anchors = trust_anchors("1.2,1.3").unwrap();
+        assert_eq!(anchors.ids.len(), 2);
+        assert_eq!(anchors.wire.len(), anchors.ids.iter().map(|id| id.len() + 1).sum::<usize>());
+        // A long arc exercises the multi-byte base-128 path.
+        let long = trust_anchors("4294967296").unwrap();
+        assert!(long.ids[0].len() > 5);
+    }
+
+    #[test]
+    fn delegation_and_redirect_classification() {
+        assert!(!delegates_origin_dns(None));
+        for scheme in ["http", "https", "socks4a", "socks5h"] {
+            assert!(delegates_origin_dns(Some(&format!("{scheme}://p:1"))));
+        }
+        for scheme in ["socks5", "socks4", "ftp"] {
+            assert!(!delegates_origin_dns(Some(&format!("{scheme}://p:1"))));
+        }
+        assert!(redirect_address_blocked("127.0.0.1".parse().unwrap()));
+        assert!(redirect_address_blocked("10.1.2.3".parse().unwrap()));
+        assert!(redirect_address_blocked("169.254.1.1".parse().unwrap()));
+        assert!(redirect_address_blocked("::1".parse().unwrap()));
+        assert!(redirect_address_blocked("fc00::1".parse().unwrap()));
+        assert!(redirect_address_blocked("fe80::1".parse().unwrap()));
+        assert!(!redirect_address_blocked("8.8.8.8".parse().unwrap()));
+        assert!(!redirect_address_blocked("2606:4700::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn session_reuse_and_log_lines() {
+        assert!(reuse_session(1, 1, true));
+        assert!(!reuse_session(1, 2, true));
+        assert!(reuse_session(1, 2, false), "reuse disabled");
+        assert_eq!(cookie_change_line("SET", "line"), "SET\tline");
+        assert_eq!(redirect_history_line(302, "http://x/"), "302\thttp://x/");
+    }
+
+    #[test]
+    fn trust_anchor_hex_accepts_uppercase_and_odd_lengths() {
+        assert_eq!(trust_anchors_hex("02AABB").unwrap(), vec![2, 0xaa, 0xbb]);
+        assert!(trust_anchors_hex("ff01").is_err(), "truncated id");
+    }
+
+    #[test]
     fn captured_trust_anchor_hex_keeps_the_identifier_list() {
         assert_eq!(
             trust_anchors_hex("02aabb03ccddee").unwrap(),
@@ -558,5 +726,20 @@ mod tests {
         assert!(trust_anchors_hex("00").is_err(), "zero-length id");
         assert!(trust_anchors_hex("04aabb").is_err(), "truncated id");
         assert!(trust_anchors_hex("01zz").is_err(), "not hex");
+    }
+}
+
+#[cfg(test)]
+mod length_tests {
+    use super::*;
+
+    #[test]
+    fn an_oversized_trust_anchor_is_rejected() {
+        // 300 two-byte arcs push the DER encoding past 255 bytes, the one-byte
+        // length field's limit, so the encoder refuses it rather than
+        // truncating.
+        let arcs: Vec<String> = (0..300).map(|_| "300".to_string()).collect();
+        let long = arcs.join(".");
+        assert!(trust_anchors(&long).is_err());
     }
 }

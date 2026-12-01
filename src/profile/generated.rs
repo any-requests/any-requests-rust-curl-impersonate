@@ -4,14 +4,13 @@
 //! `patches/curl.patch`. Do not edit by hand.
 
 use wreq::header::{HeaderMap, HeaderValue, OrigHeaderMap};
-use wreq::http2::{
-    Http2Options, PseudoId, PseudoOrder, SettingId, SettingsOrder, StreamDependency, StreamId,
-};
+use wreq::http2::{Http2Options, PseudoId, PseudoOrder, SettingId, SettingsOrder, StreamDependency, StreamId};
 use wreq::tls::compress::CertificateCompressor;
 use wreq::tls::{AlpsProtocol, ExtensionType, KeyShare, TlsOptions, TlsVersion};
 use wreq::{header, Emulation};
 
 use super::compress::{BrotliCompressor, ZlibCompressor, ZstdCompressor};
+use super::shared::{H3Setting, Http3Profile};
 
 /// Every browser target recorded in curl-impersonate's `lib/impersonate.c`.
 pub const TARGETS: &[&str] = &[
@@ -132,73 +131,6 @@ pub fn deviation(target: &str) -> Option<&'static str> {
     })
 }
 
-/// One HTTP/3 SETTINGS entry, in the order curl-impersonate sends it.
-///
-/// `Grease` stands for the literal `GREASE` token, which curl-impersonate turns
-/// into a random setting id of the form `0x1f * N + 0x21` with a random value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum H3Setting {
-    /// A setting with a fixed id and value.
-    Value(u64, u64),
-    /// A GREASE setting whose id and value are chosen per connection.
-    Grease,
-}
-
-/// The QUIC-only settings of one browser preset.
-///
-/// curl-impersonate keeps these separate from the TLS and HTTP/2 settings and
-/// applies them only after HTTP/3 is negotiated. An empty `key_shares` or
-/// `cert_compression` means the preset sets no limit or no compression.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Http3Profile {
-    /// TLS GREASE, matching the preset's `tls_grease`.
-    pub grease: bool,
-    /// Signed certificate timestamps extension.
-    pub signed_cert_timestamps: bool,
-    /// TLS session ticket extension.
-    pub session_ticket: bool,
-    /// Key exchange groups for the QUIC ClientHello.
-    pub curves: &'static str,
-    /// Signature algorithms for the QUIC ClientHello, with ML-DSA names removed.
-    pub sigalgs: &'static str,
-    /// Cipher list, shared with the TLS preset.
-    pub ciphers: &'static str,
-    /// BoringSSL's permuted-extension behavior.
-    pub permute_extensions: bool,
-    /// ECH grease extension.
-    pub ech_grease: bool,
-    /// Use the new ALPS codepoint.
-    pub new_alps: bool,
-    /// Delegated credentials signature algorithms, when the preset sets them.
-    pub delegated_credentials: Option<&'static str>,
-    /// Record size limit. `Some(0)` means the extension is not sent.
-    pub record_size_limit: Option<u16>,
-    /// ClientHello extension order for the QUIC handshake.
-    pub extension_permutation: &'static [ExtensionType],
-    /// Key shares, truncated to the preset's `tls_key_shares_limit`.
-    pub key_shares: &'static [KeyShare],
-    /// Certificate compression algorithms, in preset order.
-    pub cert_compression: &'static [&'static str],
-    /// HTTP/3 SETTINGS, in preset order.
-    pub settings: &'static [H3Setting],
-    /// QUIC transport parameters in curl-impersonate's `id:value` syntax.
-    pub transport_parameters: &'static str,
-    /// Trust-anchor identifiers for extension 51764, sent through
-    /// `SSL_set1_requested_trust_anchors`. `None` leaves it off.
-    pub trust_anchors: Option<&'static [u8]>,
-    /// Connection id length profile, `webkit` or `firefox`.
-    pub cid_profile: Option<&'static str>,
-    /// Initial packet number. `-1` is Neqo's biased random range 1..=1024.
-    pub initial_packet_number: Option<i64>,
-    /// HTTP/3 pseudo-header order, letters `m`, `a`, `s`, `p`.
-    pub pseudo_order: &'static str,
-    /// HTTP/3 header order. `None` keeps the preset's HTTP header order.
-    pub header_order: Option<&'static str>,
-    /// HTTP/3 request headers. The preset's own `http3_headers` when set, else
-    /// the default headers.
-    pub headers: &'static [(&'static str, &'static str)],
-}
-
 /// The HTTP/3 settings of a preset, when it carries any.
 pub fn http3(target: &str) -> Option<Http3Profile> {
     match target {
@@ -253,59 +185,44 @@ fn profile_chrome100() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\" Not A;Brand\";v=\"99\", \"Chromium\";v=\"100\", \"Google Chrome\";v=\"100\"",
-        ),
+        HeaderValue::from_static("\" Not A;Brand\";v=\"99\", \"Chromium\";v=\"100\", \"Google Chrome\";v=\"100\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"Windows\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.4896.75 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.4896.75 Safari/537.36",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9"));
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
     Emulation::builder()
         .tls_options(tls)
@@ -352,59 +269,44 @@ fn profile_chrome101() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\" Not A;Brand\";v=\"99\", \"Chromium\";v=\"101\", \"Google Chrome\";v=\"101\"",
-        ),
+        HeaderValue::from_static("\" Not A;Brand\";v=\"99\", \"Chromium\";v=\"101\", \"Google Chrome\";v=\"101\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"Windows\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/101.0.4951.67 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/101.0.4951.67 Safari/537.36",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9"));
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
     Emulation::builder()
         .tls_options(tls)
@@ -451,59 +353,44 @@ fn profile_chrome104() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\"Chromium\";v=\"104\", \" Not A;Brand\";v=\"99\", \"Google Chrome\";v=\"104\"",
-        ),
+        HeaderValue::from_static("\"Chromium\";v=\"104\", \" Not A;Brand\";v=\"99\", \"Google Chrome\";v=\"104\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"Windows\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/104.0.0.0 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/104.0.0.0 Safari/537.36",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9"));
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
     Emulation::builder()
         .tls_options(tls)
@@ -552,59 +439,44 @@ fn profile_chrome107() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\"Google Chrome\";v=\"107\", \"Chromium\";v=\"107\", \"Not=A?Brand\";v=\"24\"",
-        ),
+        HeaderValue::from_static("\"Google Chrome\";v=\"107\", \"Chromium\";v=\"107\", \"Not=A?Brand\";v=\"24\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"Windows\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Safari/537.36",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9"));
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
     Emulation::builder()
         .tls_options(tls)
@@ -653,59 +525,44 @@ fn profile_chrome110() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\"Chromium\";v=\"110\", \"Not A(Brand\";v=\"24\", \"Google Chrome\";v=\"110\"",
-        ),
+        HeaderValue::from_static("\"Chromium\";v=\"110\", \"Not A(Brand\";v=\"24\", \"Google Chrome\";v=\"110\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"Windows\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
     Emulation::builder()
         .tls_options(tls)
@@ -754,59 +611,44 @@ fn profile_chrome116() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\"Chromium\";v=\"116\", \"Not)A;Brand\";v=\"24\", \"Google Chrome\";v=\"116\"",
-        ),
+        HeaderValue::from_static("\"Chromium\";v=\"116\", \"Not)A;Brand\";v=\"24\", \"Google Chrome\";v=\"116\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"Windows\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
     Emulation::builder()
         .tls_options(tls)
@@ -853,59 +695,44 @@ fn profile_chrome119() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\"Google Chrome\";v=\"119\", \"Chromium\";v=\"119\", \"Not?A_Brand\";v=\"24\"",
-        ),
+        HeaderValue::from_static("\"Google Chrome\";v=\"119\", \"Chromium\";v=\"119\", \"Not?A_Brand\";v=\"24\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"macOS\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
     Emulation::builder()
         .tls_options(tls)
@@ -952,59 +779,44 @@ fn profile_chrome120() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\"Not_A Brand\";v=\"8\", \"Chromium\";v=\"120\", \"Google Chrome\";v=\"120\"",
-        ),
+        HeaderValue::from_static("\"Not_A Brand\";v=\"8\", \"Chromium\";v=\"120\", \"Google Chrome\";v=\"120\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"macOS\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
     Emulation::builder()
         .tls_options(tls)
@@ -1051,59 +863,44 @@ fn profile_chrome123() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\"Google Chrome\";v=\"123\", \"Not:A-Brand\";v=\"8\", \"Chromium\";v=\"123\"",
-        ),
+        HeaderValue::from_static("\"Google Chrome\";v=\"123\", \"Not:A-Brand\";v=\"8\", \"Chromium\";v=\"123\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"macOS\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
     Emulation::builder()
         .tls_options(tls)
@@ -1151,64 +948,46 @@ fn profile_chrome124() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\"Chromium\";v=\"124\", \"Google Chrome\";v=\"124\", \"Not-A.Brand\";v=\"99\"",
-        ),
+        HeaderValue::from_static("\"Chromium\";v=\"124\", \"Google Chrome\";v=\"124\", \"Not-A.Brand\";v=\"99\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"macOS\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("Priority");
     Emulation::builder()
         .tls_options(tls)
@@ -1256,64 +1035,46 @@ fn profile_chrome131() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
-        ),
+        HeaderValue::from_static("\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"macOS\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("Priority");
     Emulation::builder()
         .tls_options(tls)
@@ -1361,64 +1122,46 @@ fn profile_chrome131_android() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
-        ),
+        HeaderValue::from_static("\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"Android\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("Priority");
     Emulation::builder()
         .tls_options(tls)
@@ -1468,64 +1211,46 @@ fn profile_chrome133a() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\"Not(A:Brand\";v=\"99\", \"Google Chrome\";v=\"133\", \"Chromium\";v=\"133\"",
-        ),
+        HeaderValue::from_static("\"Not(A:Brand\";v=\"99\", \"Google Chrome\";v=\"133\", \"Chromium\";v=\"133\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"macOS\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("Priority");
     Emulation::builder()
         .tls_options(tls)
@@ -1575,64 +1300,46 @@ fn profile_chrome136() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not.A/Brand\";v=\"99\"",
-        ),
+        HeaderValue::from_static("\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not.A/Brand\";v=\"99\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"macOS\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("Priority");
     Emulation::builder()
         .tls_options(tls)
@@ -1682,64 +1389,46 @@ fn profile_chrome142() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\"Chromium\";v=\"142\", \"Google Chrome\";v=\"142\", \"Not_A Brand\";v=\"99\"",
-        ),
+        HeaderValue::from_static("\"Chromium\";v=\"142\", \"Google Chrome\";v=\"142\", \"Not_A Brand\";v=\"99\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"macOS\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("Priority");
     Emulation::builder()
         .tls_options(tls)
@@ -1790,64 +1479,46 @@ fn profile_chrome145() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\"Not:A-Brand\";v=\"99\", \"Google Chrome\";v=\"145\", \"Chromium\";v=\"145\"",
-        ),
+        HeaderValue::from_static("\"Not:A-Brand\";v=\"99\", \"Google Chrome\";v=\"145\", \"Chromium\";v=\"145\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"macOS\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("Priority");
     Emulation::builder()
         .tls_options(tls)
@@ -1898,64 +1569,46 @@ fn profile_chrome146() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\"Chromium\";v=\"146\", \"Not-A.Brand\";v=\"24\", \"Google Chrome\";v=\"146\"",
-        ),
+        HeaderValue::from_static("\"Chromium\";v=\"146\", \"Not-A.Brand\";v=\"24\", \"Google Chrome\";v=\"146\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"macOS\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("Priority");
     Emulation::builder()
         .tls_options(tls)
@@ -2006,64 +1659,46 @@ fn profile_chrome150() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\"Not;A=Brand\";v=\"8\", \"Chromium\";v=\"150\", \"Google Chrome\";v=\"150\"",
-        ),
+        HeaderValue::from_static("\"Not;A=Brand\";v=\"8\", \"Chromium\";v=\"150\", \"Google Chrome\";v=\"150\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"macOS\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("Priority");
     Emulation::builder()
         .tls_options(tls)
@@ -2102,14 +1737,7 @@ fn profile_chrome151() -> Emulation {
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Authority,
-                    PseudoId::Scheme,
-                    PseudoId::Path,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -2126,64 +1754,46 @@ fn profile_chrome151() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\"Not=A?Brand\";v=\"99\", \"Google Chrome\";v=\"151\", \"Chromium\";v=\"151\"",
-        ),
+        HeaderValue::from_static("\"Not=A?Brand\";v=\"99\", \"Google Chrome\";v=\"151\", \"Chromium\";v=\"151\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"Windows\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("upgrade-insecure-requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36",
+        ),
+    );
     header_order.insert("user-agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
     header_order.insert("accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("sec-fetch-site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("sec-fetch-mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("sec-fetch-user");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("sec-fetch-dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("accept-encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("accept-language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("priority");
     Emulation::builder()
         .tls_options(tls)
@@ -2222,14 +1832,7 @@ fn profile_chrome151_macos() -> Emulation {
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Authority,
-                    PseudoId::Scheme,
-                    PseudoId::Path,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -2246,64 +1849,46 @@ fn profile_chrome151_macos() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\"Not=A?Brand\";v=\"99\", \"Google Chrome\";v=\"151\", \"Chromium\";v=\"151\"",
-        ),
+        HeaderValue::from_static("\"Not=A?Brand\";v=\"99\", \"Google Chrome\";v=\"151\", \"Chromium\";v=\"151\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"macOS\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("upgrade-insecure-requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36",
+        ),
+    );
     header_order.insert("user-agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
     header_order.insert("accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("sec-fetch-site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("sec-fetch-mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("sec-fetch-user");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("sec-fetch-dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("accept-encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("accept-language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("priority");
     Emulation::builder()
         .tls_options(tls)
@@ -2342,14 +1927,7 @@ fn profile_chrome152() -> Emulation {
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Authority,
-                    PseudoId::Scheme,
-                    PseudoId::Path,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -2366,64 +1944,46 @@ fn profile_chrome152() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\"Chromium\";v=\"152\", \"Not?A_Brand\";v=\"24\", \"Google Chrome\";v=\"152\"",
-        ),
+        HeaderValue::from_static("\"Chromium\";v=\"152\", \"Not?A_Brand\";v=\"24\", \"Google Chrome\";v=\"152\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"Windows\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("upgrade-insecure-requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36",
+        ),
+    );
     header_order.insert("user-agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
     header_order.insert("accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("sec-fetch-site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("sec-fetch-mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("sec-fetch-user");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("sec-fetch-dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("accept-encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("accept-language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("priority");
     headers.insert(
         header::HeaderName::from_static("cache-control"),
@@ -2467,14 +2027,7 @@ fn profile_chrome152_macos() -> Emulation {
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Authority,
-                    PseudoId::Scheme,
-                    PseudoId::Path,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -2491,64 +2044,46 @@ fn profile_chrome152_macos() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\"Chromium\";v=\"152\", \"Not?A_Brand\";v=\"24\", \"Google Chrome\";v=\"152\"",
-        ),
+        HeaderValue::from_static("\"Chromium\";v=\"152\", \"Not?A_Brand\";v=\"24\", \"Google Chrome\";v=\"152\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"macOS\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("upgrade-insecure-requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36",
+        ),
+    );
     header_order.insert("user-agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
     header_order.insert("accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("sec-fetch-site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("sec-fetch-mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("sec-fetch-user");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("sec-fetch-dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("accept-encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("accept-language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("priority");
     headers.insert(
         header::HeaderName::from_static("cache-control"),
@@ -2600,59 +2135,44 @@ fn profile_chrome99() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\" Not A;Brand\";v=\"99\", \"Chromium\";v=\"99\", \"Google Chrome\";v=\"99\"",
-        ),
+        HeaderValue::from_static("\" Not A;Brand\";v=\"99\", \"Chromium\";v=\"99\", \"Google Chrome\";v=\"99\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"Windows\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/99.0.4844.51 Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/99.0.4844.51 Safari/537.36",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9"));
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
     Emulation::builder()
         .tls_options(tls)
@@ -2699,59 +2219,44 @@ fn profile_chrome99_android() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\" Not A;Brand\";v=\"99\", \"Chromium\";v=\"99\", \"Google Chrome\";v=\"99\"",
-        ),
+        HeaderValue::from_static("\" Not A;Brand\";v=\"99\", \"Chromium\";v=\"99\", \"Google Chrome\";v=\"99\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?1"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"Android\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Linux; Android 12; Pixel 6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/99.0.4844.58 Mobile Safari/537.36"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Linux; Android 12; Pixel 6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/99.0.4844.58 Mobile Safari/537.36",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9"));
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
     Emulation::builder()
         .tls_options(tls)
@@ -2798,59 +2303,44 @@ fn profile_edge101() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\" Not A;Brand\";v=\"99\", \"Chromium\";v=\"101\", \"Microsoft Edge\";v=\"101\"",
-        ),
+        HeaderValue::from_static("\" Not A;Brand\";v=\"99\", \"Chromium\";v=\"101\", \"Microsoft Edge\";v=\"101\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"Windows\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
     headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/101.0.4951.64 Safari/537.36 Edg/101.0.1210.47"));
     header_order.insert("User-Agent");
-    headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9"));
-    header_order.insert("Accept");
     headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
+        header::ACCEPT,
+        HeaderValue::from_static(
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9",
+        ),
     );
+    header_order.insert("Accept");
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
     Emulation::builder()
         .tls_options(tls)
@@ -2897,66 +2387,46 @@ fn profile_edge99() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua"),
-        HeaderValue::from_static(
-            "\" Not A;Brand\";v=\"99\", \"Chromium\";v=\"99\", \"Microsoft Edge\";v=\"99\"",
-        ),
+        HeaderValue::from_static("\" Not A;Brand\";v=\"99\", \"Chromium\";v=\"99\", \"Microsoft Edge\";v=\"99\""),
     );
     header_order.insert("sec-ch-ua");
-    headers.insert(
-        header::HeaderName::from_static("sec-ch-ua-mobile"),
-        HeaderValue::from_static("?0"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
     header_order.insert("sec-ch-ua-mobile");
     headers.insert(
         header::HeaderName::from_static("sec-ch-ua-platform"),
         HeaderValue::from_static("\"Windows\""),
     );
     header_order.insert("sec-ch-ua-platform");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
     headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/99.0.4844.51 Safari/537.36 Edg/99.0.1150.30"));
     header_order.insert("User-Agent");
-    headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9"));
-    header_order.insert("Accept");
     headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
+        header::ACCEPT,
+        HeaderValue::from_static(
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9",
+        ),
     );
+    header_order.insert("Accept");
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
     header_order.insert("Sec-Fetch-Dest");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
-    Emulation::builder()
-        .tls_options(tls)
-        .http2_options(http2)
-        .headers(headers)
-        .orig_headers(header_order)
-        .build(wreq::Group::new("edge99"))
+    Emulation::builder().tls_options(tls).http2_options(http2).headers(headers).orig_headers(header_order).build(wreq::Group::new("edge99"))
 }
 
 fn profile_firefox133() -> Emulation {
@@ -2987,14 +2457,7 @@ fn profile_firefox133() -> Emulation {
         .max_frame_size(16384)
         .initial_connection_window_size(12517377)
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Path,
-                    PseudoId::Authority,
-                    PseudoId::Scheme,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Path, PseudoId::Authority, PseudoId::Scheme]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -3011,9 +2474,7 @@ fn profile_firefox133() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::USER_AGENT,
-        HeaderValue::from_static(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:133.0) Gecko/20100101 Firefox/133.0",
-        ),
+        HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:133.0) Gecko/20100101 Firefox/133.0"),
     );
     header_order.insert("User-Agent");
     headers.insert(
@@ -3021,20 +2482,11 @@ fn profile_firefox133() -> Emulation {
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     header_order.insert("Accept");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.5"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.5"));
     header_order.insert("Accept-Language");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
@@ -3046,20 +2498,11 @@ fn profile_firefox133() -> Emulation {
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("Priority");
     headers.insert(header::TE, HeaderValue::from_static("trailers"));
     header_order.insert("Te");
@@ -3099,14 +2542,7 @@ fn profile_firefox135() -> Emulation {
         .max_frame_size(16384)
         .initial_connection_window_size(12517377)
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Path,
-                    PseudoId::Authority,
-                    PseudoId::Scheme,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Path, PseudoId::Authority, PseudoId::Scheme]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -3123,9 +2559,7 @@ fn profile_firefox135() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::USER_AGENT,
-        HeaderValue::from_static(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:135.0) Gecko/20100101 Firefox/135.0",
-        ),
+        HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:135.0) Gecko/20100101 Firefox/135.0"),
     );
     header_order.insert("User-Agent");
     headers.insert(
@@ -3133,20 +2567,11 @@ fn profile_firefox135() -> Emulation {
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     header_order.insert("Accept");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.5"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.5"));
     header_order.insert("Accept-Language");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
@@ -3158,20 +2583,11 @@ fn profile_firefox135() -> Emulation {
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("Priority");
     headers.insert(header::TE, HeaderValue::from_static("trailers"));
     header_order.insert("Te");
@@ -3212,14 +2628,7 @@ fn profile_firefox144() -> Emulation {
         .initial_connection_window_size(12517377)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 41, false))
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Path,
-                    PseudoId::Authority,
-                    PseudoId::Scheme,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Path, PseudoId::Authority, PseudoId::Scheme]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -3236,9 +2645,7 @@ fn profile_firefox144() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::USER_AGENT,
-        HeaderValue::from_static(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:144.0) Gecko/20100101 Firefox/144.0",
-        ),
+        HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:144.0) Gecko/20100101 Firefox/144.0"),
     );
     header_order.insert("User-Agent");
     headers.insert(
@@ -3246,20 +2653,11 @@ fn profile_firefox144() -> Emulation {
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     header_order.insert("Accept");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.5"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.5"));
     header_order.insert("Accept-Language");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
@@ -3271,20 +2669,11 @@ fn profile_firefox144() -> Emulation {
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("Priority");
     headers.insert(header::TE, HeaderValue::from_static("trailers"));
     header_order.insert("Te");
@@ -3325,14 +2714,7 @@ fn profile_firefox147() -> Emulation {
         .initial_connection_window_size(12517377)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 41, false))
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Path,
-                    PseudoId::Authority,
-                    PseudoId::Scheme,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Path, PseudoId::Authority, PseudoId::Scheme]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -3349,9 +2731,7 @@ fn profile_firefox147() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::USER_AGENT,
-        HeaderValue::from_static(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:147.0) Gecko/20100101 Firefox/147.0",
-        ),
+        HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:147.0) Gecko/20100101 Firefox/147.0"),
     );
     header_order.insert("User-Agent");
     headers.insert(
@@ -3359,20 +2739,11 @@ fn profile_firefox147() -> Emulation {
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     header_order.insert("Accept");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
@@ -3384,20 +2755,11 @@ fn profile_firefox147() -> Emulation {
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("Priority");
     headers.insert(header::TE, HeaderValue::from_static("trailers"));
     header_order.insert("Te");
@@ -3438,14 +2800,7 @@ fn profile_firefox153() -> Emulation {
         .initial_connection_window_size(12517377)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 21, false))
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Path,
-                    PseudoId::Authority,
-                    PseudoId::Scheme,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Path, PseudoId::Authority, PseudoId::Scheme]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -3462,9 +2817,7 @@ fn profile_firefox153() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::USER_AGENT,
-        HeaderValue::from_static(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0",
-        ),
+        HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0"),
     );
     header_order.insert("user-agent");
     headers.insert(
@@ -3472,35 +2825,20 @@ fn profile_firefox153() -> Emulation {
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     header_order.insert("accept");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("accept-language");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("accept-encoding");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-dest"),
-        HeaderValue::from_static("empty"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-dest"), HeaderValue::from_static("empty"));
     header_order.insert("sec-fetch-dest");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-mode"),
-        HeaderValue::from_static("cors"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-mode"), HeaderValue::from_static("cors"));
     header_order.insert("sec-fetch-mode");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-site"),
         HeaderValue::from_static("same-origin"),
     );
     header_order.insert("sec-fetch-site");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=4"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=4"));
     header_order.insert("priority");
     headers.insert(header::TE, HeaderValue::from_static("trailers"));
     header_order.insert("te");
@@ -3541,14 +2879,7 @@ fn profile_firefox154() -> Emulation {
         .initial_connection_window_size(12517377)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 41, false))
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Path,
-                    PseudoId::Authority,
-                    PseudoId::Scheme,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Path, PseudoId::Authority, PseudoId::Scheme]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -3565,9 +2896,7 @@ fn profile_firefox154() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::USER_AGENT,
-        HeaderValue::from_static(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:154.0) Gecko/20100101 Firefox/154.0",
-        ),
+        HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:154.0) Gecko/20100101 Firefox/154.0"),
     );
     header_order.insert("user-agent");
     headers.insert(
@@ -3575,20 +2904,11 @@ fn profile_firefox154() -> Emulation {
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     header_order.insert("accept");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("accept-language");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("accept-encoding");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("upgrade-insecure-requests");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
@@ -3605,15 +2925,9 @@ fn profile_firefox154() -> Emulation {
         HeaderValue::from_static("same-origin"),
     );
     header_order.insert("sec-fetch-site");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("sec-fetch-user");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("priority");
     headers.insert(header::TE, HeaderValue::from_static("trailers"));
     header_order.insert("te");
@@ -3654,14 +2968,7 @@ fn profile_firefox155() -> Emulation {
         .initial_connection_window_size(12517377)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 21, false))
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Path,
-                    PseudoId::Authority,
-                    PseudoId::Scheme,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Path, PseudoId::Authority, PseudoId::Scheme]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -3678,9 +2985,7 @@ fn profile_firefox155() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::USER_AGENT,
-        HeaderValue::from_static(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:155.0) Gecko/20100101 Firefox/155.0",
-        ),
+        HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:155.0) Gecko/20100101 Firefox/155.0"),
     );
     header_order.insert("user-agent");
     headers.insert(
@@ -3688,35 +2993,20 @@ fn profile_firefox155() -> Emulation {
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     header_order.insert("accept");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("accept-language");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("accept-encoding");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-dest"),
-        HeaderValue::from_static("empty"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-dest"), HeaderValue::from_static("empty"));
     header_order.insert("sec-fetch-dest");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-mode"),
-        HeaderValue::from_static("cors"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-mode"), HeaderValue::from_static("cors"));
     header_order.insert("sec-fetch-mode");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-site"),
         HeaderValue::from_static("same-origin"),
     );
     header_order.insert("sec-fetch-site");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=4"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=4"));
     header_order.insert("priority");
     headers.insert(header::TE, HeaderValue::from_static("trailers"));
     header_order.insert("te");
@@ -3752,23 +3042,10 @@ fn profile_okhttp4_android() -> Emulation {
         .initial_connection_window_size(10485760)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 254, false))
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Scheme,
-                    PseudoId::Path,
-                    PseudoId::Authority,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Scheme, PseudoId::Path, PseudoId::Authority]).build(),
         )
         .settings_order(
-            SettingsOrder::builder()
-                .extend([
-                    SettingId::EnablePush,
-                    SettingId::InitialWindowSize,
-                    SettingId::MaxConcurrentStreams,
-                ])
-                .build(),
+            SettingsOrder::builder().extend([SettingId::EnablePush, SettingId::InitialWindowSize, SettingId::MaxConcurrentStreams]).build(),
         )
         .build();
     let mut headers = HeaderMap::new();
@@ -3778,27 +3055,23 @@ fn profile_okhttp4_android() -> Emulation {
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("Accept-Encoding");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"));
-    header_order.insert("user-agent");
     headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+        ),
     );
+    header_order.insert("user-agent");
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
@@ -3835,27 +3108,18 @@ fn profile_safari153() -> Emulation {
         .initial_connection_window_size(10485760)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 254, false))
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Scheme,
-                    PseudoId::Path,
-                    PseudoId::Authority,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Scheme, PseudoId::Path, PseudoId::Authority]).build(),
         )
-        .settings_order(
-            SettingsOrder::builder()
-                .extend([
-                    SettingId::InitialWindowSize,
-                    SettingId::MaxConcurrentStreams,
-                ])
-                .build(),
-        )
+        .settings_order(SettingsOrder::builder().extend([SettingId::InitialWindowSize, SettingId::MaxConcurrentStreams]).build())
         .build();
     let mut headers = HeaderMap::new();
     let mut header_order = OrigHeaderMap::new();
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.3 Safari/605.1.15"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.3 Safari/605.1.15",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(
         header::ACCEPT,
@@ -3864,10 +3128,7 @@ fn profile_safari153() -> Emulation {
     header_order.insert("Accept");
     headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-us"));
     header_order.insert("Accept-Language");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("Accept-Encoding");
     Emulation::builder()
         .tls_options(tls)
@@ -3900,42 +3161,27 @@ fn profile_safari155() -> Emulation {
         .initial_connection_window_size(10485760)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 254, false))
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Scheme,
-                    PseudoId::Path,
-                    PseudoId::Authority,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Scheme, PseudoId::Path, PseudoId::Authority]).build(),
         )
-        .settings_order(
-            SettingsOrder::builder()
-                .extend([
-                    SettingId::InitialWindowSize,
-                    SettingId::MaxConcurrentStreams,
-                ])
-                .build(),
-        )
+        .settings_order(SettingsOrder::builder().extend([SettingId::InitialWindowSize, SettingId::MaxConcurrentStreams]).build())
         .build();
     let mut headers = HeaderMap::new();
     let mut header_order = OrigHeaderMap::new();
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15",
+        ),
+    );
     header_order.insert("User-Agent");
     headers.insert(
         header::ACCEPT,
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     header_order.insert("Accept");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-GB,en-US;q=0.9,en;q=0.8"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-GB,en-US;q=0.9,en;q=0.8"));
     header_order.insert("Accept-Language");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("Accept-Encoding");
     Emulation::builder()
         .tls_options(tls)
@@ -3969,23 +3215,10 @@ fn profile_safari170() -> Emulation {
         .initial_connection_window_size(10485760)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 254, false))
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Scheme,
-                    PseudoId::Path,
-                    PseudoId::Authority,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Scheme, PseudoId::Path, PseudoId::Authority]).build(),
         )
         .settings_order(
-            SettingsOrder::builder()
-                .extend([
-                    SettingId::EnablePush,
-                    SettingId::InitialWindowSize,
-                    SettingId::MaxConcurrentStreams,
-                ])
-                .build(),
+            SettingsOrder::builder().extend([SettingId::EnablePush, SettingId::InitialWindowSize, SettingId::MaxConcurrentStreams]).build(),
         )
         .build();
     let mut headers = HeaderMap::new();
@@ -3995,27 +3228,23 @@ fn profile_safari170() -> Emulation {
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("Accept-Encoding");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"));
-    header_order.insert("user-agent");
     headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+        ),
     );
+    header_order.insert("user-agent");
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
@@ -4054,23 +3283,10 @@ fn profile_safari172_ios() -> Emulation {
         .initial_connection_window_size(10485760)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 254, false))
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Scheme,
-                    PseudoId::Path,
-                    PseudoId::Authority,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Scheme, PseudoId::Path, PseudoId::Authority]).build(),
         )
         .settings_order(
-            SettingsOrder::builder()
-                .extend([
-                    SettingId::EnablePush,
-                    SettingId::InitialWindowSize,
-                    SettingId::MaxConcurrentStreams,
-                ])
-                .build(),
+            SettingsOrder::builder().extend([SettingId::EnablePush, SettingId::InitialWindowSize, SettingId::MaxConcurrentStreams]).build(),
         )
         .build();
     let mut headers = HeaderMap::new();
@@ -4080,15 +3296,9 @@ fn profile_safari172_ios() -> Emulation {
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     header_order.insert("Accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("Accept-Encoding");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
@@ -4097,10 +3307,7 @@ fn profile_safari172_ios() -> Emulation {
     header_order.insert("Sec-Fetch-Mode");
     headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1"));
     header_order.insert("User-Agent");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("Accept-Language");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
@@ -4141,14 +3348,7 @@ fn profile_safari180() -> Emulation {
         .initial_connection_window_size(10420225)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, false))
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Scheme,
-                    PseudoId::Authority,
-                    PseudoId::Path,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Scheme, PseudoId::Authority, PseudoId::Path]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -4169,37 +3369,30 @@ fn profile_safari180() -> Emulation {
         HeaderValue::from_static("document"),
     );
     header_order.insert("sec-fetch-dest");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+        ),
+    );
     header_order.insert("user-agent");
     headers.insert(
         header::ACCEPT,
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     header_order.insert("accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("sec-fetch-site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("sec-fetch-mode");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("accept-language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("priority");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("accept-encoding");
     Emulation::builder()
         .tls_options(tls)
@@ -4235,14 +3428,7 @@ fn profile_safari180_ios() -> Emulation {
         .initial_connection_window_size(10420225)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, false))
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Scheme,
-                    PseudoId::Authority,
-                    PseudoId::Path,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Scheme, PseudoId::Authority, PseudoId::Path]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -4270,30 +3456,18 @@ fn profile_safari180_ios() -> Emulation {
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     header_order.insert("accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("sec-fetch-site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("sec-fetch-mode");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("accept-language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("priority");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("accept-encoding");
     Emulation::builder()
         .tls_options(tls)
@@ -4328,14 +3502,7 @@ fn profile_safari184() -> Emulation {
         .initial_connection_window_size(10420225)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, false))
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Scheme,
-                    PseudoId::Authority,
-                    PseudoId::Path,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Scheme, PseudoId::Authority, PseudoId::Path]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -4355,37 +3522,30 @@ fn profile_safari184() -> Emulation {
         HeaderValue::from_static("document"),
     );
     header_order.insert("sec-fetch-dest");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15",
+        ),
+    );
     header_order.insert("user-agent");
     headers.insert(
         header::ACCEPT,
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     header_order.insert("accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("sec-fetch-site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("sec-fetch-mode");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("accept-language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("priority");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("accept-encoding");
     Emulation::builder()
         .tls_options(tls)
@@ -4420,14 +3580,7 @@ fn profile_safari184_ios() -> Emulation {
         .initial_connection_window_size(10420225)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, false))
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Scheme,
-                    PseudoId::Authority,
-                    PseudoId::Path,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Scheme, PseudoId::Authority, PseudoId::Path]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -4454,30 +3607,18 @@ fn profile_safari184_ios() -> Emulation {
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     header_order.insert("accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("sec-fetch-site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("sec-fetch-mode");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("accept-language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("priority");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("accept-encoding");
     Emulation::builder()
         .tls_options(tls)
@@ -4511,14 +3652,7 @@ fn profile_safari260() -> Emulation {
         .no_rfc7540_priorities(true)
         .initial_connection_window_size(10420225)
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Scheme,
-                    PseudoId::Authority,
-                    PseudoId::Path,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Scheme, PseudoId::Authority, PseudoId::Path]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -4538,37 +3672,30 @@ fn profile_safari260() -> Emulation {
         HeaderValue::from_static("document"),
     );
     header_order.insert("sec-fetch-dest");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+        ),
+    );
     header_order.insert("user-agent");
     headers.insert(
         header::ACCEPT,
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     header_order.insert("accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("sec-fetch-site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("sec-fetch-mode");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("accept-language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("priority");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("accept-encoding");
     Emulation::builder()
         .tls_options(tls)
@@ -4602,14 +3729,7 @@ fn profile_safari2601() -> Emulation {
         .no_rfc7540_priorities(true)
         .initial_connection_window_size(10420225)
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Scheme,
-                    PseudoId::Authority,
-                    PseudoId::Path,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Scheme, PseudoId::Authority, PseudoId::Path]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -4629,37 +3749,30 @@ fn profile_safari2601() -> Emulation {
         HeaderValue::from_static("document"),
     );
     header_order.insert("sec-fetch-dest");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0.1 Safari/605.1.15"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0.1 Safari/605.1.15",
+        ),
+    );
     header_order.insert("user-agent");
     headers.insert(
         header::ACCEPT,
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     header_order.insert("accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("sec-fetch-site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("sec-fetch-mode");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("accept-language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("priority");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br"));
     header_order.insert("accept-encoding");
     Emulation::builder()
         .tls_options(tls)
@@ -4693,14 +3806,7 @@ fn profile_safari260_ios() -> Emulation {
         .no_rfc7540_priorities(true)
         .initial_connection_window_size(10420225)
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Scheme,
-                    PseudoId::Authority,
-                    PseudoId::Path,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Scheme, PseudoId::Authority, PseudoId::Path]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -4727,30 +3833,18 @@ fn profile_safari260_ios() -> Emulation {
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     header_order.insert("accept");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("sec-fetch-site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("sec-fetch-mode");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("accept-language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("priority");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("accept-encoding");
     Emulation::builder()
         .tls_options(tls)
@@ -4787,14 +3881,7 @@ fn profile_safari270() -> Emulation {
         .no_rfc7540_priorities(true)
         .initial_connection_window_size(10420225)
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Scheme,
-                    PseudoId::Authority,
-                    PseudoId::Path,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Scheme, PseudoId::Authority, PseudoId::Path]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -4814,7 +3901,12 @@ fn profile_safari270() -> Emulation {
         HeaderValue::from_static("document"),
     );
     header_order.insert("sec-fetch-dest");
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Safari/605.1.15"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Safari/605.1.15",
+        ),
+    );
     header_order.insert("user-agent");
     headers.insert(
         header::ACCEPT,
@@ -4831,20 +3923,11 @@ fn profile_safari270() -> Emulation {
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("sec-fetch-mode");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("accept-language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("priority");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("accept-encoding");
     Emulation::builder()
         .tls_options(tls)
@@ -4881,14 +3964,7 @@ fn profile_safari270_ios() -> Emulation {
         .no_rfc7540_priorities(true)
         .initial_connection_window_size(10420225)
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Scheme,
-                    PseudoId::Authority,
-                    PseudoId::Path,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Scheme, PseudoId::Authority, PseudoId::Path]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -4925,25 +4001,13 @@ fn profile_safari270_ios() -> Emulation {
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("sec-fetch-mode");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.9"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     header_order.insert("accept-language");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("priority");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("accept-encoding");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("upgrade-insecure-requests");
     Emulation::builder()
         .tls_options(tls)
@@ -4982,14 +4046,7 @@ fn profile_tor145() -> Emulation {
         .initial_connection_window_size(12517377)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 41, false))
         .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Path,
-                    PseudoId::Authority,
-                    PseudoId::Scheme,
-                ])
-                .build(),
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Path, PseudoId::Authority, PseudoId::Scheme]).build(),
         )
         .settings_order(
             SettingsOrder::builder()
@@ -5006,9 +4063,7 @@ fn profile_tor145() -> Emulation {
     let mut header_order = OrigHeaderMap::new();
     headers.insert(
         header::USER_AGENT,
-        HeaderValue::from_static(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:128.0) Gecko/20100101 Firefox/128.0",
-        ),
+        HeaderValue::from_static("Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:128.0) Gecko/20100101 Firefox/128.0"),
     );
     header_order.insert("User-Agent");
     headers.insert(
@@ -5016,25 +4071,13 @@ fn profile_tor145() -> Emulation {
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     header_order.insert("Accept");
-    headers.insert(
-        header::ACCEPT_LANGUAGE,
-        HeaderValue::from_static("en-US,en;q=0.5"),
-    );
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.5"));
     header_order.insert("Accept-Language");
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("gzip, deflate, br, zstd"),
-    );
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
     header_order.insert("Accept-Encoding");
-    headers.insert(
-        header::HeaderName::from_static("sec-gpc"),
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-gpc"), HeaderValue::from_static("1"));
     header_order.insert("Sec-GPC");
-    headers.insert(
-        header::UPGRADE_INSECURE_REQUESTS,
-        HeaderValue::from_static("1"),
-    );
+    headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
     header_order.insert("Upgrade-Insecure-Requests");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
@@ -5046,29 +4089,15 @@ fn profile_tor145() -> Emulation {
         HeaderValue::from_static("navigate"),
     );
     header_order.insert("Sec-Fetch-Mode");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-site"),
-        HeaderValue::from_static("none"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
     header_order.insert("Sec-Fetch-Site");
-    headers.insert(
-        header::HeaderName::from_static("sec-fetch-user"),
-        HeaderValue::from_static("?1"),
-    );
+    headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
     header_order.insert("Sec-Fetch-User");
-    headers.insert(
-        header::HeaderName::from_static("priority"),
-        HeaderValue::from_static("u=0, i"),
-    );
+    headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
     header_order.insert("Priority");
     headers.insert(header::TE, HeaderValue::from_static("trailers"));
     header_order.insert("Te");
-    Emulation::builder()
-        .tls_options(tls)
-        .http2_options(http2)
-        .headers(headers)
-        .orig_headers(header_order)
-        .build(wreq::Group::new("tor145"))
+    Emulation::builder().tls_options(tls).http2_options(http2).headers(headers).orig_headers(header_order).build(wreq::Group::new("tor145"))
 }
 
 fn http3_profile_chrome145() -> Http3Profile {

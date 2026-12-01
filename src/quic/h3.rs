@@ -54,10 +54,7 @@ pub fn decoder_preface() -> Vec<u8> {
 /// `headers` is the pseudo-headers followed by the regular headers, already
 /// arranged the way the preset wants them on the wire.
 pub fn headers_frame(headers: &[(&str, &str)]) -> Vec<u8> {
-    let fields: Vec<HeaderField> = headers
-        .iter()
-        .map(|(name, value)| HeaderField::new(*name, *value))
-        .collect();
+    let fields: Vec<HeaderField> = headers.iter().map(|(name, value)| HeaderField::new(*name, *value)).collect();
     let mut block = BytesMut::new();
     encode_stateless(&mut block, &fields).expect("stateless qpack encoding");
     frame(FRAME_HEADERS, &block)
@@ -118,11 +115,7 @@ pub fn decode_headers(payload: &[u8]) -> Result<Vec<(String, String)>, qpack::De
         .collect())
 }
 
-fn write_settings(
-    out: &mut BytesMut,
-    settings: &[H3Setting],
-    rng: &mut impl crate::quic::params::Rng,
-) {
+fn write_settings(out: &mut BytesMut, settings: &[H3Setting], rng: &mut impl crate::quic::params::Rng) {
     let mut payload = BytesMut::new();
     for setting in settings {
         let (id, value) = match setting {
@@ -194,11 +187,7 @@ mod tests {
 
     #[test]
     fn settings_keep_preset_order_and_expand_grease() {
-        let settings = [
-            H3Setting::Value(1, 65536),
-            H3Setting::Value(7, 100),
-            H3Setting::Grease,
-        ];
+        let settings = [H3Setting::Value(1, 65536), H3Setting::Value(7, 100), H3Setting::Grease];
         // N = 0 -> id 0x21, value 0x01020304.
         let mut rng = ScriptedRng::new(&[0, 0, 0, 0, 1, 2, 3, 4]);
         let preface = control_preface(&settings, &mut rng);
@@ -227,15 +216,14 @@ mod tests {
         ];
         let frame = headers_frame(&headers);
         let mut buf = BytesMut::from(&frame[..]);
-        let Frame::Headers(payload) = decode_frame(&mut buf).unwrap() else {
-            panic!("expected headers");
+        let decoded = decode_frame(&mut buf);
+        assert!(matches!(decoded, Some(Frame::Headers(_))), "a HEADERS frame decodes");
+        let Some(Frame::Headers(payload)) = decoded else {
+            return;
         };
         assert_eq!(
             decode_headers(&payload).unwrap(),
-            headers
-                .iter()
-                .map(|(n, v)| (n.to_string(), v.to_string()))
-                .collect::<Vec<_>>()
+            headers.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<Vec<_>>()
         );
     }
 
@@ -246,5 +234,83 @@ mod tests {
         assert!(decode_frame(&mut buf).is_none());
         buf.extend_from_slice(&frame[frame.len() - 1..]);
         assert_eq!(decode_frame(&mut buf), Some(Frame::Data(b"hello".to_vec())));
+    }
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+    use crate::quic::params::ScriptedRng;
+
+    #[test]
+    fn the_qpack_prefaces_name_their_stream_types() {
+        assert_eq!(encoder_preface(), vec![0x02]);
+        assert_eq!(decoder_preface(), vec![0x03]);
+    }
+
+    #[test]
+    fn decode_frame_reports_other_frames_and_stops_on_an_empty_buffer() {
+        let mut buf = BytesMut::new();
+        assert_eq!(decode_frame(&mut buf), None, "empty buffer");
+        // A frame type this client does not act on is `Other`.
+        let mut frame = BytesMut::new();
+        write_varint(&mut frame, 0x07);
+        write_varint(&mut frame, 1);
+        frame.extend_from_slice(b"x");
+        let mut buf = frame.clone();
+        assert_eq!(decode_frame(&mut buf), Some(Frame::Other));
+        assert!(buf.is_empty(), "the whole frame is consumed");
+    }
+
+    #[test]
+    fn a_truncated_frame_type_waits_for_more_bytes() {
+        // A four-byte varint needs all four bytes before it can be read.
+        let mut buf = BytesMut::from(&[0x80u8, 0x00][..]);
+        assert!(decode_frame(&mut buf).is_none());
+    }
+
+    #[test]
+    fn varints_use_all_four_lengths() {
+        assert_eq!(varint(0), [0x00]);
+        assert_eq!(varint(0x3f), [0x3f]);
+        assert_eq!(varint(0x40), [0x40, 0x40]);
+        assert_eq!(varint(0x3fff), [0x7f, 0xff]);
+        assert_eq!(varint(0x4000), [0x80, 0x00, 0x40, 0x00]);
+        assert_eq!(varint(0x3fff_ffff), [0xbf, 0xff, 0xff, 0xff]);
+        assert_eq!(varint(0x4000_0000), [0xc0, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn a_read_varint_rejects_a_short_buffer() {
+        let mut short: &[u8] = &[0xc0, 0x00];
+        assert_eq!(read_varint(&mut short), None);
+        let mut empty: &[u8] = &[];
+        assert_eq!(read_varint(&mut empty), None);
+    }
+
+    #[test]
+    fn a_grease_setting_uses_the_chrome_id_formula() {
+        // N = 0x01020304, value = 0x05060708.
+        let mut rng = ScriptedRng::new(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+        let (id, value) = grease_setting(&mut rng);
+        assert_eq!(id, 0x1f * 0x0102_0304u64 + 0x21);
+        assert_eq!(value, 0x0506_0708);
+    }
+
+    #[test]
+    fn a_settings_frame_with_only_grease_still_encodes_its_length() {
+        let settings = [H3Setting::Grease];
+        let mut rng = ScriptedRng::new(&[0; 8]);
+        let preface = control_preface(&settings, &mut rng);
+        assert_eq!(preface[0], 0x00, "control stream type");
+        assert_eq!(preface[1], 0x04, "SETTINGS frame type");
+    }
+
+    #[test]
+    fn data_and_headers_frames_carry_their_payloads() {
+        let data = data_frame(b"hello");
+        assert_eq!(data[0], 0x00, "DATA frame type");
+        let headers = headers_frame(&[(":method", "GET")]);
+        assert_eq!(headers[0], 0x01, "HEADERS frame type");
     }
 }

@@ -62,13 +62,8 @@ fn ios_webkit_versions_run_from_eleven_to_the_newest_capture() {
 
 #[test]
 fn distinct_shapes_collapse_versions_that_send_the_same_hello() {
-    let all: Vec<&str> = fingerprint::by_library("webkit")
-        .map(|record| record.name())
-        .collect();
-    let shapes: Vec<&str> = fingerprint::distinct_shapes("webkit")
-        .iter()
-        .map(|record| record.name())
-        .collect();
+    let all: Vec<&str> = fingerprint::by_library("webkit").map(|record| record.name()).collect();
+    let shapes: Vec<&str> = fingerprint::distinct_shapes("webkit").iter().map(|record| record.name()).collect();
     assert!(
         shapes.len() < all.len(),
         "expected fewer shapes than records, got {} vs {}",
@@ -77,17 +72,12 @@ fn distinct_shapes_collapse_versions_that_send_the_same_hello() {
     );
     // Safari 15.5-18.0 share one ClientHello; the representative is the newest
     // of them, so the shape list must not name 15.5 while 18.0 exists.
-    assert!(
-        shapes.contains(&"tlsclient_ios_safari18"),
-        "{shapes:?}"
-    );
+    assert!(shapes.contains(&"tlsclient_ios_safari18"), "{shapes:?}");
 }
 
 #[test]
 fn a_pool_picks_only_its_library_and_range() {
-    let pool = VersionPool::for_library("webkit")
-        .with_rule(PoolRule::RandomShape)
-        .at_least("15.0");
+    let pool = VersionPool::for_library("webkit").with_rule(PoolRule::RandomShape).at_least("15.0");
     for _ in 0..16 {
         let record = pool.pick().expect("the pool has candidates");
         assert_eq!(record.library(), "webkit", "{}", record.name());
@@ -102,25 +92,12 @@ fn a_pool_picks_only_its_library_and_range() {
 
 #[test]
 fn pool_rules_have_the_documented_meaning() {
-    let newest = VersionPool::for_library("webkit")
-        .with_rule(PoolRule::Newest)
-        .pick()
-        .expect("candidates");
-    assert!(
-        newest.version() == "26.0" || newest.version() == "27.0",
-        "{}",
-        newest.version()
-    );
+    let newest = VersionPool::for_library("webkit").with_rule(PoolRule::Newest).pick().expect("candidates");
+    assert!(newest.version() == "26.0" || newest.version() == "27.0", "{}", newest.version());
 
-    let version_pool = VersionPool::for_library("webkit")
-        .with_rule(PoolRule::RandomVersion)
-        .at_most("18.5");
+    let version_pool = VersionPool::for_library("webkit").with_rule(PoolRule::RandomVersion).at_most("18.5");
     assert!(
-        version_pool.candidates().len()
-            >= VersionPool::for_library("webkit")
-                .at_most("18.5")
-                .candidates()
-                .len(),
+        version_pool.candidates().len() >= VersionPool::for_library("webkit").at_most("18.5").candidates().len(),
         "RandomVersion must not collapse shapes"
     );
 }
@@ -210,9 +187,7 @@ fn safari_27_is_reachable_through_the_presets() {
     assert_eq!(mac.name(), "safari270");
 
     // A pool over webkit contains it, and picking builds a client.
-    let pool = VersionPool::for_library("webkit")
-        .with_rule(PoolRule::RandomVersion)
-        .at_least("27.0");
+    let pool = VersionPool::for_library("webkit").with_rule(PoolRule::RandomVersion).at_least("27.0");
     let candidates = pool.candidates();
     assert!(
         candidates.iter().any(|entry| entry.name() == "safari270_ios"),
@@ -231,8 +206,7 @@ fn the_newest_webkit_entry_is_safari_27() {
     let newest = entries.first().expect("webkit has entries");
     assert_eq!(newest.version(), "27.0", "{}", newest.name());
     assert!(
-        ["safari270_ios", "safari260_ios", "ios_safari26"]
-            .contains(&newest.name()),
+        ["safari270_ios", "safari260_ios", "ios_safari26"].contains(&newest.name()),
         "{}",
         newest.name()
     );
@@ -246,10 +220,7 @@ fn the_third_party_ios_stacks_are_enumerable_too() {
     let libraries = fingerprint::libraries();
     for library in ["swiftnio", "cronet"] {
         assert!(libraries.contains(&library), "{library} missing: {libraries:?}");
-        assert!(
-            !fingerprint::versions(library).is_empty(),
-            "{library} exposes no version"
-        );
+        assert!(!fingerprint::versions(library).is_empty(), "{library} exposes no version");
         let pool = VersionPool::for_library(library);
         let entry = pool.pick().expect(library);
         assert_eq!(entry.library(), library);

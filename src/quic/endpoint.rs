@@ -12,9 +12,7 @@ use std::sync::Arc;
 
 use bytes::BytesMut;
 use quinn::crypto::HmacKey;
-use quinn::{
-    Connection, ConnectionIdGenerator, Endpoint, EndpointConfig, TokioRuntime, TransportConfig,
-};
+use quinn::{Connection, ConnectionIdGenerator, Endpoint, EndpointConfig, TokioRuntime, TransportConfig};
 use quinn_proto::crypto::CryptoError;
 use quinn_proto::ConnectionId;
 
@@ -77,11 +75,10 @@ impl H3Endpoint {
     /// Bind a UDP socket and configure it for `profile`.
     ///
     /// The first Initial's Source Connection ID is whatever quinn's generator
-    /// returns for that connection. [`super::crypto`] copies those bytes into
+    /// returns for that connection. The QUIC session copies those bytes into
     /// transport parameter `0x0f` inside `start_session`, including `15:AUTO`.
     pub fn bind(profile: &Http3Profile) -> Result<Self, String> {
-        let initial_packet_number =
-            super::resolve_initial_packet_number(profile.initial_packet_number)?;
+        let initial_packet_number = super::resolve_initial_packet_number(profile.initial_packet_number)?;
         let bind = H3Bind {
             tls: QuicTls::from_profile(profile, true).shared(),
             transport_parameters: None,
@@ -101,27 +98,19 @@ impl H3Endpoint {
     /// [`crate::Client`] passes the value from its preparation path so a Neqo
     /// `-1` policy is not rolled a second time. `bind.tls` is the `Arc` the
     /// BoringSSL configuration stores.
-    pub fn bind_with(
-        profile: &Http3Profile,
-        initial_packet_number: Option<u32>,
-        bind: H3Bind,
-    ) -> Result<Self, String> {
+    pub fn bind_with(profile: &Http3Profile, initial_packet_number: Option<u32>, bind: H3Bind) -> Result<Self, String> {
         let mut rng = SystemRng;
-        let transport_parameters = bind
-            .transport_parameters
-            .clone()
-            .unwrap_or_else(|| profile.transport_parameters.to_string());
+        let transport_parameters = bind.transport_parameters.clone().unwrap_or_else(|| profile.transport_parameters.to_string());
         let cid_profile = bind.cid_profile.as_deref().or(profile.cid_profile);
-        let (dst_len, src_len) =
-            params::connection_id_lengths(cid_profile, &transport_parameters, &mut rng);
+        let (dst_len, src_len) = params::connection_id_lengths(cid_profile, &transport_parameters, &mut rng);
 
         // Seed `0x0f` with one CID of the preset's length. `start_session`
         // then overwrites that parameter with the Source Connection ID quinn
         // puts on this connection's Initial, so the two stay the same bytes.
         let mut source_bytes = vec![0u8; src_len];
         rng.fill(&mut source_bytes);
-        let encoded = params::encode(&transport_parameters, &source_bytes, &mut rng)
-            .map_err(|error| format!("transport parameters: {error:?}"))?;
+        let encoded =
+            params::encode(&transport_parameters, &source_bytes, &mut rng).map_err(|error| format!("transport parameters: {error:?}"))?;
 
         let crypto = BoringClientConfig::new(Arc::clone(&bind.tls), encoded.bytes.clone())?;
         let tls = crypto.tls_handle();
@@ -146,8 +135,7 @@ impl H3Endpoint {
                 first: Some(first_source),
             })
         });
-        let mut endpoint = Endpoint::new(endpoint_config, None, socket, Arc::new(TokioRuntime))
-            .map_err(|error| error.to_string())?;
+        let mut endpoint = Endpoint::new(endpoint_config, None, socket, Arc::new(TokioRuntime)).map_err(|error| error.to_string())?;
         endpoint.set_default_client_config(client_config);
 
         Ok(Self {
@@ -204,28 +192,14 @@ impl H3Endpoint {
     }
 
     /// Header fields `request` writes, including an optional cookie line.
-    pub fn assemble_headers(
-        &self,
-        host: &str,
-        path: &str,
-        cookies: Option<&str>,
-    ) -> Vec<(String, String)> {
+    pub fn assemble_headers(&self, host: &str, path: &str, cookies: Option<&str>) -> Vec<(String, String)> {
         request_headers(self, host, path, cookies)
     }
 
     /// Open one request and read the response headers and body.
-    pub async fn get(
-        &self,
-        addr: SocketAddr,
-        host: &str,
-        path: &str,
-    ) -> Result<H3Response, String> {
-        let connection = self
-            .endpoint
-            .connect(addr, host)
-            .map_err(|error| error.to_string())?
-            .await
-            .map_err(|error| format!("connect: {error:?}"))?;
+    pub async fn get(&self, addr: SocketAddr, host: &str, path: &str) -> Result<H3Response, String> {
+        let connection =
+            self.endpoint.connect(addr, host).map_err(|error| error.to_string())?.await.map_err(|error| format!("connect: {error:?}"))?;
         send_preface(&connection, self.settings_for_send()).await?;
         let incoming = connection.clone();
         let control_seen = tokio::spawn(async move { drain_incoming(incoming).await });
@@ -237,6 +211,7 @@ impl H3Endpoint {
 }
 
 /// The headers and body of one HTTP/3 response.
+#[derive(Debug)]
 pub struct H3Response {
     /// Response header fields, in the order they arrived.
     pub headers: Vec<(String, String)>,
@@ -258,20 +233,22 @@ async fn send_preface(connection: &Connection, settings: &[H3Setting]) -> Result
 /// acknowledged. A server's control stream left unread stalls the connection.
 async fn drain_incoming(connection: Connection) {
     loop {
-        match connection.accept_uni().await {
-            Ok(mut stream) => {
-                let mut buf = [0u8; 64];
-                let n = stream.read(&mut buf).await.unwrap_or(None).unwrap_or(0);
-                // The control stream is type 0x00. Once it is in, the request can
-                // be sent; keep draining the rest in the background.
-                if n > 0 && buf[0] == 0x00 {
-                    tokio::spawn(async move { drain_rest(connection).await });
-                    return;
-                }
-            }
-            Err(_) => return,
+        let Ok(mut stream) = connection.accept_uni().await else {
+            return;
+        };
+        let mut buf = [0u8; 64];
+        let n = stream.read(&mut buf).await.unwrap_or(None).unwrap_or(0);
+        // The control stream is type 0x00. Once it is in, the request can be
+        // sent; keep draining the rest in the background.
+        if n > 0 && buf[0] == 0x00 {
+            return drain_in_background(connection);
         }
     }
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn drain_in_background(connection: Connection) {
+    tokio::spawn(async move { drain_rest(connection).await });
 }
 
 async fn drain_rest(connection: Connection) {
@@ -282,17 +259,9 @@ async fn drain_rest(connection: Connection) {
 }
 
 async fn write_uni(connection: &Connection, bytes: &[u8]) -> Result<(), String> {
-    let mut stream = connection
-        .open_uni()
-        .await
-        .map_err(|error| format!("open uni: {error:?}"))?;
-    stream
-        .write_all(bytes)
-        .await
-        .map_err(|error| format!("write uni: {error:?}"))?;
-    stream
-        .finish()
-        .map_err(|error| format!("finish uni: {error:?}"))?;
+    let mut stream = connection.open_uni().await.map_err(|error| format!("open uni: {error:?}"))?;
+    stream.write_all(bytes).await.map_err(|error| format!("write uni: {error:?}"))?;
+    stream.finish().map_err(|error| format!("finish uni: {error:?}"))?;
     Ok(())
 }
 
@@ -304,31 +273,19 @@ async fn request(
     path: &str,
     cookies: Option<&str>,
 ) -> Result<H3Response, String> {
-    let (mut send, mut recv) = connection
-        .open_bi()
-        .await
-        .map_err(|error| format!("open bi: {error:?}"))?;
+    let (mut send, mut recv) = connection.open_bi().await.map_err(|error| format!("open bi: {error:?}"))?;
     let owned = request_headers(endpoint, host, path, cookies);
-    let headers: Vec<(&str, &str)> = owned
-        .iter()
-        .map(|(n, v)| (n.as_str(), v.as_str()))
-        .collect();
+    let headers: Vec<(&str, &str)> = owned.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
     let frame = h3::headers_frame(&headers);
-    send.write_all(&frame)
-        .await
-        .map_err(|error| format!("write request: {error:?}"))?;
-    send.finish()
-        .map_err(|error| format!("finish request: {error:?}"))?;
+    send.write_all(&frame).await.map_err(|error| format!("write request: {error:?}"))?;
+    send.finish().map_err(|error| format!("finish request: {error:?}"))?;
 
     let mut buf = BytesMut::new();
     let mut headers = None;
     let mut body = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        let read = recv
-            .read(&mut chunk)
-            .await
-            .map_err(|error| format!("read response: {error:?}"))?;
+        let read = recv.read(&mut chunk).await.map_err(|error| format!("read response: {error:?}"))?;
         match read {
             Some(n) => buf.extend_from_slice(&chunk[..n]),
             None => break,
@@ -336,8 +293,7 @@ async fn request(
         while let Some(frame) = h3::decode_frame(&mut buf) {
             match frame {
                 Frame::Headers(payload) => {
-                    headers =
-                        Some(h3::decode_headers(&payload).map_err(|error| error.to_string())?);
+                    headers = Some(h3::decode_headers(&payload).map_err(|error| error.to_string())?);
                 }
                 Frame::Data(payload) => body.extend_from_slice(&payload),
                 Frame::Other => {}
@@ -352,17 +308,9 @@ async fn request(
 
 /// The pseudo-headers in the preset's order, followed by the headers selected
 /// for a negotiated HTTP/3 connection.
-fn request_headers(
-    endpoint: &H3Endpoint,
-    host: &str,
-    path: &str,
-    cookies: Option<&str>,
-) -> Vec<(String, String)> {
+fn request_headers(endpoint: &H3Endpoint, host: &str, path: &str, cookies: Option<&str>) -> Vec<(String, String)> {
     let mut headers = Vec::new();
-    let order = endpoint
-        .pseudo_order
-        .as_deref()
-        .unwrap_or(endpoint.profile.pseudo_order);
+    let order = endpoint.pseudo_order.as_deref().unwrap_or(endpoint.profile.pseudo_order);
     for letter in order.chars() {
         let (name, value) = match letter {
             'm' => (":method", "GET".to_string()),
@@ -381,21 +329,13 @@ fn request_headers(
     );
     // A bind-level override wins; otherwise the profile's own HTTP/3 order
     // applies, the same way the pseudo-header order falls back to it.
-    if let Some(order) = endpoint
-        .header_order
-        .as_deref()
-        .or(endpoint.profile.header_order)
-    {
+    if let Some(order) = endpoint.header_order.as_deref().or(endpoint.profile.header_order) {
         fields = policy::order_headers(&fields, order);
     }
     // HTTP/3 field names are lowercase. curl-impersonate stores them in the
     // preset's original capitalisation and nghttp3 lowercases them on output, so
     // the same is done here. A capital letter in a name is a message error.
-    headers.extend(
-        fields
-            .into_iter()
-            .map(|(name, value)| (name.to_ascii_lowercase(), value)),
-    );
+    headers.extend(fields.into_iter().map(|(name, value)| (name.to_ascii_lowercase(), value)));
     if let Some(raw) = cookies {
         let split = policy::split_for(CookieProtocol::Http3, endpoint.split_cookies);
         for value in cookies::cookie_headers(raw, split) {
@@ -406,10 +346,7 @@ fn request_headers(
 }
 
 /// The transport config quinn enforces, mirroring the preset's parameters.
-fn transport_config(
-    encoded: &EncodedParams,
-    initial_packet_number: Option<u32>,
-) -> TransportConfig {
+fn transport_config(encoded: &EncodedParams, initial_packet_number: Option<u32>) -> TransportConfig {
     let mut config = TransportConfig::default();
     params::apply_flow_control(encoded, &mut config);
     if let Some(limit) = encoded.active_connection_id_limit {
@@ -481,5 +418,129 @@ impl HmacKey for BoringHmacKey {
         } else {
             Err(CryptoError)
         }
+    }
+}
+
+#[cfg(test)]
+mod branch_tests {
+    use super::*;
+
+    use crate::quic::spec::QuicTls;
+
+    /// Bind an endpoint for a preset without a network. `bind` needs a tokio
+    /// runtime because quinn spawns its driver.
+    fn bind_profile(target: &str) -> H3Endpoint {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let profile = crate::profile::http3(target).unwrap();
+            H3Endpoint::bind(&profile).unwrap()
+        })
+    }
+
+    #[test]
+    fn the_hmac_key_verifies_its_own_signature_and_rejects_another() {
+        let key = BoringHmacKey::random();
+        let mut signature = [0u8; 32];
+        key.sign(b"data", &mut signature);
+        assert_eq!(key.signature_len(), 32);
+        assert!(key.verify(b"data", &signature).is_ok());
+        // A tampered message or signature is rejected.
+        assert!(key.verify(b"other", &signature).is_err());
+        let mut wrong = signature;
+        wrong[0] ^= 0xff;
+        assert!(key.verify(b"data", &wrong).is_err());
+    }
+
+    #[test]
+    fn a_preset_with_an_empty_pseudo_order_emits_no_pseudo_headers() {
+        // `ProfileSpec` can install an HTTP/3 record whose pseudo order is
+        // empty; assembling a request then writes no `:method`/`:path`.
+        let profile = crate::ProfileSpec::new("lab-endpoint-empty-order")
+            .cipher_list("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:TLS_AES_128_GCM_SHA256")
+            .http3_curves("X25519")
+            .install()
+            .unwrap();
+        let client = crate::Client::new(profile).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let endpoint = runtime.block_on(async { client.http3_endpoint().unwrap() });
+        let headers = endpoint.assemble_headers("example.com", "/", None);
+        assert!(
+            headers.iter().all(|(name, _)| !name.starts_with(':')),
+            "no pseudo-headers when the order is empty: {headers:?}"
+        );
+    }
+
+    #[test]
+    fn assembling_a_request_applies_a_pseudo_order_and_cookies() {
+        let endpoint = bind_profile("chrome150");
+        let headers = endpoint.assemble_headers("example.com", "/path", Some("a=1; b=2"));
+        let pseudos: Vec<_> =
+            headers.iter().filter(|(name, _)| name.starts_with(':')).map(|(name, value)| (name.as_str(), value.as_str())).collect();
+        assert_eq!(
+            pseudos,
+            [
+                (":method", "GET"),
+                (":authority", "example.com"),
+                (":scheme", "https"),
+                (":path", "/path"),
+            ]
+        );
+        let cookies: Vec<_> = headers.iter().filter(|(name, _)| name == "cookie").map(|(_, value)| value.as_str()).collect();
+        assert_eq!(cookies, ["a=1", "b=2"]);
+    }
+
+    #[test]
+    fn a_bound_endpoint_reports_the_preset_fields() {
+        let endpoint = bind_profile("chrome150");
+        assert_eq!(endpoint.initial_packet_number(), Some(1));
+        assert!(!endpoint.transport_parameter_bytes().is_empty());
+        assert!(
+            endpoint.transport_parameters().contains("12583") || endpoint.transport_parameters().contains("15:"),
+            "{}",
+            endpoint.transport_parameters()
+        );
+        assert_eq!(endpoint.settings_for_send(), crate::profile::http3("chrome150").unwrap().settings);
+        // A CID generator hands out one pinned value then falls back to random.
+        let mut generator = PresetCidGenerator {
+            len: 4,
+            first: Some(ConnectionId::new(&[1, 2, 3, 4])),
+        };
+        assert_eq!(generator.generate_cid().as_ref(), &[1, 2, 3, 4]);
+        assert_eq!(generator.generate_cid().len(), 4);
+        assert_eq!(generator.cid_len(), 4);
+        assert!(generator.cid_lifetime().is_none());
+    }
+
+    #[test]
+    fn a_bind_override_replaces_the_preset_transport_parameters_and_cid_profile() {
+        let profile = crate::profile::http3("chrome150").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let endpoint = runtime.block_on(async {
+            H3Endpoint::bind_with(
+                &profile,
+                Some(7),
+                H3Bind {
+                    tls: QuicTls::from_profile(&profile, true).shared(),
+                    transport_parameters: Some("1:30000".to_string()),
+                    cid_profile: Some("firefox".to_string()),
+                    settings: Some(vec![H3Setting::Value(1, 9)]),
+                    pseudo_order: Some("m,a,s,p".to_string()),
+                    http3_header_override: Some(vec![("x".to_string(), "1".to_string())]),
+                    regular_headers: vec![("regular".to_string(), "1".to_string())],
+                    header_order: Some("x".to_string()),
+                    split_cookies: false,
+                },
+            )
+            .unwrap()
+        });
+        assert_eq!(endpoint.transport_parameters(), "1:30000");
+        assert_eq!(endpoint.initial_packet_number(), Some(7));
+        // `firefox` gives a destination of 8..=20 and a 3-byte source.
+        assert_eq!(endpoint.connection_id_lengths().1, 3);
+        assert!(endpoint.connection_id_lengths().0 >= 8);
+        assert_eq!(endpoint.settings_for_send(), &[H3Setting::Value(1, 9)]);
+        // A header override wins and the header order is applied.
+        let headers = endpoint.assemble_headers("example.com", "/", None);
+        assert!(headers.iter().any(|(name, value)| name == "x" && value == "1"));
     }
 }

@@ -1,3 +1,6 @@
+#![allow(unexpected_cfgs)]
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+
 //! Rust rewrite of [curl-impersonate](https://github.com/lexiforest/curl-impersonate).
 //!
 //! curl-impersonate is a patched curl plus a patched BoringSSL. This crate keeps

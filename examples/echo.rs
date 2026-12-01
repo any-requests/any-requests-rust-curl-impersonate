@@ -12,15 +12,10 @@ use rust_curl_impersonate::{Client, Profile};
 async fn main() -> rust_curl_impersonate::Result<()> {
     let mut args = std::env::args().skip(1);
     let target = args.next().unwrap_or_else(|| "chrome150".to_string());
-    let url = args
-        .next()
-        .unwrap_or_else(|| "https://tls.peet.ws/api/all".to_string());
-    let profile =
-        Profile::find(&target).unwrap_or_else(|| panic!("{target} is not a known target"));
+    let url = args.next().unwrap_or_else(|| "https://tls.peet.ws/api/all".to_string());
+    let profile = Profile::find(&target).unwrap_or_else(|| panic!("{target} is not a known target"));
 
-    let client = Client::builder(profile)
-        .timeout(std::time::Duration::from_secs(20))
-        .build()?;
+    let client = Client::builder(profile).timeout(std::time::Duration::from_secs(20)).build()?;
 
     let response = client.get(&url).send().await?;
     println!("status: {}", response.status());

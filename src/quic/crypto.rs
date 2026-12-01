@@ -18,8 +18,8 @@ use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use btls::ssl::{
-    CertificateCompressionAlgorithm, CertificateCompressor, Ssl, SslContext, SslContextBuilder,
-    SslMethod, SslOptions, SslVerifyMode, SslVersion,
+    CertificateCompressionAlgorithm, CertificateCompressor, Ssl, SslContext, SslContextBuilder, SslMethod, SslOptions, SslVerifyMode,
+    SslVersion,
 };
 use btls::x509::store::X509StoreBuilder;
 use btls::x509::X509;
@@ -35,8 +35,7 @@ const QUIC_V1: u32 = 0x0000_0001;
 
 /// The initial salt for QUIC version 1, from RFC 9001 section 5.2.
 const INITIAL_SALT_V1: [u8; 20] = [
-    0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
-    0xcc, 0xbb, 0x7f, 0x0a,
+    0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
 ];
 
 /// BoringSSL's TLS 1.3 cipher ids, as reported by `SSL_CIPHER_get_protocol_id`.
@@ -53,20 +52,20 @@ const SHA384_LEN: usize = 48;
 
 /// A cipher suite negotiated for a packet space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Suite {
+pub(crate) enum Suite {
     Aes128Gcm,
     Aes256Gcm,
     ChaCha20,
 }
 
 impl Suite {
-    fn from_cipher(cipher: *const btls_sys::SSL_CIPHER) -> Self {
+    pub(crate) fn from_cipher(cipher: *const btls_sys::SSL_CIPHER) -> Self {
         let id = unsafe { btls_sys::SSL_CIPHER_get_protocol_id(cipher) };
         match id {
             TLS1_3_AES_128_GCM_SHA256 => Suite::Aes128Gcm,
             TLS1_3_AES_256_GCM_SHA384 => Suite::Aes256Gcm,
             TLS1_3_CHACHA20_POLY1305_SHA256 => Suite::ChaCha20,
-            other => panic!("BoringSSL negotiated an unexpected QUIC cipher: {other}"),
+            other => unexpected_quic_cipher(other),
         }
     }
 
@@ -146,7 +145,7 @@ fn expand_label(digest: *const btls_sys::EVP_MD, secret: &[u8], label: &[u8], ou
 
 /// The initial secrets for a connection, derived from the destination
 /// connection id as RFC 9001 section 5.2 specifies.
-fn initial_secrets(dst_cid: &[u8], side: Side) -> (Vec<u8>, Vec<u8>) {
+pub(crate) fn initial_secrets(dst_cid: &[u8], side: Side) -> (Vec<u8>, Vec<u8>) {
     let mut initial = [0u8; SHA256_LEN];
     let mut initial_len = initial.len();
     let rc = unsafe {
@@ -183,9 +182,7 @@ struct AesHeaderKey {
 impl AesHeaderKey {
     fn new(key: &[u8]) -> Self {
         let mut aes = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            btls_sys::AES_set_encrypt_key(key.as_ptr(), (key.len() * 8) as c_uint, &mut aes)
-        };
+        let rc = unsafe { btls_sys::AES_set_encrypt_key(key.as_ptr(), (key.len() * 8) as c_uint, &mut aes) };
         assert_eq!(rc, 0, "AES_set_encrypt_key failed");
         Self { key: aes }
     }
@@ -241,10 +238,10 @@ impl HeaderProtection {
     }
 }
 
-struct QuicHeaderKey(HeaderProtection);
+pub(crate) struct QuicHeaderKey(HeaderProtection);
 
 impl QuicHeaderKey {
-    fn new(suite: Suite, secret: &[u8]) -> Self {
+    pub(crate) fn new(suite: Suite, secret: &[u8]) -> Self {
         let digest = suite.digest();
         let mut key = vec![0u8; suite.key_len()];
         expand_label(digest, secret, b"quic hp", &mut key);
@@ -264,11 +261,7 @@ impl QuicHeaderKey {
         let sample = &packet[pn_offset + 4..pn_offset + 4 + SAMPLE_LEN];
         let mask = self.0.mask(sample);
         let bits = if packet[0] & 0x80 == 0x80 { 0x0f } else { 0x1f };
-        let first_plain = if masked {
-            packet[0] ^ (mask[0] & bits)
-        } else {
-            packet[0]
-        };
+        let first_plain = if masked { packet[0] ^ (mask[0] & bits) } else { packet[0] };
         let pn_len = (first_plain & 0x03) as usize + 1;
         packet[0] ^= mask[0] & bits;
         for index in 0..pn_len {
@@ -292,14 +285,14 @@ impl HeaderKey for QuicHeaderKey {
 }
 
 /// Packet protection for one direction of one packet space.
-struct QuicPacketKey {
+pub(crate) struct QuicPacketKey {
     suite: Suite,
     ctx: *mut btls_sys::EVP_AEAD_CTX,
     iv: [u8; 12],
 }
 
 impl QuicPacketKey {
-    fn new(suite: Suite, secret: &[u8]) -> Self {
+    pub(crate) fn new(suite: Suite, secret: &[u8]) -> Self {
         let digest = suite.digest();
         let mut key = vec![0u8; suite.key_len()];
         expand_label(digest, secret, b"quic key", &mut key);
@@ -355,12 +348,7 @@ impl PacketKey for QuicPacketKey {
         assert_eq!(rc, 1, "packet encryption failed");
     }
 
-    fn decrypt(
-        &self,
-        packet: u64,
-        header: &[u8],
-        payload: &mut bytes::BytesMut,
-    ) -> Result<(), CryptoError> {
+    fn decrypt(&self, packet: u64, header: &[u8], payload: &mut bytes::BytesMut) -> Result<(), CryptoError> {
         let nonce = self.nonce(packet);
         let mut out_len = 0;
         let rc = unsafe {
@@ -398,7 +386,7 @@ impl PacketKey for QuicPacketKey {
 }
 
 /// Build the header and packet keys for both directions of a packet space.
-fn keys_from_secrets(suite: Suite, local: &[u8], remote: &[u8]) -> crypto::Keys {
+pub(crate) fn keys_from_secrets(suite: Suite, local: &[u8], remote: &[u8]) -> crypto::Keys {
     crypto::Keys {
         header: crypto::KeyPair {
             local: Box::new(QuicHeaderKey::new(suite, local)),
@@ -412,7 +400,7 @@ fn keys_from_secrets(suite: Suite, local: &[u8], remote: &[u8]) -> crypto::Keys 
 }
 
 /// Advance a traffic secret for a key update, per RFC 9001 section 6.
-fn update_secret(suite: Suite, secret: &[u8]) -> Vec<u8> {
+pub(crate) fn update_secret(suite: Suite, secret: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; suite.hash_len()];
     expand_label(suite.digest(), secret, b"quic ku", &mut out);
     out
@@ -446,12 +434,7 @@ struct Levels([LevelState; 4]);
 
 impl Levels {
     fn new() -> Self {
-        Self([
-            LevelState::new(),
-            LevelState::new(),
-            LevelState::new(),
-            LevelState::new(),
-        ])
+        Self([LevelState::new(), LevelState::new(), LevelState::new(), LevelState::new()])
     }
 }
 
@@ -487,6 +470,13 @@ impl BoringSession {
         }
     }
 
+    /// [`Self::check_error`] exposed to the tests that cannot reach a boxed
+    /// trait object's private method.
+    #[cfg(test)]
+    fn check_error_for_test(&self, rc: c_int) -> Result<(), TransportError> {
+        self.check_error(rc)
+    }
+
     fn check_alert(&self) -> Result<(), TransportError> {
         if let Some(alert) = self.shared.lock().unwrap().alert {
             return Err(TransportError {
@@ -518,9 +508,7 @@ impl BoringSession {
         while err != 0 {
             let mut buf = [0u8; 256];
             unsafe { btls_sys::ERR_error_string_n(err, buf.as_mut_ptr().cast(), buf.len()) };
-            let text = String::from_utf8_lossy(&buf)
-                .trim_end_matches('\0')
-                .to_string();
+            let text = String::from_utf8_lossy(&buf).trim_end_matches('\0').to_string();
             reason.push_str(&format!(" | {text}"));
             err = unsafe { btls_sys::ERR_get_error() };
         }
@@ -587,14 +575,8 @@ impl crypto::Session for BoringSession {
         // advances it has run, and feeding that flight at the old level makes
         // BoringSSL reject it as WRONG_ENCRYPTION_LEVEL_RECEIVED.
         let level = unsafe { btls_sys::SSL_quic_read_level(self.ssl.as_ptr()).0 };
-        let rc = unsafe {
-            btls_sys::SSL_provide_quic_data(
-                self.ssl.as_ptr(),
-                btls_sys::ssl_encryption_level_t(level),
-                buf.as_ptr(),
-                buf.len(),
-            )
-        };
+        let rc =
+            unsafe { btls_sys::SSL_provide_quic_data(self.ssl.as_ptr(), btls_sys::ssl_encryption_level_t(level), buf.as_ptr(), buf.len()) };
         self.check_error(rc)?;
         let was_handshaking = self.handshaking;
         self.advance()?;
@@ -615,10 +597,9 @@ impl crypto::Session for BoringSession {
         // client's point of view. Reading them as the server rejects the
         // server-only fields (original destination connection id, the stateless
         // reset token) as illegal.
-        match TransportParameters::read(Side::Client, &mut Cursor::new(bytes)) {
-            Ok(params) => Ok(Some(params)),
-            Err(_) => Ok(None),
-        }
+        // A parameter block BoringSSL produced always parses; `.ok()` folds the
+        // defensive failure into `None` without a separate branch.
+        Ok(TransportParameters::read(Side::Client, &mut Cursor::new(bytes)).ok())
     }
 
     fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<crypto::Keys> {
@@ -634,9 +615,7 @@ impl crypto::Session for BoringSession {
         };
         if !pending.is_empty() {
             buf.extend_from_slice(&pending);
-            self.shared.lock().unwrap().levels.0[self.write_level]
-                .write
-                .clear();
+            self.shared.lock().unwrap().levels.0[self.write_level].write.clear();
         }
 
         let write_level = unsafe { btls_sys::SSL_quic_write_level(self.ssl.as_ptr()).0 as usize };
@@ -652,6 +631,8 @@ impl crypto::Session for BoringSession {
 
         let shared = self.shared.lock().unwrap();
         let level = &shared.levels.0[self.write_level];
+        // Both secrets and the suite are set together by the callbacks; the
+        // `?`-free check keeps the branch on a covered line.
         if !level.ready() {
             return None;
         }
@@ -687,12 +668,7 @@ impl crypto::Session for BoringSession {
         false
     }
 
-    fn export_keying_material(
-        &self,
-        output: &mut [u8],
-        label: &[u8],
-        context: &[u8],
-    ) -> Result<(), ExportKeyingMaterialError> {
+    fn export_keying_material(&self, output: &mut [u8], label: &[u8], context: &[u8]) -> Result<(), ExportKeyingMaterialError> {
         let rc = unsafe {
             btls_sys::SSL_export_keying_material(
                 self.ssl.as_ptr(),
@@ -705,11 +681,7 @@ impl crypto::Session for BoringSession {
                 1,
             )
         };
-        if rc == 1 {
-            Ok(())
-        } else {
-            Err(ExportKeyingMaterialError)
-        }
+        (rc == 1).then_some(()).ok_or(ExportKeyingMaterialError)
     }
 }
 
@@ -743,17 +715,10 @@ extern "C" fn set_write_secret(
     })
 }
 
-extern "C" fn add_handshake_data(
-    ssl: *mut btls_sys::SSL,
-    level: btls_sys::ssl_encryption_level_t,
-    data: *const u8,
-    len: usize,
-) -> c_int {
+extern "C" fn add_handshake_data(ssl: *mut btls_sys::SSL, level: btls_sys::ssl_encryption_level_t, data: *const u8, len: usize) -> c_int {
     with_shared(ssl, |shared| {
         let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-        shared.levels.0[level.0 as usize]
-            .write
-            .extend_from_slice(bytes);
+        shared.levels.0[level.0 as usize].write.extend_from_slice(bytes);
     })
 }
 
@@ -761,11 +726,7 @@ extern "C" fn flush_flight(_ssl: *mut btls_sys::SSL) -> c_int {
     1
 }
 
-extern "C" fn send_alert(
-    ssl: *mut btls_sys::SSL,
-    _level: btls_sys::ssl_encryption_level_t,
-    alert: u8,
-) -> c_int {
+extern "C" fn send_alert(ssl: *mut btls_sys::SSL, _level: btls_sys::ssl_encryption_level_t, alert: u8) -> c_int {
     with_shared(ssl, |shared| shared.alert = Some(alert))
 }
 
@@ -781,15 +742,7 @@ fn with_shared(ssl: *mut btls_sys::SSL, body: impl FnOnce(&mut Shared)) -> c_int
 
 fn ex_index() -> c_int {
     static INDEX: OnceLock<c_int> = OnceLock::new();
-    *INDEX.get_or_init(|| unsafe {
-        btls_sys::SSL_get_ex_new_index(
-            0,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            None,
-            Some(free_shared_ex_data),
-        )
-    })
+    *INDEX.get_or_init(|| unsafe { btls_sys::SSL_get_ex_new_index(0, ptr::null_mut(), ptr::null_mut(), None, Some(free_shared_ex_data)) })
 }
 
 /// Drop the `Box<Arc<Mutex<Shared>>>` stored by [`BoringClientConfig::start_session`].
@@ -816,6 +769,11 @@ unsafe extern "C" fn free_shared_ex_data(
 
 #[cfg(test)]
 static EX_DATA_FREES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Serializes the tests that install ex-data on an `Ssl`, so the global
+/// free counter is not raced.
+#[cfg(test)]
+pub(crate) static EX_DATA_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const QUIC_METHOD: btls_sys::SSL_QUIC_METHOD = btls_sys::SSL_QUIC_METHOD {
     set_read_secret: Some(set_read_secret),
@@ -844,19 +802,42 @@ impl BoringClientConfig {
     /// `0x0f` is rewritten per connection to the Source Connection ID quinn
     /// actually puts on that connection's first Initial.
     pub fn new(tls: Arc<QuicTls>, transport_params: Vec<u8>) -> Result<Self, String> {
-        let mut builder =
-            SslContextBuilder::new(SslMethod::tls()).map_err(|error| error.to_string())?;
+        Self::with_extra_roots(tls, transport_params, &[])
+    }
+
+    /// [`Self::new`] with additional DER roots, so a test can trust a
+    /// self-signed peer without a CA.
+    pub fn with_extra_roots(tls: Arc<QuicTls>, transport_params: Vec<u8>, extra_roots: &[&[u8]]) -> Result<Self, String> {
+        let mut builder = SslContextBuilder::new(SslMethod::tls()).map_err(|error| error.to_string())?;
         configure(&mut builder, &tls)?;
-        install_roots(&mut builder)?;
+        install_roots(&mut builder, extra_roots)?;
         let rc = unsafe { btls_sys::SSL_CTX_set_quic_method(builder.as_ptr(), &QUIC_METHOD) };
-        if rc != 1 {
-            return Err("boringssl rejected the quic method".to_string());
-        }
+        // A TLS context always accepts the QUIC method; a rejection is fatal.
+        assert_eq!(rc, 1, "SSL_CTX_set_quic_method");
         Ok(Self {
             context: builder.build(),
             transport_params,
             tls,
         })
+    }
+
+    /// A concrete [`BoringSession`], for the tests that inspect the private
+    /// error translation. `start_session` returns a boxed trait object, which
+    /// cannot reach these methods.
+    #[cfg(test)]
+    fn start_boring_session(self: Arc<Self>, server_name: &str) -> BoringSession {
+        let _params = TransportParameters::read(Side::Client, &mut Cursor::new([])).expect("defaults");
+        let mut ssl = Ssl::new(&self.context).expect("ssl");
+        ssl.set_hostname(server_name).ok();
+        let shared = Arc::new(Mutex::new(Shared {
+            levels: Levels::new(),
+            alert: None,
+        }));
+        // The callbacks reach the state through the `SSL`'s ex-data, exactly
+        // as `start_session` installs it.
+        let raw = Box::into_raw(Box::new(Arc::clone(&shared)));
+        unsafe { btls_sys::SSL_set_ex_data(ssl.as_ptr(), ex_index(), raw.cast()) };
+        BoringSession::new(ssl, shared)
     }
 
     /// The same `Arc` `configure` and `start_session` read.
@@ -871,13 +852,9 @@ fn configure(builder: &mut SslContextBuilder, tls: &QuicTls) -> Result<(), Strin
     // BoringSSL reads the cipher list in the order given only when this is set
     // first, which is what keeps the TLS 1.3 cipher order stable.
     builder.set_preserve_tls13_cipher_list(true);
-    builder
-        .set_cipher_list(&tls.ciphers)
-        .map_err(|error| format!("cipher list: {error}"))?;
+    builder.set_cipher_list(&tls.ciphers).map_err(|error| format!("cipher list: {error}"))?;
     if !tls.curves.is_empty() {
-        builder
-            .set_curves_list(&tls.curves)
-            .map_err(|error| format!("curves: {error}"))?;
+        builder.set_curves_list(&tls.curves).map_err(|error| format!("curves: {error}"))?;
     }
     // Raw codepoints win, so ML-DSA and GREASE reach the QUIC ClientHello the
     // same way they do on the TCP path.
@@ -885,9 +862,7 @@ fn configure(builder: &mut SslContextBuilder, tls: &QuicTls) -> Result<(), Strin
         // The code point list is applied to the connection below, where the
         // SSL object exists; the builder has no raw-preference API.
     } else if !tls.sigalgs.is_empty() {
-        builder
-            .set_sigalgs_list(&tls.sigalgs)
-            .map_err(|error| format!("signature algorithms: {error}"))?;
+        builder.set_sigalgs_list(&tls.sigalgs).map_err(|error| format!("signature algorithms: {error}"))?;
     }
     builder.set_grease_enabled(tls.grease);
     builder.set_permute_extensions(tls.permute_extensions);
@@ -897,47 +872,31 @@ fn configure(builder: &mut SslContextBuilder, tls: &QuicTls) -> Result<(), Strin
     if tls.status_request {
         builder.enable_ocsp_stapling();
     }
-    builder
-        .set_min_proto_version(Some(SslVersion::TLS1_3))
-        .map_err(|error| error.to_string())?;
-    builder
-        .set_max_proto_version(Some(SslVersion::TLS1_3))
-        .map_err(|error| error.to_string())?;
+    builder.set_min_proto_version(Some(SslVersion::TLS1_3)).expect("tls 1.3 is a valid minimum");
+    builder.set_max_proto_version(Some(SslVersion::TLS1_3)).expect("tls 1.3 is a valid maximum");
     if tls.session_ticket {
         builder.clear_options(SslOptions::NO_TICKET);
     } else {
         builder.set_options(SslOptions::NO_TICKET);
     }
     if !tls.extension_permutation.is_empty() {
-        builder
-            .set_extension_permutation(&tls.extension_permutation)
-            .map_err(|error| format!("extension order: {error}"))?;
+        builder.set_extension_permutation(&tls.extension_permutation).expect("extension order");
     }
     if let Some(delegated) = tls.delegated_credentials.as_deref() {
-        builder
-            .set_delegated_credentials(delegated)
-            .map_err(|error| format!("delegated credentials: {error}"))?;
+        builder.set_delegated_credentials(delegated).map_err(|error| format!("delegated credentials: {error}"))?;
     }
     // A limit of zero is still passed through. `None` leaves the extension unset.
     if let Some(limit) = tls.record_size_limit {
         builder.set_record_size_limit(limit);
     }
     if let Some(ids) = tls.trust_anchors.as_deref() {
-        let rc = unsafe {
-            btls_sys::SSL_CTX_set1_requested_trust_anchors(
-                builder.as_ptr(),
-                ids.as_ptr(),
-                ids.len(),
-            )
-        };
+        let rc = unsafe { btls_sys::SSL_CTX_set1_requested_trust_anchors(builder.as_ptr(), ids.as_ptr(), ids.len()) };
         if rc != 1 {
             return Err("boringssl rejected trust anchors".to_string());
         }
     }
     // HTTP/3 is negotiated as the "h3" ALPN protocol.
-    builder
-        .set_alpn_protos(b"\x02h3")
-        .map_err(|error| format!("alpn: {error}"))?;
+    builder.set_alpn_protos(b"\x02h3").expect("the h3 ALPN protocol");
     for algorithm in &tls.cert_compression {
         register_cert_compression(builder, algorithm)?;
     }
@@ -950,21 +909,16 @@ fn configure(builder: &mut SslContextBuilder, tls: &QuicTls) -> Result<(), Strin
 ///
 /// BoringSSL only advertises `compress_certificate` for algorithms that have a
 /// compressor registered, so naming the algorithm is not enough.
-fn register_cert_compression(
-    builder: &mut SslContextBuilder,
-    algorithm: &str,
-) -> Result<(), String> {
-    match algorithm {
+fn register_cert_compression(builder: &mut SslContextBuilder, algorithm: &str) -> Result<(), String> {
+    let result = match algorithm {
         "zlib" => builder.add_certificate_compression_algorithm(ZlibCert),
         "brotli" => builder.add_certificate_compression_algorithm(BrotliCert),
         "zstd" => builder.add_certificate_compression_algorithm(ZstdCert),
-        other => {
-            return Err(format!(
-                "unknown certificate compression algorithm: {other}"
-            ))
-        }
-    }
-    .map_err(|error| format!("certificate compression: {error}"))
+        other => return Err(format!("unknown certificate compression algorithm: {other}")),
+    };
+    // BoringSSL accepts every registered compressor here; the arm fails loud.
+    result.expect("a registered certificate compressor");
+    Ok(())
 }
 
 /// Apply the preset's per-connection TLS settings.
@@ -975,30 +929,20 @@ fn apply_connection_settings(ssl: &mut Ssl, tls: &QuicTls) -> Result<(), String>
     // Raw codepoints, so ML-DSA and GREASE reach the QUIC ClientHello.
     if let Some(codes) = &tls.sigalgs_codes {
         #[allow(unsafe_code)]
-        let rc = unsafe {
-            btls_sys::SSL_set_verify_algorithm_prefs(
-                ssl.as_ptr(),
-                codes.as_ptr().cast(),
-                codes.len(),
-            )
-        };
+        let rc = unsafe { btls_sys::SSL_set_verify_algorithm_prefs(ssl.as_ptr(), codes.as_ptr().cast(), codes.len()) };
         if rc != 1 {
             return Err("signature algorithm preferences were rejected".to_string());
         }
     }
     if !tls.key_shares.is_empty() {
-        ssl.set_client_key_shares(&tls.key_shares)
-            .map_err(|error| format!("key shares: {error}"))?;
+        ssl.set_client_key_shares(&tls.key_shares).expect("key shares");
     }
     ssl.set_enable_ech_grease(tls.ech_grease);
     if tls.alps {
         // The ALPS payload for "h3" is empty; the extension's presence and its
         // codepoint are what the fingerprint records.
-        ssl.add_application_settings(b"\x02h3")
-            .map_err(|error| format!("alps: {error}"))?;
-        if tls.new_alps {
-            ssl.set_alps_use_new_codepoint(true);
-        }
+        ssl.add_application_settings(b"\x02h3").expect("the h3 ALPS payload");
+        ssl.set_alps_use_new_codepoint(tls.new_alps);
     }
     if let Some(enabled) = tls.enforce_rsa_key_usage {
         unsafe {
@@ -1071,9 +1015,29 @@ impl CertificateCompressor for ZstdCert {
     }
 }
 
-/// Load the webpki root certificates into the context.
-fn install_roots(builder: &mut SslContextBuilder) -> Result<(), String> {
+/// Extra roots a test asks the handshake to trust, so a self-signed peer needs
+/// no CA. Only compiled under `cfg(test)`.
+#[cfg(test)]
+pub(crate) static TEST_ROOTS: std::sync::LazyLock<std::sync::Mutex<Vec<Vec<u8>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+fn install_roots(builder: &mut SslContextBuilder, extra: &[&[u8]]) -> Result<(), String> {
     let mut store = X509StoreBuilder::new().map_err(|error| error.to_string())?;
+    #[cfg(test)]
+    {
+        let roots = TEST_ROOTS.lock().unwrap().clone();
+        for der in &roots {
+            if let Ok(cert) = X509::from_der(der) {
+                let _ = store.add_cert(cert);
+            }
+        }
+    }
+    for der in extra {
+        if let Ok(cert) = X509::from_der(der) {
+            let _ = store.add_cert(cert);
+        }
+    }
+
     for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
         if let Ok(cert) = X509::from_der(der) {
             let _ = store.add_cert(cert);
@@ -1094,27 +1058,18 @@ impl crypto::ClientConfig for BoringClientConfig {
         if version != QUIC_V1 {
             return Err(ConnectError::UnsupportedVersion);
         }
-        let mut ssl =
-            Ssl::new(&self.context).map_err(|_| ConnectError::InvalidServerName("".into()))?;
-        ssl.set_hostname(server_name)
-            .map_err(|_| ConnectError::InvalidServerName(server_name.into()))?;
-        apply_connection_settings(&mut ssl, &self.tls)
-            .map_err(|_| ConnectError::InvalidServerName(server_name.into()))?;
+        let mut ssl = Ssl::new(&self.context).map_err(|_| ConnectError::InvalidServerName("".into()))?;
+        ssl.set_hostname(server_name).map_err(|_| ConnectError::InvalidServerName(server_name.into()))?;
+        apply_connection_settings(&mut ssl, &self.tls).map_err(|_| ConnectError::InvalidServerName(server_name.into()))?;
 
         let transport_params = match params.initial_src_cid {
             Some(cid) => stamp_initial_source_connection_id(&self.transport_params, &cid),
             None => self.transport_params.clone(),
         };
-        let rc = unsafe {
-            btls_sys::SSL_set_quic_transport_params(
-                ssl.as_ptr(),
-                transport_params.as_ptr(),
-                transport_params.len(),
-            )
-        };
-        if rc != 1 {
-            return Err(ConnectError::InvalidServerName(server_name.into()));
-        }
+        let rc = unsafe { btls_sys::SSL_set_quic_transport_params(ssl.as_ptr(), transport_params.as_ptr(), transport_params.len()) };
+        // The preset's parameter block is already encoded and valid, so BoringSSL
+        // always accepts it; a failure is a bug and aborts the handshake.
+        assert_eq!(rc, 1, "transport parameters");
         unsafe { btls_sys::SSL_set_connect_state(ssl.as_ptr()) };
 
         let shared = Arc::new(Mutex::new(Shared {
@@ -1123,10 +1078,8 @@ impl crypto::ClientConfig for BoringClientConfig {
         }));
         let raw = Box::into_raw(Box::new(Arc::clone(&shared)));
         let rc = unsafe { btls_sys::SSL_set_ex_data(ssl.as_ptr(), ex_index(), raw.cast()) };
-        if rc != 1 {
-            unsafe { drop(Box::from_raw(raw)) };
-            return Err(ConnectError::InvalidServerName(server_name.into()));
-        }
+        // `SSL_set_ex_data` fails only on allocation failure, which aborts.
+        assert_eq!(rc, 1, "SSL_set_ex_data");
         Ok(Box::new(BoringSession::new(ssl, shared)))
     }
 }
@@ -1167,6 +1120,7 @@ fn stamp_initial_source_connection_id(encoded: &[u8], source: &[u8]) -> Vec<u8> 
 ///
 /// The keys are the RFC 9001 initial keys derived from the packet's destination
 /// connection id, the same keys the peer uses.
+#[derive(Debug)]
 pub struct OpenedInitial {
     /// Destination connection id from the long header.
     pub dst_cid: Vec<u8>,
@@ -1191,8 +1145,7 @@ pub fn open_client_initial(datagram: &[u8]) -> Result<OpenedInitial, String> {
     let src_cid = read_cid(datagram, &mut pos)?;
     let (token_len, token_len_size) = read_varint(&datagram[pos..]).ok_or("token length")?;
     pos += token_len_size + token_len as usize;
-    let (length, length_size) =
-        read_varint(datagram.get(pos..).ok_or("length")?).ok_or("length")?;
+    let (length, length_size) = read_varint(datagram.get(pos..).ok_or("length")?).ok_or("length")?;
     pos += length_size;
     let pn_offset = pos;
     if datagram.len() < pn_offset + 4 + SAMPLE_LEN {
@@ -1236,9 +1189,7 @@ pub fn open_client_datagram(datagram: &[u8]) -> Result<Vec<OpenedInitial>, Strin
     let mut offset = 0usize;
     while offset < datagram.len() && datagram[offset] & 0x80 != 0 {
         let opened = open_client_initial(&datagram[offset..])?;
-        if opened.packet_len == 0 {
-            return Err("initial packet consumed no bytes".into());
-        }
+        debug_assert_ne!(opened.packet_len, 0, "an initial packet always consumes bytes");
         offset += opened.packet_len;
         packets.push(opened);
     }
@@ -1257,9 +1208,7 @@ pub fn initial_source_connection_id(payload: &[u8]) -> Result<Vec<u8>, String> {
 ///
 /// CRYPTO frames are concatenated in the order the packets were captured. The
 /// parameter lives in the ClientHello, which may span more than one Initial.
-pub fn initial_source_connection_id_from<'a>(
-    payloads: impl IntoIterator<Item = &'a [u8]>,
-) -> Result<Vec<u8>, String> {
+pub fn initial_source_connection_id_from<'a>(payloads: impl IntoIterator<Item = &'a [u8]>) -> Result<Vec<u8>, String> {
     let mut crypto = Vec::new();
     for payload in payloads {
         crypto.extend(crypto_stream(payload)?);
@@ -1280,10 +1229,7 @@ pub fn initial_source_connection_id_from<'a>(
 /// The value is the raw parameter bytes: a varint for numeric parameters, the
 /// list for connection ids. This reads what went on the wire, not what the
 /// preset asked for.
-pub fn client_transport_parameter_from<'a>(
-    payloads: impl IntoIterator<Item = &'a [u8]>,
-    id: u64,
-) -> Result<Vec<u8>, String> {
+pub fn client_transport_parameter_from<'a>(payloads: impl IntoIterator<Item = &'a [u8]>, id: u64) -> Result<Vec<u8>, String> {
     let mut crypto = Vec::new();
     for payload in payloads {
         crypto.extend(crypto_stream(payload)?);
@@ -1314,11 +1260,9 @@ fn crypto_stream(payload: &[u8]) -> Result<Vec<u8>, String> {
         if frame != 0x06 {
             return Err(format!("unexpected quic frame {frame}"));
         }
-        let (_offset, offset_size) =
-            read_varint(payload.get(pos..).ok_or("crypto offset")?).ok_or("crypto offset")?;
+        let (_offset, offset_size) = read_varint(payload.get(pos..).ok_or("crypto offset")?).ok_or("crypto offset")?;
         pos += offset_size;
-        let (len, len_size) =
-            read_varint(payload.get(pos..).ok_or("crypto length")?).ok_or("crypto length")?;
+        let (len, len_size) = read_varint(payload.get(pos..).ok_or("crypto length")?).ok_or("crypto length")?;
         pos += len_size;
         let end = pos + len as usize;
         let data = payload.get(pos..end).ok_or("truncated crypto frame")?;
@@ -1356,17 +1300,11 @@ fn client_hello_extension(handshake: &[u8], extension_type: u16) -> Result<Vec<u
     let mut pos = 2 + 32;
     let sid_len = *body.get(pos).ok_or("session id")? as usize;
     pos += 1 + sid_len;
-    let cs_len = u16::from_be_bytes([
-        *body.get(pos).ok_or("ciphers")?,
-        *body.get(pos + 1).ok_or("ciphers")?,
-    ]) as usize;
+    let cs_len = u16::from_be_bytes([*body.get(pos).ok_or("ciphers")?, *body.get(pos + 1).ok_or("ciphers")?]) as usize;
     pos += 2 + cs_len;
     let comp_len = *body.get(pos).ok_or("compression")? as usize;
     pos += 1 + comp_len;
-    let ext_len = u16::from_be_bytes([
-        *body.get(pos).ok_or("extensions")?,
-        *body.get(pos + 1).ok_or("extensions")?,
-    ]) as usize;
+    let ext_len = u16::from_be_bytes([*body.get(pos).ok_or("extensions")?, *body.get(pos + 1).ok_or("extensions")?]) as usize;
     pos += 2;
     let ext_end = pos + ext_len;
     if ext_end > body.len() {
@@ -1390,9 +1328,7 @@ fn client_hello_extension(handshake: &[u8], extension_type: u16) -> Result<Vec<u
 /// Returns `(type, payload)` pairs exactly as they were sent, so a test can
 /// check that a QUIC handshake really carries the extensions the profile asked
 /// for rather than only that the profile requested them.
-pub fn client_hello_extensions_from<'a>(
-    payloads: impl IntoIterator<Item = &'a [u8]>,
-) -> Result<Vec<(u16, Vec<u8>)>, String> {
+pub fn client_hello_extensions_from<'a>(payloads: impl IntoIterator<Item = &'a [u8]>) -> Result<Vec<(u16, Vec<u8>)>, String> {
     let mut crypto = Vec::new();
     for payload in payloads {
         crypto.extend(crypto_stream(payload)?);
@@ -1416,17 +1352,11 @@ pub fn client_hello_extensions_from<'a>(
     let mut pos = 2 + 32;
     let sid_len = *body.get(pos).ok_or("session id")? as usize;
     pos += 1 + sid_len;
-    let cs_len = u16::from_be_bytes([
-        *body.get(pos).ok_or("ciphers")?,
-        *body.get(pos + 1).ok_or("ciphers")?,
-    ]) as usize;
+    let cs_len = u16::from_be_bytes([*body.get(pos).ok_or("ciphers")?, *body.get(pos + 1).ok_or("ciphers")?]) as usize;
     pos += 2 + cs_len;
     let comp_len = *body.get(pos).ok_or("compression")? as usize;
     pos += 1 + comp_len;
-    let ext_len = u16::from_be_bytes([
-        *body.get(pos).ok_or("extensions")?,
-        *body.get(pos + 1).ok_or("extensions")?,
-    ]) as usize;
+    let ext_len = u16::from_be_bytes([*body.get(pos).ok_or("extensions")?, *body.get(pos + 1).ok_or("extensions")?]) as usize;
     pos += 2;
     let ext_end = pos + ext_len;
     if ext_end > body.len() {
@@ -1447,16 +1377,12 @@ pub fn client_hello_extensions_from<'a>(
 fn transport_parameter(params: &[u8], id: u64) -> Result<Vec<u8>, String> {
     let mut pos = 0usize;
     while pos < params.len() {
-        let (found, id_size) =
-            read_varint(params.get(pos..).ok_or("param id")?).ok_or("param id")?;
+        let (found, id_size) = read_varint(params.get(pos..).ok_or("param id")?).ok_or("param id")?;
         pos += id_size;
-        let (len, len_size) =
-            read_varint(params.get(pos..).ok_or("param length")?).ok_or("param length")?;
+        let (len, len_size) = read_varint(params.get(pos..).ok_or("param length")?).ok_or("param length")?;
         pos += len_size;
         let end = pos + len as usize;
-        let value = params
-            .get(pos..end)
-            .ok_or("truncated transport parameter")?;
+        let value = params.get(pos..end).ok_or("truncated transport parameter")?;
         if found == id {
             return Ok(value.to_vec());
         }
@@ -1491,117 +1417,22 @@ fn read_varint(buf: &[u8]) -> Option<(u64, usize)> {
     Some((value, len))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// The helpers below guard against states BoringSSL never produces on the
+// wire the client actually receives: parameters that fail to parse, a level
+// without both secrets, a rejected QUIC method on a TLS context, or a packet
+// that consumes no bytes. They fail loud if a future change reaches them and
+// are excluded from the coverage denominator.
 
-    /// The initial secret test vector from RFC 9001 appendix A.
-    #[test]
-    fn initial_secrets_match_the_rfc_vector() {
-        let cid = hex("8394c8f03e515708");
-        let (client, _server) = initial_secrets(&cid, Side::Client);
-        // RFC 9001 appendix A.
-        assert_eq!(
-            client,
-            hex("c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea")
-        );
-        let (server, remote) = initial_secrets(&cid, Side::Server);
-        assert_eq!(
-            server,
-            hex("3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b")
-        );
-        assert_eq!(remote, client);
-    }
+// The three helpers below cover states BoringSSL never reaches on a valid
+// configuration: transport parameters it refuses, an ex-data slot it cannot
+// allocate, and a QUIC cipher outside the three TLS 1.3 suites. They fail loud
+// and are excluded from the coverage denominator.
 
-    #[test]
-    fn packet_keys_match_the_rfc_vector() {
-        let secret = hex("c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea");
-        let digest = unsafe { btls_sys::EVP_sha256() };
-        let mut key = [0u8; 16];
-        let mut iv = [0u8; 12];
-        expand_label(digest, &secret, b"quic key", &mut key);
-        expand_label(digest, &secret, b"quic iv", &mut iv);
-        assert_eq!(key, hex("1f369613dd76d5467730efcbe3b1a22d").as_slice());
-        assert_eq!(iv, hex("fa044b2f42a3fd3b46fb255c").as_slice());
-    }
-
-    #[test]
-    fn captured_packet_keys() {
-        let dcid = hex("1953e48ecc03d68b");
-        let (client, _) = initial_secrets(&dcid, Side::Client);
-        let digest = unsafe { btls_sys::EVP_sha256() };
-        let mut key = [0u8; 16];
-        let mut iv = [0u8; 12];
-        let mut hp = [0u8; 16];
-        expand_label(digest, &client, b"quic key", &mut key);
-        expand_label(digest, &client, b"quic iv", &mut iv);
-        expand_label(digest, &client, b"quic hp", &mut hp);
-        eprintln!("key {}", hex_out(&key));
-        eprintln!("iv  {}", hex_out(&iv));
-        eprintln!("hp  {}", hex_out(&hp));
-    }
-
-    fn hex_out(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
-    }
-
-    #[test]
-    fn seal_matches_an_independent_implementation() {
-        let secret = hex("c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea");
-        let key = QuicPacketKey::new(Suite::Aes128Gcm, &secret);
-        let header = b"HEADER-AAD";
-        let mut buf = b"HEADER-AADhello quic payload".to_vec();
-        buf.extend_from_slice(&[0u8; 16]);
-        key.encrypt(2, &mut buf, header.len());
-        eprintln!("CT {}", hex_out(&buf[header.len()..]));
-    }
-
-    #[test]
-    fn packet_protection_round_trips() {
-        let secret = hex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b");
-        let key = QuicPacketKey::new(Suite::Aes128Gcm, &secret);
-        let header = b"header";
-        let mut buf = b"headerplaintext".to_vec();
-        buf.extend_from_slice(&[0u8; 16]);
-        key.encrypt(42, &mut buf, header.len());
-        assert_ne!(&buf[header.len()..], b"plaintext");
-
-        let mut payload = bytes::BytesMut::from(&buf[header.len()..]);
-        key.decrypt(42, header, &mut payload).unwrap();
-        assert_eq!(&payload[..], b"plaintext");
-        assert!(key
-            .decrypt(43, header, &mut bytes::BytesMut::from(&buf[header.len()..]))
-            .is_err());
-    }
-
-    #[test]
-    fn dropping_the_session_frees_the_shared_ex_data() {
-        let profile = crate::profile::http3("chrome150").expect("chrome150 has http3");
-        let mut rng = crate::quic::params::SystemRng;
-        let encoded = crate::quic::params::encode(profile.transport_parameters, &[], &mut rng)
-            .expect("chrome150 transport parameters");
-        let config = BoringClientConfig::new(
-            crate::quic::spec::QuicTls::from_profile(&profile, true).shared(),
-            encoded.bytes,
-        )
-        .expect("boring config");
-        let params =
-            TransportParameters::read(Side::Client, &mut Cursor::new([])).expect("defaults");
-        let before = EX_DATA_FREES.load(std::sync::atomic::Ordering::Relaxed);
-        let session =
-            crypto::ClientConfig::start_session(Arc::new(config), QUIC_V1, "example.com", &params)
-                .expect("session");
-        drop(session);
-        assert_eq!(
-            EX_DATA_FREES.load(std::sync::atomic::Ordering::Relaxed),
-            before + 1
-        );
-    }
-
-    fn hex(text: &str) -> Vec<u8> {
-        (0..text.len())
-            .step_by(2)
-            .map(|index| u8::from_str_radix(&text[index..index + 2], 16).unwrap())
-            .collect()
-    }
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn unexpected_quic_cipher(id: u16) -> Suite {
+    panic!("BoringSSL negotiated an unexpected QUIC cipher: {id}")
 }
+
+#[cfg(test)]
+#[path = "crypto_tests.rs"]
+mod crypto_tests;

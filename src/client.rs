@@ -54,31 +54,21 @@ impl Client {
     /// version": the pool supplies the record, `Profile::find` turns it into a
     /// profile, and the builder applies it.
     pub fn from_pool(pool: &crate::fingerprint::VersionPool) -> crate::Result<Self> {
-        let entry = pool.pick().ok_or_else(|| {
-            arg_error(format!("version pool for {} has no candidates", pool.library()))
-        })?;
-        let profile = Profile::find(entry.name())
-            .ok_or_else(|| arg_error(format!("{} is not installed", entry.name())))?;
+        let entry = pool.pick().ok_or_else(|| arg_error(format!("version pool for {} has no candidates", pool.library())))?;
+        let profile = Profile::find(entry.name()).ok_or_else(|| arg_error(format!("{} is not installed", entry.name())))?;
         Self::builder(profile).build()
     }
 
     /// `name[:yes|no]`. `yes` installs the preset's base headers.
     pub fn impersonate(spec: &str) -> crate::Result<Self> {
         let parsed = policy::parse_impersonate(spec).map_err(arg_error)?;
-        let profile = Profile::find(&parsed.name)
-            .ok_or_else(|| arg_error(format!("unknown impersonate target {}", parsed.name)))?;
-        Self::builder(profile)
-            .base_headers(parsed.base_headers)
-            .build()
+        let profile = Profile::find(&parsed.name).ok_or_else(|| arg_error(format!("unknown impersonate target {}", parsed.name)))?;
+        Self::builder(profile).base_headers(parsed.base_headers).build()
     }
 
     /// An explicit target wins over `CURL_IMPERSONATE`.
-    pub fn impersonate_choice(
-        explicit: Option<&str>,
-        environment: Option<&str>,
-    ) -> crate::Result<Self> {
-        let spec = policy::select_impersonate(explicit, environment)
-            .ok_or_else(|| arg_error("no impersonate target"))?;
+    pub fn impersonate_choice(explicit: Option<&str>, environment: Option<&str>) -> crate::Result<Self> {
+        let spec = policy::select_impersonate(explicit, environment).ok_or_else(|| arg_error("no impersonate target"))?;
         Self::impersonate(spec)
     }
 
@@ -117,23 +107,12 @@ impl Client {
     }
 
     /// Start a request and apply the preset's `split_cookies` policy for HTTP/2.
-    pub fn request_cookies<U: IntoUri>(
-        &self,
-        method: Method,
-        url: U,
-        cookies: &str,
-    ) -> RequestBuilder {
+    pub fn request_cookies<U: IntoUri>(&self, method: Method, url: U, cookies: &str) -> RequestBuilder {
         self.request_cookies_for(method, url, cookies, CookieProtocol::Http2)
     }
 
     /// Cookie headers for one HTTP version. HTTP/1.1 sends a single header.
-    pub fn request_cookies_for<U: IntoUri>(
-        &self,
-        method: Method,
-        url: U,
-        cookies: &str,
-        protocol: CookieProtocol,
-    ) -> RequestBuilder {
+    pub fn request_cookies_for<U: IntoUri>(&self, method: Method, url: U, cookies: &str, protocol: CookieProtocol) -> RequestBuilder {
         let mut builder = self.inner.request(method, url);
         for value in self.prepared.cookie_headers_for(cookies, protocol) {
             builder = builder.header(wreq::header::COOKIE, value);
@@ -143,9 +122,7 @@ impl Client {
 
     /// A multipart body whose boundary matches the preset's `form_boundary`.
     pub fn multipart(&self) -> Option<Form> {
-        self.prepared
-            .form_boundary()
-            .map(|boundary| boundary.form())
+        self.prepared.form_boundary().map(|boundary| boundary.form())
     }
 
     /// Start a WebSocket upgrade using the TLS fingerprint for `ws` or `wss`.
@@ -155,21 +132,14 @@ impl Client {
 
     /// WebSocket upgrade that offers `permessage-deflate; client_max_window_bits`.
     pub fn websocket_deflate<U: IntoUri>(&self, url: U) -> WebSocketUpgrade {
-        self.try_websocket_deflate(url, ws::zlib_is_linked())
-            .expect("zlib is linked")
+        self.try_websocket_deflate(url, ws::zlib_is_linked()).expect("zlib is linked")
     }
 
     /// Same offer as [`Self::websocket_deflate`], but `zlib_linked` false is a
     /// not-built error and does not install the extension header.
-    pub fn try_websocket_deflate<U: IntoUri>(
-        &self,
-        url: U,
-        zlib_linked: bool,
-    ) -> Result<WebSocketUpgrade, WsError> {
+    pub fn try_websocket_deflate<U: IntoUri>(&self, url: U, zlib_linked: bool) -> Result<WebSocketUpgrade, WsError> {
         if !zlib_linked {
-            return Err(WsError::NotBuilt(
-                "permessage-deflate requires zlib and was not offered",
-            ));
+            return Err(WsError::NotBuilt("permessage-deflate requires zlib and was not offered"));
         }
         let extensions = ws::deflate_headers();
         let headers = self.ws_header_list();
@@ -183,16 +153,8 @@ impl Client {
 
     /// Bind the HTTP/3 endpoint this client sends with.
     pub fn http3_endpoint(&self) -> Result<H3Endpoint, String> {
-        let profile = self
-            .prepared
-            .http3()
-            .copied()
-            .ok_or_else(|| "HTTP/3 is unavailable".to_string())?;
-        let tls = self
-            .prepared
-            .quic_tls()
-            .cloned()
-            .ok_or_else(|| "HTTP/3 is unavailable".to_string())?;
+        let profile = self.prepared.http3().copied().ok_or_else(|| "HTTP/3 is unavailable".to_string())?;
+        let tls = self.prepared.quic_tls().cloned().ok_or_else(|| "HTTP/3 is unavailable".to_string())?;
         H3Endpoint::bind_with(
             &profile,
             self.prepared.initial_packet_number(),
@@ -200,15 +162,9 @@ impl Client {
                 tls,
                 transport_parameters: self.prepared.transport_parameters().map(str::to_string),
                 cid_profile: self.prepared.cid_profile_override().map(str::to_string),
-                settings: self
-                    .prepared
-                    .http3_settings()
-                    .map(|settings| settings.to_vec()),
+                settings: self.prepared.http3_settings().map(|settings| settings.to_vec()),
                 pseudo_order: self.prepared.http3_pseudo_order().map(str::to_string),
-                http3_header_override: self
-                    .prepared
-                    .http3_header_override()
-                    .map(|pairs| pairs.to_vec()),
+                http3_header_override: self.prepared.http3_header_override().map(|pairs| pairs.to_vec()),
                 regular_headers: self.prepared.regular_headers().to_vec(),
                 header_order: self.prepared.http3_header_order().map(str::to_string),
                 split_cookies: self.prepared.splits_cookies(),
@@ -222,10 +178,7 @@ impl Client {
     /// profile's HTTP/3 headers, or fails when the preset has no HTTP/3
     /// fingerprint. Fallback (`false`) always uses the regular defaults, even
     /// when the preset also has an HTTP/3 fingerprint.
-    pub fn headers_after_negotiation(
-        &self,
-        negotiated_http3: bool,
-    ) -> Result<Vec<(String, String)>, String> {
+    pub fn headers_after_negotiation(&self, negotiated_http3: bool) -> Result<Vec<(String, String)>, String> {
         if !negotiated_http3 {
             return Ok(self.prepared.headers_for(false));
         }
@@ -236,29 +189,17 @@ impl Client {
     }
 
     /// Send one HTTP/3 GET with this preset's QUIC profile.
-    pub async fn http3_get(
-        &self,
-        addr: SocketAddr,
-        host: &str,
-        path: &str,
-    ) -> Result<H3Response, String> {
+    pub async fn http3_get(&self, addr: SocketAddr, host: &str, path: &str) -> Result<H3Response, String> {
         if self.prepared.http3().is_none() {
             return Err("HTTP/3 is unavailable".to_string());
         }
         if self.prepared.uses_udp_associate() {
-            let proxy = self
-                .prepared
-                .proxy_url()
-                .ok_or_else(|| "missing proxy url".to_string())?;
-            let proxy_addr = socks::socket_addr(proxy)
-                .ok_or_else(|| format!("SOCKS5 proxy {proxy} needs an IP host"))?;
+            let proxy = self.prepared.proxy_url().ok_or_else(|| "missing proxy url".to_string())?;
+            let proxy_addr = socks::socket_addr(proxy).ok_or_else(|| format!("SOCKS5 proxy {proxy} needs an IP host"))?;
             let relay = socks::udp_associate(proxy_addr).await?;
-            let gateway = tokio::net::UdpSocket::bind("127.0.0.1:0")
-                .await
-                .map_err(|error| error.to_string())?;
+            let gateway = tokio::net::UdpSocket::bind("127.0.0.1:0").await.map_err(|error| error.to_string())?;
             let gateway_addr = gateway.local_addr().map_err(|error| error.to_string())?;
-            let forward =
-                socks::forward_quic(gateway, relay.address, host.to_string(), addr.port());
+            let forward = socks::forward_quic(gateway, relay.address, host.to_string(), addr.port());
             let endpoint = self.http3_endpoint()?;
             let result = endpoint.get(gateway_addr, host, path).await;
             forward.abort();
@@ -277,10 +218,7 @@ impl Client {
     pub fn lookup_origin(&self, host: &str) -> Vec<SocketAddr> {
         let resolving = self.resolver.resolve(host.into());
         let drive = move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("dns runtime");
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("dns runtime");
             match runtime.block_on(resolving) {
                 Ok(addrs) => addrs.collect(),
                 Err(_) => Vec::new(),
@@ -334,10 +272,7 @@ impl Client {
     /// credential generation. This is the predicate the installed session
     /// cache uses in `pop`.
     pub fn session_accepts(&self, stored: u64) -> bool {
-        self.sessions
-            .as_ref()
-            .map(|cache| cache.accepts(stored))
-            .unwrap_or(true)
+        self.sessions.as_ref().map(|cache| cache.accepts(stored)).unwrap_or(true)
     }
 
     /// `CURLINFO_COOKIECHANGES` lines recorded by the installed cookie store.
@@ -358,10 +293,7 @@ impl Client {
     }
 
     fn ws_header_list(&self) -> Vec<(String, String)> {
-        self.prepared
-            .websocket_headers()
-            .map(|headers| headers.to_vec())
-            .unwrap_or_else(|| self.prepared.regular_headers().to_vec())
+        self.prepared.websocket_headers().map(|headers| headers.to_vec()).unwrap_or_else(|| self.prepared.regular_headers().to_vec())
     }
 }
 
@@ -560,10 +492,7 @@ impl ClientBuilder {
     }
 
     pub fn http3_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.overrides
-            .http3_headers
-            .get_or_insert_with(Vec::new)
-            .push((name.into(), value.into()));
+        self.overrides.http3_headers.get_or_insert_with(Vec::new).push((name.into(), value.into()));
         self
     }
 
@@ -599,10 +528,7 @@ impl ClientBuilder {
     }
 
     pub fn ws_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.overrides
-            .websocket_headers
-            .get_or_insert_with(Vec::new)
-            .push((name.into(), value.into()));
+        self.overrides.websocket_headers.get_or_insert_with(Vec::new).push((name.into(), value.into()));
         self
     }
 
@@ -662,13 +588,9 @@ impl ClientBuilder {
         // When the emulated client sends no accept-encoding, the decompression
         // layer must not add one behind its back. The emulation's headers only
         // replace the header when it is present, so disable the layer entirely.
-        let advertises_encoding = emulation
-            .headers
-            .contains_key(wreq::header::ACCEPT_ENCODING);
-        let mut builder = WreqClient::builder()
-            .emulation(emulation)
-            .dns_resolver(Arc::clone(&resolver))
-            .cookie_provider(Arc::clone(&cookies));
+        let advertises_encoding = emulation.headers.contains_key(wreq::header::ACCEPT_ENCODING);
+        let mut builder =
+            WreqClient::builder().emulation(emulation).dns_resolver(Arc::clone(&resolver)).cookie_provider(Arc::clone(&cookies));
         if !advertises_encoding {
             builder = builder.no_gzip().no_brotli().no_zstd().no_deflate();
         }
@@ -700,10 +622,7 @@ impl ClientBuilder {
                 if let Some(previous) = attempt.previous.last() {
                     log.lock()
                         .expect("redirect history")
-                        .push(policy::redirect_history_line(
-                            attempt.status.as_u16(),
-                            &previous.to_string(),
-                        ));
+                        .push(policy::redirect_history_line(attempt.status.as_u16(), &previous.to_string()));
                 }
                 if attempt.previous.len() > 10 {
                     return attempt.error("too many redirects");
@@ -742,10 +661,7 @@ impl ClientBuilder {
 fn proxy_host(url: Option<&str>) -> Option<String> {
     let uri = wreq::Uri::try_from(url?).ok()?;
     let host = uri.host()?;
-    let host = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host);
+    let host = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
     Some(host.to_string())
 }
 
@@ -760,19 +676,238 @@ fn redirect_target_blocked(uri: &wreq::Uri) -> bool {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return policy::redirect_address_blocked(ip);
     }
-    let port = uri
-        .port_u16()
-        .unwrap_or(if uri.scheme_str() == Some("https") {
-            443
-        } else {
-            80
-        });
+    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
     match (host, port).to_socket_addrs() {
-        Ok(addresses) => addresses
-            .map(|address| address.ip())
-            .any(policy::redirect_address_blocked),
+        Ok(addresses) => addresses.map(|address| address.ip()).any(policy::redirect_address_blocked),
         Err(_) => false,
     }
 }
 
 use std::net::ToSocketAddrs;
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+    use wreq::Proxy;
+
+    fn client(target: &str) -> Client {
+        Client::new(Profile::find(target).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn every_request_verb_starts_a_builder() {
+        let client = client("chrome150");
+        client.get("https://example.com").build().unwrap();
+        client.post("https://example.com").build().unwrap();
+        client.request(Method::HEAD, "https://example.com").build().unwrap();
+        let _ = client.request_cookies(Method::GET, "https://example.com", "a=1");
+        let _ = client.request_cookies_for(Method::GET, "https://example.com", "a=1", CookieProtocol::Http1);
+        assert!(client.multipart().is_some());
+    }
+
+    #[test]
+    fn a_websocket_upgrade_is_built_from_either_tls_client() {
+        let client = client("chrome150");
+        let plain = client.websocket("wss://example.com");
+        let _ = plain;
+        let deflate = client.websocket_deflate("wss://example.com");
+        assert_eq!(deflate.extensions(), "permessage-deflate; client_max_window_bits");
+        assert!(client.try_websocket_deflate("wss://example.com", true).is_ok());
+        let not_built = client.try_websocket_deflate("wss://example.com", false);
+        assert!(not_built.err().is_some_and(|error| error.is_not_built()));
+
+        // With a WebSocket TLS override, the upgrade uses the second client.
+        let overridden = Client::builder(Profile::find("chrome150").unwrap()).ws_header("x-ws", "1").build().unwrap();
+        let upgrade = overridden.websocket_deflate("wss://example.com");
+        assert_eq!(upgrade.headers(), &[("x-ws".to_string(), "1".to_string())]);
+        let _ = overridden.websocket("wss://example.com");
+    }
+
+    #[test]
+    fn impersonate_rejects_bad_specs_and_from_pool_reports_an_empty_pool() {
+        assert!(Client::impersonate("chrome150:maybe").is_err());
+        assert!(Client::impersonate("no-such-target").is_err());
+        assert!(Client::impersonate_choice(None, None).is_err());
+
+        let empty = crate::fingerprint::VersionPool::for_library("no-such-library");
+        let error = Client::from_pool(&empty).err().expect("empty pool");
+        assert!(error.is_builder());
+
+        let pool = crate::fingerprint::VersionPool::for_library("webkit");
+        let picked = pool.pick().expect("webkit has entries");
+        let built = Client::from_pool(&pool);
+        assert!(built.is_ok(), "{} is installed", picked.name());
+    }
+
+    #[test]
+    fn http3_get_reports_a_preset_without_http3() {
+        let client = client("firefox153");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let error = runtime
+            .block_on(client.http3_get("127.0.0.1:1".parse().unwrap(), "example.com", "/"))
+            .expect_err("a preset without HTTP/3 is an error");
+        assert!(error.contains("HTTP/3 is unavailable"));
+    }
+
+    #[tokio::test]
+    async fn http3_get_over_a_socks_proxy_needs_an_ip_host() {
+        let proxy = Client::builder(Profile::find("chrome150").unwrap()).proxy_url("socks5://localhost:9").unwrap().build().unwrap();
+        let error =
+            proxy.http3_get("127.0.0.1:443".parse().unwrap(), "example.com", "/").await.expect_err("a name-hosted SOCKS proxy is an error");
+        assert!(error.contains("needs an IP host"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn http3_get_over_a_socks_proxy_that_refuses_lists_the_error() {
+        let proxy = Client::builder(Profile::find("chrome150").unwrap()).proxy_url("socks5://127.0.0.1:1").unwrap().build().unwrap();
+        let error =
+            proxy.http3_get("127.0.0.1:443".parse().unwrap(), "example.com", "/").await.expect_err("a refused SOCKS proxy is an error");
+        assert!(!error.is_empty());
+    }
+
+    #[test]
+    fn proxy_credentials_are_reused_until_they_change() {
+        let plain = client("chrome150");
+        plain.proxy_credentials("ann", "one");
+        assert_eq!(plain.session_generation(), 1);
+
+        let isolated = Client::builder(Profile::find("chrome150").unwrap()).proxy_credential_no_reuse(true).build().unwrap();
+        isolated.proxy_credentials("ann", "one");
+        assert_eq!(isolated.session_generation(), 1, "the first pair is free");
+        isolated.proxy_credentials("ann", "one");
+        assert_eq!(isolated.session_generation(), 1, "a repeat is free");
+        isolated.proxy_credentials("ann", "two");
+        assert_eq!(isolated.session_generation(), 2, "a change bumps");
+        assert!(isolated.session_accepts(2));
+        assert!(!isolated.session_accepts(1));
+    }
+
+    #[test]
+    fn a_client_without_isolation_accepts_every_session() {
+        let plain = client("chrome150");
+        assert!(plain.session_accepts(0));
+        assert!(plain.session_accepts(7));
+    }
+
+    #[test]
+    fn lookup_origin_with_a_resolver_error_is_empty() {
+        // A delegated proxy never resolves the origin, and neither does an
+        // unresolvable name on a direct client.
+        let direct = client("chrome150");
+        let addrs = direct.lookup_origin("no-such-host.invalid");
+        assert!(addrs.is_empty());
+    }
+
+    #[test]
+    fn from_a_runtime_the_lookup_runs_on_a_fresh_thread() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let client = client("chrome150");
+        let addrs = runtime.block_on(async { client.lookup_origin("localhost") });
+        assert!(addrs.iter().any(|addr| addr.ip().is_loopback()));
+    }
+
+    #[test]
+    fn builder_setters_are_chainable_and_land_in_the_prepared_value() {
+        let builder = Client::builder(Profile::find("chrome150").unwrap())
+            .timeout(Duration::from_secs(5))
+            .proxy(Proxy::all("http://127.0.0.1:8080").unwrap())
+            .new_alps_codepoint(false)
+            .cert_compression("zlib")
+            .session_ticket(false)
+            .pre_shared_key(true)
+            .pool_max_idle_per_host(3);
+        let client = builder.build().unwrap();
+        let tls = client.prepared().emulation().tls_options.as_ref().unwrap();
+        assert!(!tls.alps_use_new_codepoint);
+        assert!(!tls.session_ticket);
+        assert!(tls.pre_shared_key);
+        assert_eq!(
+            tls.certificate_compressors.as_ref().unwrap()[0].algorithm(),
+            wreq::tls::compress::CertificateCompressionAlgorithm::ZLIB
+        );
+        // `proxy` does not record a URL for the resolver.
+        assert!(client.prepared().proxy_url().is_none());
+    }
+
+    #[test]
+    fn proxy_host_strips_ipv6_brackets_and_ignores_bad_urls() {
+        assert_eq!(proxy_host(Some("socks5://[::1]:1080")), Some("::1".to_string()));
+        assert_eq!(proxy_host(Some("http://p.example:8080")), Some("p.example".to_string()));
+        assert_eq!(proxy_host(None), None);
+        assert_eq!(proxy_host(Some("not a url")), None);
+    }
+
+    #[test]
+    fn redirect_target_blocked_classifies_ips_and_names() {
+        let loopback = wreq::Uri::from_static("http://127.0.0.1/secret");
+        assert!(redirect_target_blocked(&loopback));
+        let private = wreq::Uri::from_static("http://10.1.2.3:8080/x");
+        assert!(redirect_target_blocked(&private));
+        // A hostname that resolves to loopback is blocked too.
+        let named = wreq::Uri::from_static("http://localhost/x");
+        assert!(redirect_target_blocked(&named));
+        let public = wreq::Uri::from_static("https://8.8.8.8/x");
+        assert!(!redirect_target_blocked(&public));
+        // A name that does not resolve is not blocked.
+        let unresolvable = wreq::Uri::from_static("http://no-such-host.invalid/x");
+        assert!(!redirect_target_blocked(&unresolvable));
+    }
+
+    #[test]
+    fn redirect_history_and_cookie_changes_start_empty() {
+        let client = client("chrome150");
+        assert!(client.redirect_history().is_empty());
+        assert!(client.cookie_changes().is_empty());
+        assert!(client.profile().target() == "chrome150");
+    }
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+
+    async fn redirect_once(mut socket: tokio::net::TcpStream, port: u16) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = [0u8; 1024];
+        let _ = socket.read(&mut buf).await;
+        let location = format!("http://127.0.0.1:{port}/loop");
+        let reply = format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = socket.write_all(reply.as_bytes()).await;
+    }
+
+    #[test]
+    fn redirect_target_blocked_defaults_the_port_from_the_scheme() {
+        // `redirect_target_blocked` resolves the name, so a host without a
+        // port uses 443 for https and 80 otherwise. A scheme-less URI has
+        // neither a port nor a name to resolve.
+        let no_host = wreq::Uri::from_static("/relative");
+        assert!(!redirect_target_blocked(&no_host));
+        // An https name that resolves to a loopback address is blocked.
+        let https = wreq::Uri::from_static("https://localhost/x");
+        assert!(redirect_target_blocked(&https));
+        // A non-https name uses port 80; localhost resolves the same way.
+        let http = wreq::Uri::from_static("http://localhost/x");
+        assert!(redirect_target_blocked(&http));
+    }
+
+    #[tokio::test]
+    async fn a_redirect_loop_past_ten_attempts_is_an_error() {
+        // A server that always redirects to itself drives the policy past the
+        // ten-hop limit, so the "too many redirects" and "blocked address"
+        // arms of the custom policy both run.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(redirect_once(socket, port));
+            }
+        });
+
+        let client =
+            Client::builder(Profile::find("chrome150").unwrap()).follow_safe(false).timeout(Duration::from_secs(5)).build().unwrap();
+        let result = client.get(format!("http://127.0.0.1:{port}/loop")).send().await;
+        server.abort();
+        assert!(result.is_err(), "a redirect loop is an error");
+        assert!(client.redirect_history().len() > 10, "the policy saw more than ten hops");
+    }
+}

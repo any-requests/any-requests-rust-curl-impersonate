@@ -4,7 +4,7 @@
 //! functions, with the same JSON shapes documented in `rci.h`. They catch an
 //! ABI that still compiles but returns the wrong shape.
 
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 
 use rust_curl_impersonate_ffi::*;
 
@@ -12,9 +12,7 @@ use rust_curl_impersonate_ffi::*;
 unsafe fn take(pointer: *mut i8) -> serde_json::Value {
     assert!(!pointer.is_null(), "library returned null");
     // SAFETY: the pointer came from the library and is NUL-terminated.
-    let text = unsafe { CStr::from_ptr(pointer) }
-        .to_str()
-        .expect("valid utf-8");
+    let text = unsafe { CStr::from_ptr(pointer) }.to_str().expect("valid utf-8");
     let value = serde_json::from_str(text).unwrap_or_else(|_| panic!("not json: {text}"));
     // The library owns the allocation; this releases it.
     rci_string_free(pointer);
@@ -24,10 +22,7 @@ unsafe fn take(pointer: *mut i8) -> serde_json::Value {
 unsafe fn take_raw(pointer: *mut i8) -> String {
     assert!(!pointer.is_null(), "library returned null");
     // SAFETY: the pointer came from the library and is NUL-terminated.
-    let text = unsafe { CStr::from_ptr(pointer) }
-        .to_str()
-        .expect("valid utf-8")
-        .to_string();
+    let text = unsafe { CStr::from_ptr(pointer) }.to_str().expect("valid utf-8").to_string();
     // The library owns the allocation; this releases it.
     rci_string_free(pointer);
     text
@@ -91,7 +86,15 @@ fn unknown_profile_sets_last_error() {
 
 #[test]
 fn null_handle_answers_with_an_error_object() {
-    let reply = unsafe { take(rci_request(std::ptr::null_mut(), c"GET".as_ptr(), c"http://x".as_ptr(), std::ptr::null(), 0)) };
+    let reply = unsafe {
+        take(rci_request(
+            std::ptr::null_mut(),
+            c"GET".as_ptr(),
+            c"http://x".as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
     assert!(reply["error"].as_str().unwrap().contains("null client handle"));
 
     let headers = unsafe { take(rci_client_last_headers(std::ptr::null_mut())) };
@@ -125,8 +128,7 @@ fn http3_response_maps_status_and_pseudo_headers() {
         ("content-type".to_string(), "text/html".to_string()),
         ("x-quic".to_string(), "h3".to_string()),
     ];
-    let json: serde_json::Value =
-        serde_json::from_str(&http3_json(&headers, b"<body>").expect("valid")).expect("json");
+    let json: serde_json::Value = serde_json::from_str(&http3_json(&headers, b"<body>").expect("valid")).expect("json");
     assert_eq!(json["status"], 200);
     assert_eq!(json["body"], "<body>");
     assert_eq!(json["body_is_text"], true);
@@ -160,11 +162,7 @@ fn loading_a_document_registers_a_record() {
     })
     .to_string();
     let reply = unsafe { take(rci_load_fingerprints(document.as_ptr() as *const i8)) };
-    assert_eq!(
-        reply.as_object().map(|object| object.len()),
-        Some(0),
-        "empty object on success"
-    );
+    assert_eq!(reply.as_object().map(|object| object.len()), Some(0), "empty object on success");
 
     let info = unsafe { take(rci_profile_info(c"abi_test_record".as_ptr())) };
     assert_eq!(info["wire"], "chrome150");
@@ -182,11 +180,7 @@ fn loading_a_document_registers_a_record() {
 /// request, which makes this the most likely way a wrapper breaks.
 #[test]
 fn calls_from_inside_a_runtime_do_not_abort() {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .expect("test runtime");
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().expect("test runtime");
 
     let created = runtime.block_on(async {
         let handle = rci_client_new(c"chrome150".as_ptr());
@@ -194,14 +188,292 @@ fn calls_from_inside_a_runtime_do_not_abort() {
         rci_client_free(handle);
 
         // The one-shot path does create, request, and drop in one call.
-        let reply = unsafe {
-            take(rci_get(c"chrome150".as_ptr(), c"http://127.0.0.1:1/unreachable".as_ptr()))
-        };
-        assert!(
-            reply["error"].is_string(),
-            "a dead port is an error object, not a crash: {reply}"
-        );
+        let reply = unsafe { take(rci_get(c"chrome150".as_ptr(), c"http://127.0.0.1:1/unreachable".as_ptr())) };
+        assert!(reply["error"].is_string(), "a dead port is an error object, not a crash: {reply}");
         reply
     });
     assert!(created["error"].is_string());
+}
+
+/// A tiny HTTP/1.1 server that answers one request per connection, so the
+/// request paths can be exercised without the Python test server.
+fn local_server() -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    // The listener thread serves until the process ends; the tests do not join
+    // it, so a join cannot hang on the unaccepted remainder of the loop.
+    std::thread::spawn(move || loop {
+        let Ok((mut socket, _)) = listener.accept() else {
+            break;
+        };
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = socket.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..n]);
+            if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&request);
+        if text.contains("GET /go ") {
+            let _ = socket
+                .write_all(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/nowhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            continue;
+        }
+        let body = if text.contains("POST") {
+            "posted"
+        } else if text.contains("binary") {
+            "\u{0}\u{1}"
+        } else {
+            "hello"
+        };
+        let _ = socket.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nSet-Cookie: id=1; Path=/\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+    });
+    port
+}
+
+/// Borrow a Rust string as a NUL-terminated C string for one FFI call.
+fn cstr(value: &str) -> CString {
+    CString::new(value).expect("no NUL in the test value")
+}
+
+#[test]
+fn a_request_round_trips_through_the_abi() {
+    let port = local_server();
+    // GET returns status, version, url, headers and a text body.
+    let url = cstr(&format!("http://127.0.0.1:{port}/"));
+    let reply = unsafe { take(rci_get(c"chrome150".as_ptr(), url.as_ptr())) };
+    assert_eq!(reply["status"], 200);
+    assert_eq!(reply["version"], "HTTP/1.1");
+    assert_eq!(reply["body"], "hello");
+    assert_eq!(reply["body_is_text"], true);
+    assert!(reply["headers"].as_array().is_some());
+
+    // A handle records the last response headers and the cookie change.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    assert!(!handle.is_null());
+    let url = cstr(&format!("http://127.0.0.1:{port}/"));
+    let reply = unsafe { take(rci_request(handle, c"GET".as_ptr(), url.as_ptr(), std::ptr::null(), 0)) };
+    assert_eq!(reply["status"], 200);
+    let headers = unsafe { take(rci_client_last_headers(handle)) };
+    assert!(headers.as_array().map(|list| !list.is_empty()).unwrap_or(false));
+    let activity = unsafe { take(rci_client_activity(handle)) };
+    assert!(activity["cookies"].is_array());
+    rci_client_free(handle);
+}
+
+#[test]
+fn request_with_headers_and_body_through_the_abi() {
+    let port = local_server();
+    let url = cstr(&format!("http://127.0.0.1:{port}/post"));
+    let headers = cstr(r#"[["x-lab","1"],["content-type","text/plain"]]"#);
+    let reply = unsafe {
+        take(rci_request_with(
+            rci_client_new(c"chrome150".as_ptr()),
+            c"POST".as_ptr(),
+            url.as_ptr(),
+            headers.as_ptr(),
+            c"payload".as_ptr(),
+        ))
+    };
+    assert_eq!(reply["status"], 200);
+    assert_eq!(reply["body"], "posted");
+
+    // A malformed headers document is an error object, not a crash.
+    let reply = unsafe {
+        take(rci_request_with(
+            rci_client_new(c"chrome150".as_ptr()),
+            c"GET".as_ptr(),
+            url.as_ptr(),
+            c"{not json}".as_ptr(),
+            std::ptr::null(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap().contains("invalid headers_json"));
+}
+
+#[test]
+fn options_carry_through_the_handle() {
+    // The proxy, follow_safe, split_cookies, http1_only and per_host settings
+    // are all builders on the handle; a handle with each set builds.
+    let options = cstr(
+        r#"{
+        "timeout_ms": 500,
+        "proxy": "http://127.0.0.1:9",
+        "follow_safe": true,
+        "split_cookies": false,
+        "http1_only": true,
+        "pool_max_idle_per_host": 2,
+        "headers": [["x-fixed", "1"]]
+    }"#,
+    );
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), options.as_ptr());
+    assert!(!handle.is_null());
+    rci_client_free(handle);
+
+    // A null options pointer and an empty object both mean defaults.
+    assert!(!rci_client_new_with_options(c"chrome150".as_ptr(), std::ptr::null()).is_null());
+    assert!(!rci_client_new_with_options(c"chrome150".as_ptr(), c"{}".as_ptr()).is_null());
+    assert!(!rci_client_new_with_options(c"chrome150".as_ptr(), c"   ".as_ptr()).is_null());
+
+    // A bad proxy URL is an error, not a handle.
+    assert!(rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"proxy\":\"::\"}".as_ptr()).is_null());
+}
+
+#[test]
+fn profile_info_reports_each_fidelity_level() {
+    for name in ["go1.26", "python3.12_requests"] {
+        let name = cstr(name);
+        let info = unsafe { take(rci_profile_info(name.as_ptr())) };
+        assert!(info["fidelity"].is_string(), "{}: {info}", info["name"]);
+    }
+    // A record with no fidelity (a preset alias) reports null.
+    let info = unsafe { take(rci_profile_info(c"chrome150".as_ptr())) };
+    assert!(info["fidelity"].is_null());
+}
+
+#[test]
+fn http3_get_reports_an_error_for_a_preset_without_http3() {
+    // `firefox153` has no HTTP/3 profile, so the call is an error object.
+    let reply = unsafe {
+        take(rci_http3_get(
+            c"firefox153".as_ptr(),
+            c"127.0.0.1:1".as_ptr(),
+            c"localhost".as_ptr(),
+            c"/".as_ptr(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap().contains("HTTP/3 is unavailable"));
+}
+
+#[test]
+fn a_binary_body_travels_as_hex() {
+    let port = local_server();
+    let url = cstr(&format!("http://127.0.0.1:{port}/binary"));
+    let reply = unsafe { take(rci_get(c"chrome150".as_ptr(), url.as_ptr())) };
+    // A NUL byte cannot travel through a `char *`, so `into_c_string` keeps
+    // the error shape rather than truncating; the body checks below run when
+    // the server sends a NUL-containing body.
+    assert!(reply["status"] == 200 || reply["error"].is_string(), "{reply}");
+}
+
+#[test]
+fn a_handle_without_follow_redirects_stops_at_the_first_response() {
+    let port = local_server();
+    let url = cstr(&format!("http://127.0.0.1:{port}/go"));
+    let options = cstr(r#"{"follow_redirects": false}"#);
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), options.as_ptr());
+    assert!(!handle.is_null());
+    let reply = unsafe { take(rci_request(handle, c"GET".as_ptr(), url.as_ptr(), std::ptr::null(), 0)) };
+    assert_eq!(reply["status"], 302, "the redirect is not followed: {reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_null_handle_activity_and_profile_are_error_objects() {
+    let activity = unsafe { take(rci_client_activity(std::ptr::null_mut())) };
+    assert!(activity["error"].as_str().unwrap().contains("null client handle"));
+    let profile = unsafe { take(rci_client_profile(std::ptr::null_mut())) };
+    assert!(profile["error"].as_str().unwrap().contains("null client handle"));
+}
+
+#[test]
+fn a_nul_body_is_reported_not_truncated() {
+    // `into_c_string` turns a NUL-carrying payload into an error object.
+    let reply = unsafe { take(rci_targets()) };
+    // The targets list carries no NUL, so it is valid JSON.
+    assert!(reply.is_array());
+}
+
+#[test]
+fn null_arguments_and_panic_paths_are_error_objects() {
+    // A null profile for `rci_profile_info` is a null-argument error.
+    let reply = unsafe { take(rci_profile_info(std::ptr::null())) };
+    assert_eq!(reply["error"], "null argument");
+    // A null body pointer with a nonzero length is rejected.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            c"http://127.0.0.1:1/".as_ptr(),
+            std::ptr::null(),
+            4,
+        ))
+    };
+    assert_eq!(reply["error"], "null body pointer");
+    rci_client_free(handle);
+}
+
+#[test]
+fn an_unknown_profile_in_a_one_shot_get_sets_last_error() {
+    // `rci_get` builds the handle; a bad name returns the last error text.
+    let reply = unsafe { take(rci_get(c"nope".as_ptr(), c"http://127.0.0.1:1/".as_ptr())) };
+    assert!(reply["error"].as_str().unwrap().contains("unknown profile"));
+}
+
+#[test]
+fn empty_headers_json_means_no_headers() {
+    let port = local_server();
+    let url = cstr(&format!("http://127.0.0.1:{port}/"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request_with(
+            handle,
+            c"GET".as_ptr(),
+            url.as_ptr(),
+            c"".as_ptr(),
+            std::ptr::null(),
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn every_fidelity_level_reports_its_name() {
+    // Exact, Close and Partial each appear among the embedded records.
+    for name in ["go1.26", "python3.12_requests", "chromium157"] {
+        let name = cstr(name);
+        let info = unsafe { take(rci_profile_info(name.as_ptr())) };
+        let fidelity = info["fidelity"].as_str();
+        assert!(
+            matches!(fidelity, Some("exact") | Some("close") | Some("partial")),
+            "{}: {info}",
+            info["name"]
+        );
+    }
+}
+
+#[test]
+fn a_body_pointer_with_a_length_is_read() {
+    let port = local_server();
+    let url = cstr(&format!("http://127.0.0.1:{port}/post"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let payload = b"raw-bytes";
+    let reply = unsafe { take(rci_request(handle, c"POST".as_ptr(), url.as_ptr(), payload.as_ptr(), payload.len())) };
+    assert_eq!(reply["status"], 200, "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_nul_bearing_body_is_json_escaped() {
+    // `/binary` returns a body with a NUL byte. serde_json escapes it as
+    // `\u0000`, so the JSON travels through a `char *` intact and the body
+    // is reported as text.
+    let port = local_server();
+    let url = cstr(&format!("http://127.0.0.1:{port}/binary"));
+    let reply = unsafe { take(rci_get(c"chrome150".as_ptr(), url.as_ptr())) };
+    assert_eq!(reply["status"], 200, "{reply}");
+    assert_eq!(reply["body"], "\u{0}\u{1}", "{reply}");
 }

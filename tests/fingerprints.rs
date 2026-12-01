@@ -155,10 +155,7 @@ fn embedded_library_has_the_expected_clients() {
         "360",
         "qq",
     ] {
-        assert!(
-            fingerprint::families().contains(&family),
-            "family {family} is present"
-        );
+        assert!(fingerprint::families().contains(&family), "family {family} is present");
     }
     // Eight captures (3.8/3.9/3.11/3.12/3.13 across requests/urllib/httpx/...)
     // plus the `python` and `httpx` aliases.
@@ -194,36 +191,18 @@ fn go_fingerprint_matches_its_capture() {
         ids(record.tls.ciphers.as_deref().unwrap())[0],
         "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"
     );
-    assert_eq!(
-        record.tls.curves.as_deref(),
-        Some("X25519MLKEM768:X25519:P-256:P-384:P-521")
-    );
-    assert_eq!(
-        record.tls.extension_order.as_deref(),
-        Some("0-11-65281-23-18-5-10-13-16-43-51")
-    );
-    assert_eq!(
-        record.alpn().unwrap(),
-        &["h2".to_string(), "http/1.1".to_string()][..]
-    );
+    assert_eq!(record.tls.curves.as_deref(), Some("X25519MLKEM768:X25519:P-256:P-384:P-521"));
+    assert_eq!(record.tls.extension_order.as_deref(), Some("0-11-65281-23-18-5-10-13-16-43-51"));
+    assert_eq!(record.alpn().unwrap(), &["h2".to_string(), "http/1.1".to_string()][..]);
     assert!(!record.http1_only());
 
     let http2 = record.http2.as_ref().unwrap();
-    assert_eq!(
-        http2.settings.as_deref(),
-        Some("2:0;4:4194304;5:16384;6:10485760")
-    );
+    assert_eq!(http2.settings.as_deref(), Some("2:0;4:4194304;5:16384;6:10485760"));
     assert_eq!(http2.window_update, Some(1_073_741_824));
     assert_eq!(http2.pseudo_order.as_deref(), Some("amps"));
     assert_eq!(http2.initial_window_size, Some(4_194_304));
-    assert!(record
-        .headers
-        .iter()
-        .any(|(name, value)| name == "user-agent" && value == "Go-http-client/2.0"));
-    assert!(record
-        .headers
-        .iter()
-        .any(|(name, value)| name == "accept-encoding" && value == "gzip"));
+    assert!(record.headers.iter().any(|(name, value)| name == "user-agent" && value == "Go-http-client/2.0"));
+    assert!(record.headers.iter().any(|(name, value)| name == "accept-encoding" && value == "gzip"));
 
     // The transport cannot send the captured TLS 1.3 position or these fields;
     // the record says so instead of hiding it.
@@ -234,14 +213,8 @@ fn go_fingerprint_matches_its_capture() {
 
     let emulation = Profile::find("go1.26").unwrap().emulation();
     let tls = emulation.tls_options.unwrap();
-    assert_eq!(
-        tls.alpn_protocols.as_deref(),
-        Some(&[AlpnProtocol::HTTP2, AlpnProtocol::HTTP1][..])
-    );
-    assert_eq!(
-        tls.curves_list.as_deref(),
-        Some("X25519MLKEM768:X25519:P-256:P-384:P-521")
-    );
+    assert_eq!(tls.alpn_protocols.as_deref(), Some(&[AlpnProtocol::HTTP2, AlpnProtocol::HTTP1][..]));
+    assert_eq!(tls.curves_list.as_deref(), Some("X25519MLKEM768:X25519:P-256:P-384:P-521"));
     let http2 = emulation.http2_options.unwrap();
     // The transport reports the connection window target; the wire increment
     // is target - 65535, which is what the capture shows.
@@ -265,33 +238,16 @@ fn browser_captures_keep_grease_alps_ech_and_compression() {
         "Chrome shuffles the extension list on every connection"
     );
     // The captured order is the set to permute, not a fixed wire order.
-    let mut got: Vec<u32> = chrome
-        .tls
-        .extension_order
-        .as_deref()
-        .unwrap()
-        .split('-')
-        .map(|id| id.parse().unwrap())
-        .collect();
+    let mut got: Vec<u32> = chrome.tls.extension_order.as_deref().unwrap().split('-').map(|id| id.parse().unwrap()).collect();
     got.sort_unstable();
     assert_eq!(
         got,
-        vec![
-            0, 5, 10, 11, 13, 16, 18, 23, 27, 35, 43, 45, 51, 17_613, 51_764, 65_037,
-            65_281
-        ]
+        vec![0, 5, 10, 11, 13, 16, 18, 23, 27, 35, 43, 45, 51, 17_613, 51_764, 65_037, 65_281]
     );
     // The trust_anchors extension is sent from the captured identifier list.
-    assert!(chrome
-        .tls
-        .trust_anchors
-        .as_deref()
-        .is_some_and(|hex| !hex.is_empty()));
+    assert!(chrome.tls.trust_anchors.as_deref().is_some_and(|hex| !hex.is_empty()));
     let http2 = chrome.http2.as_ref().unwrap();
-    assert_eq!(
-        http2.settings.as_deref(),
-        Some("1:65536;2:0;4:6291456;6:262144")
-    );
+    assert_eq!(http2.settings.as_deref(), Some("1:65536;2:0;4:6291456;6:262144"));
     assert_eq!(http2.pseudo_order.as_deref(), Some("masp"));
     assert_eq!(http2.window_update, Some(15_663_105));
     // Everything this capture sends is reproducible now - ML-DSA, trust
@@ -299,20 +255,13 @@ fn browser_captures_keep_grease_alps_ech_and_compression() {
     // the record carries no deviations at all.
     assert!(chrome.deviation().is_none(), "{:?}", chrome.deviation());
 
-    let tls = Profile::find("chromium156")
-        .unwrap()
-        .emulation()
-        .tls_options
-        .unwrap();
+    let tls = Profile::find("chromium156").unwrap().emulation().tls_options.unwrap();
     assert_eq!(tls.grease_enabled, Some(true));
     assert_eq!(tls.permute_extensions, Some(true));
     // A fixed extension order would pin the listed extensions; Chrome
     // reshuffles them on every connection, so none is installed.
     assert!(tls.extension_permutation.is_none());
-    assert_eq!(
-        tls.alps_protocols.as_deref(),
-        Some(&[AlpsProtocol::HTTP2][..])
-    );
+    assert_eq!(tls.alps_protocols.as_deref(), Some(&[AlpsProtocol::HTTP2][..]));
     assert!(tls.alps_use_new_codepoint);
     assert!(tls.enable_ech_grease);
     assert_eq!(tls.certificate_compressors.unwrap().len(), 1);
@@ -321,10 +270,7 @@ fn browser_captures_keep_grease_alps_ech_and_compression() {
     let firefox = fingerprint::find("firefox158").unwrap();
     assert_eq!(firefox.fidelity, Some(Fidelity::Exact));
     assert_eq!(firefox.tls.record_size_limit, Some(16_385));
-    assert_eq!(
-        firefox.tls.cert_compression.as_deref(),
-        Some("zlib:brotli:zstd")
-    );
+    assert_eq!(firefox.tls.cert_compression.as_deref(), Some("zlib:brotli:zstd"));
     assert_eq!(
         firefox.tls.delegated_credentials.as_deref(),
         Some(
@@ -338,16 +284,9 @@ fn browser_captures_keep_grease_alps_ech_and_compression() {
         Some("0-23-65281-10-11-35-16-5-34-18-51-43-13-45-28-27-65037")
     );
     let http2 = firefox.http2.as_ref().unwrap();
-    assert_eq!(
-        http2.settings.as_deref(),
-        Some("1:65536;2:0;4:131072;5:16384")
-    );
+    assert_eq!(http2.settings.as_deref(), Some("1:65536;2:0;4:131072;5:16384"));
     assert_eq!(http2.pseudo_order.as_deref(), Some("mpas"));
-    let tls = Profile::find("firefox158")
-        .unwrap()
-        .emulation()
-        .tls_options
-        .unwrap();
+    let tls = Profile::find("firefox158").unwrap().emulation().tls_options.unwrap();
     assert_eq!(tls.record_size_limit, Some(16_385));
     assert_eq!(tls.certificate_compressors.unwrap().len(), 3);
     assert_eq!(
@@ -359,14 +298,8 @@ fn browser_captures_keep_grease_alps_ech_and_compression() {
     );
 
     // The `chrome` alias resolves to a capture that now round-trips exactly.
-    assert_eq!(
-        Profile::find("chrome").unwrap().fidelity(),
-        Some(Fidelity::Exact)
-    );
-    assert_eq!(
-        Profile::find("firefox").unwrap().fidelity(),
-        Some(Fidelity::Exact)
-    );
+    assert_eq!(Profile::find("chrome").unwrap().fidelity(), Some(Fidelity::Exact));
+    assert_eq!(Profile::find("firefox").unwrap().fidelity(), Some(Fidelity::Exact));
 }
 
 #[test]
@@ -382,23 +315,13 @@ fn modern_runtimes_are_embedded() {
     // renegotiation SCSV.
     let rust = fingerprint::find("rust_reqwest_rustls").unwrap();
     assert_eq!(rust.fidelity, Some(Fidelity::Close));
-    assert!(rust
-        .deviation()
-        .unwrap()
-        .contains("TLS_EMPTY_RENEGOTIATION_INFO"));
-    assert_eq!(
-        rust.http2.as_ref().unwrap().pseudo_order.as_deref(),
-        Some("msap")
-    );
+    assert!(rust.deviation().unwrap().contains("TLS_EMPTY_RENEGOTIATION_INFO"));
+    assert_eq!(rust.http2.as_ref().unwrap().pseudo_order.as_deref(), Some("msap"));
     assert!(Profile::find("rust").is_some());
 
     // OpenSSL-family HTTP/1.1 tools and the OpenSSL-backed HTTP/2 clients.
     for name in ["php8.3_curl", "python3.12_httpx", "node22_fetch"] {
-        assert_eq!(
-            fingerprint::find(name).unwrap().fidelity,
-            Some(Fidelity::Partial),
-            "{name}"
-        );
+        assert_eq!(fingerprint::find(name).unwrap().fidelity, Some(Fidelity::Partial), "{name}");
     }
     assert!(fingerprint::find("node22_fetch").unwrap().http1_only());
     assert!(!fingerprint::find("php8.3_curl").unwrap().http1_only());
@@ -414,10 +337,7 @@ fn mobile_and_opera_records_cover_android_and_ios() {
     assert_eq!(android.tls.min_version.as_deref(), Some("1.2"));
     assert_eq!(android.tls.max_version.as_deref(), Some("1.2"));
     assert!(!android.tls.grease);
-    assert_eq!(
-        android.http2.as_ref().unwrap().settings.as_deref(),
-        Some("4:16777216")
-    );
+    assert_eq!(android.http2.as_ref().unwrap().settings.as_deref(), Some("4:16777216"));
 
     // OkHttp 4 on Android 13 speaks TLS 1.3 and HTTP/2.
     let okhttp = fingerprint::find("android_okhttp13").unwrap();
@@ -425,14 +345,8 @@ fn mobile_and_opera_records_cover_android_and_ios() {
     assert_eq!(okhttp.fidelity, Some(Fidelity::Exact));
     assert_eq!(ids(okhttp.tls.ciphers.as_deref().unwrap()).len(), 15);
     assert_eq!(okhttp.tls.max_version.as_deref(), Some("1.3"));
-    assert_eq!(
-        okhttp.http2.as_ref().unwrap().pseudo_order.as_deref(),
-        Some("mpas")
-    );
-    assert_eq!(
-        Profile::find("android").unwrap().target(),
-        "android_okhttp13"
-    );
+    assert_eq!(okhttp.http2.as_ref().unwrap().pseudo_order.as_deref(), Some("mpas"));
+    assert_eq!(Profile::find("android").unwrap().target(), "android_okhttp13");
 
     // Older OkHttp releases negotiate TLS 1.2 only. OkHttp 7 asks for the
     // NIST curves rather than X25519, and its two SHA-224 signature algorithms
@@ -447,32 +361,16 @@ fn mobile_and_opera_records_cover_android_and_ios() {
     let okhttp7 = fingerprint::find("android_okhttp7").unwrap();
     assert_eq!(okhttp7.fidelity, Some(Fidelity::Close));
     assert_eq!(okhttp7.tls.curves.as_deref(), Some("P-256:P-384:P-521"));
-    assert_eq!(
-        okhttp7.tls.extension_order.as_deref(),
-        Some("65281-0-23-35-13-16-11-10")
-    );
+    assert_eq!(okhttp7.tls.extension_order.as_deref(), Some("65281-0-23-35-13-16-11-10"));
     for name in ["android_okhttp8", "android_okhttp9"] {
-        assert_eq!(
-            fingerprint::find(name).unwrap().fidelity,
-            Some(Fidelity::Exact),
-            "{name}"
-        );
+        assert_eq!(fingerprint::find(name).unwrap().fidelity, Some(Fidelity::Exact), "{name}");
     }
     for alias in ["android7", "android8", "android9"] {
         assert!(fingerprint::find(alias).unwrap().is_alias(), "{alias}");
     }
-    assert_eq!(
-        Profile::find("android7").unwrap().target(),
-        "android_okhttp7"
-    );
-    assert_eq!(
-        Profile::find("android8").unwrap().target(),
-        "android_okhttp8"
-    );
-    assert_eq!(
-        Profile::find("android9").unwrap().target(),
-        "android_okhttp9"
-    );
+    assert_eq!(Profile::find("android7").unwrap().target(), "android_okhttp7");
+    assert_eq!(Profile::find("android8").unwrap().target(), "android_okhttp8");
+    assert_eq!(Profile::find("android9").unwrap().target(), "android_okhttp9");
 
     // Mesh (Android app) splits into an HTTP/2 TLS 1.3 profile and an
     // HTTP/1.1 TLS 1.2 profile with the same TLS 1.2 cipher list.
@@ -504,10 +402,7 @@ fn mobile_and_opera_records_cover_android_and_ios() {
     );
     assert!(nike.tls.grease, "Nike still greases the key share");
     assert!(nike.tls.grease_skip_ciphers, "and not the cipher list");
-    assert!(!nike
-        .deviations
-        .iter()
-        .any(|note| note.contains("greases only the key share")));
+    assert!(!nike.deviations.iter().any(|note| note.contains("greases only the key share")));
     let zalando = fingerprint::find("android_zalando").unwrap();
     assert_eq!(zalando.family, "android");
     assert_eq!(zalando.fidelity, Some(Fidelity::Exact));
@@ -523,19 +418,11 @@ fn mobile_and_opera_records_cover_android_and_ios() {
     assert_eq!(confirmed2.fidelity, Some(Fidelity::Exact));
     assert_eq!(
         confirmed2.tls.ciphers.as_deref(),
-        fingerprint::find("android_confirmed")
-            .unwrap()
-            .tls
-            .ciphers
-            .as_deref()
+        fingerprint::find("android_confirmed").unwrap().tls.ciphers.as_deref()
     );
     assert_eq!(
         confirmed2.tls.extension_order.as_deref(),
-        fingerprint::find("android_confirmed")
-            .unwrap()
-            .tls
-            .extension_order
-            .as_deref()
+        fingerprint::find("android_confirmed").unwrap().tls.extension_order.as_deref()
     );
 
     // iOS app profile: GREASE, zlib certificate compression, six SETTINGS.
@@ -557,10 +444,7 @@ fn mobile_and_opera_records_cover_android_and_ios() {
     assert_eq!(old_ios.fidelity, Some(Fidelity::Exact));
 
     let new_ios = fingerprint::find("ios_safari26").unwrap();
-    assert_eq!(
-        new_ios.tls.curves.as_deref(),
-        Some("X25519MLKEM768:X25519:P-256:P-384:P-521")
-    );
+    assert_eq!(new_ios.tls.curves.as_deref(), Some("X25519MLKEM768:X25519:P-256:P-384:P-521"));
     assert_eq!(new_ios.fidelity, Some(Fidelity::Exact));
     assert_eq!(Profile::find("ios").unwrap().target(), "ios_safari26");
 
@@ -570,10 +454,7 @@ fn mobile_and_opera_records_cover_android_and_ios() {
     assert!(opera.tls.alps);
     assert!(!opera.tls.new_alps_codepoint);
     assert_eq!(opera.tls.cert_compression.as_deref(), Some("brotli"));
-    assert_eq!(
-        opera.http2.as_ref().unwrap().pseudo_order.as_deref(),
-        Some("masp")
-    );
+    assert_eq!(opera.http2.as_ref().unwrap().pseudo_order.as_deref(), Some("masp"));
     assert_eq!(Profile::find("opera").unwrap().target(), "opera91");
 }
 
@@ -587,15 +468,11 @@ fn tls_client_browser_and_ios_records_cover_more_versions() {
     assert_eq!(chrome.fidelity, Some(Fidelity::Exact));
     assert_eq!(chrome.tls.max_version.as_deref(), Some("1.3"));
     assert_eq!(
-        fingerprint::by_family("chrome")
-            .filter(|record| record.name.starts_with("tlsclient_"))
-            .count(),
+        fingerprint::by_family("chrome").filter(|record| record.name.starts_with("tlsclient_")).count(),
         19
     );
     assert_eq!(
-        fingerprint::by_family("firefox")
-            .filter(|record| record.name.starts_with("tlsclient_"))
-            .count(),
+        fingerprint::by_family("firefox").filter(|record| record.name.starts_with("tlsclient_")).count(),
         14
     );
 
@@ -610,28 +487,16 @@ fn tls_client_browser_and_ios_records_cover_more_versions() {
     // Chrome 152 asks for ML-DSA; the vendored BoringSSL now carries those
     // codepoints, so the record no longer has to declare them unsendable.
     let chrome152 = fingerprint::find("tlsclient_chrome152").unwrap();
-    assert!(!chrome152
-        .deviations
-        .iter()
-        .any(|note| note.contains("mldsa44")));
+    assert!(!chrome152.deviations.iter().any(|note| note.contains("mldsa44")));
 
     // Firefox 102-123 send six RFC 7540 PRIORITY frames before the headers.
     // The transport sends them too now (`http2.priorities`), so the record is
     // reproduced exactly and no longer declares a deviation.
     let firefox = fingerprint::find("tlsclient_firefox102").unwrap();
     assert_eq!(firefox.fidelity, Some(Fidelity::Exact));
-    assert!(!firefox
-        .deviations
-        .iter()
-        .any(|note| note.contains("PRIORITY frames")));
-    assert!(firefox
-        .http2
-        .as_ref()
-        .is_some_and(|h2| h2.priorities.len() == 6));
-    assert_eq!(
-        fingerprint::find("tlsclient_firefox148").unwrap().fidelity,
-        Some(Fidelity::Exact)
-    );
+    assert!(!firefox.deviations.iter().any(|note| note.contains("PRIORITY frames")));
+    assert!(firefox.http2.as_ref().is_some_and(|h2| h2.priorities.len() == 6));
+    assert_eq!(fingerprint::find("tlsclient_firefox148").unwrap().fidelity, Some(Fidelity::Exact));
 
     // Safari 15.6.1 still offers TLS 1.0 and the 3DES suites.
     let safari = fingerprint::find("tlsclient_safari15_6_1").unwrap();
@@ -639,29 +504,20 @@ fn tls_client_browser_and_ios_records_cover_more_versions() {
 
     // Cloudflare's custom profile and the first two MMS profiles negotiate
     // HTTP/1.1 only; MMS 3 is the HTTP/2 variant.
-    for name in [
-        "tlsclient_cloudflare",
-        "tlsclient_ios_mms",
-        "tlsclient_ios_mms2",
-    ] {
+    for name in ["tlsclient_cloudflare", "tlsclient_ios_mms", "tlsclient_ios_mms2"] {
         let record = fingerprint::find(name).unwrap();
         assert!(record.http1_only(), "{name}");
         assert!(record.http2.is_none(), "{name}");
         assert!(Profile::find(name).unwrap().http1_only(), "{name}");
     }
-    assert!(!fingerprint::find("tlsclient_ios_mms3")
-        .unwrap()
-        .http1_only());
+    assert!(!fingerprint::find("tlsclient_ios_mms3").unwrap().http1_only());
 }
 
 #[test]
 fn utls_records_cover_legacy_browsers_and_http1_chrome() {
     // uTLS only shapes the TLS handshake, so every record is HTTP/1.1 and
     // describes the ClientHello alone.
-    let utls: Vec<_> = fingerprint::builtin()
-        .iter()
-        .filter(|record| record.name.starts_with("utls_"))
-        .collect();
+    let utls: Vec<_> = fingerprint::builtin().iter().filter(|record| record.name.starts_with("utls_")).collect();
     assert_eq!(utls.len(), 34);
     for record in &utls {
         assert!(record.http1_only(), "{} is HTTP/1.1 only", record.name);
@@ -673,11 +529,7 @@ fn utls_records_cover_legacy_browsers_and_http1_chrome() {
             record.name
         );
         assert_eq!(
-            record
-                .deviations
-                .iter()
-                .filter(|note| note.contains("capture ran over HTTP/1.1"))
-                .count(),
+            record.deviations.iter().filter(|note| note.contains("capture ran over HTTP/1.1")).count(),
             1,
             "{} explains the missing h2 ALPN",
             record.name
@@ -695,10 +547,7 @@ fn utls_records_cover_legacy_browsers_and_http1_chrome() {
         Some("65281-0-23-35-13-5-18-16-30032-11-10")
     );
     assert!(chrome58.tls.channel_id, "ChannelID is offered now");
-    assert!(!chrome58
-        .deviations
-        .iter()
-        .any(|note| note.contains("30032")));
+    assert!(!chrome58.deviations.iter().any(|note| note.contains("30032")));
 
     // Chrome 106 with shuffled extensions keeps the captured set and asks the
     // transport to reorder it on every connection.
@@ -716,11 +565,7 @@ fn utls_records_cover_legacy_browsers_and_http1_chrome() {
             Some("X25519Kyber768Draft00:X25519:P-256:P-384"),
             "{name}"
         );
-        assert_eq!(
-            record.tls.key_shares.as_deref(),
-            Some("X25519Kyber768Draft00:X25519"),
-            "{name}"
-        );
+        assert_eq!(record.tls.key_shares.as_deref(), Some("X25519Kyber768Draft00:X25519"), "{name}");
     }
 
     // Firefox 55 is TLS 1.2 only; Firefox 120 adds TLS 1.3, delegated
@@ -746,10 +591,7 @@ fn utls_records_cover_legacy_browsers_and_http1_chrome() {
     assert_eq!(ios11.tls.max_version.as_deref(), Some("1.2"));
     let okhttp = fingerprint::find("utls_android11okhttp").unwrap();
     assert_eq!(okhttp.family, "okhttp");
-    assert_eq!(
-        okhttp.tls.extension_order.as_deref(),
-        Some("0-23-65281-10-11-5-13-16")
-    );
+    assert_eq!(okhttp.tls.extension_order.as_deref(), Some("0-23-65281-10-11-5-13-16"));
 
     // Edge, 360 and QQ are new families. 360 7.5 sends RC4 suites, DSA
     // signature algorithms, NPN and the old ChannelID, and omits
@@ -765,14 +607,8 @@ fn utls_records_cover_legacy_browsers_and_http1_chrome() {
     // always-on extended_master_secret.
     assert_eq!(browser360.fidelity, Some(Fidelity::Close));
     assert!(browser360.tls.offer_npn, "NPN is offered from the capture");
-    assert!(browser360
-        .deviations
-        .iter()
-        .any(|note| note.contains("extended_master_secret")));
-    assert!(browser360
-        .deviations
-        .iter()
-        .any(|note| note.contains("30031")));
+    assert!(browser360.deviations.iter().any(|note| note.contains("extended_master_secret")));
+    assert!(browser360.deviations.iter().any(|note| note.contains("30031")));
 }
 
 #[test]
@@ -783,10 +619,7 @@ fn docker_sourced_runtime_versions_are_embedded() {
     assert_eq!(go21.family, "go");
     assert_eq!(go21.fidelity, Some(Fidelity::Close));
     assert_eq!(go21.tls.max_version.as_deref(), Some("1.3"));
-    assert!(go21
-        .deviations
-        .iter()
-        .any(|note| note.contains("TLS 1.3 cipher suites")));
+    assert!(go21.deviations.iter().any(|note| note.contains("TLS 1.3 cipher suites")));
     assert_eq!(
         fingerprint::find("go1.23").unwrap().tls.curves.as_deref(),
         Some("X25519Kyber768Draft00:X25519:P-256:P-384:P-521")
@@ -812,42 +645,24 @@ fn docker_sourced_runtime_versions_are_embedded() {
         assert_eq!(record.family, "curl", "{name}");
         assert!(!record.http1_only(), "{name}");
     }
-    assert!(
-        fingerprint::find("curl8.10.1_h2")
-            .unwrap()
-            .tls
-            .curves
-            .as_deref()
-            .unwrap()
-            .contains("ffdhe2048")
-    );
+    assert!(fingerprint::find("curl8.10.1_h2").unwrap().tls.curves.as_deref().unwrap().contains("ffdhe2048"));
 
     // Java 8 URLConnection (TLS 1.2 with DHE-DSS ciphers) and Java 11/17
     // HttpClient differ; Java 17 and 21 share a fingerprint.
     let java8 = fingerprint::find("java8_urlconn").unwrap();
     assert_eq!(java8.platform, "linux");
-    assert!(java8
-        .deviations
-        .iter()
-        .any(|note| note.contains("signature_algorithms_cert")));
+    assert!(java8.deviations.iter().any(|note| note.contains("signature_algorithms_cert")));
 
     // OpenSSL s_client and PHP streams vary with the bundled OpenSSL; GnuTLS
     // wget from Debian has a much smaller cipher list than the local one.
     assert_eq!(
-        fingerprint::find("openssl1.1_sclient")
-            .unwrap()
-            .tls
-            .max_version
-            .as_deref(),
+        fingerprint::find("openssl1.1_sclient").unwrap().tls.max_version.as_deref(),
         Some("1.3")
     );
     let php = fingerprint::find("php8.1_streams").unwrap();
     assert_eq!(php.family, "php");
     assert!(php.http1_only());
-    assert_eq!(
-        fingerprint::find("wget1.21_bookworm").unwrap().family,
-        "wget"
-    );
+    assert_eq!(fingerprint::find("wget1.21_bookworm").unwrap().family, "wget");
 }
 
 #[test]
@@ -857,10 +672,7 @@ fn other_runtime_stacks_are_embedded() {
     let go20 = fingerprint::find("go1.20").unwrap();
     assert_eq!(go20.family, "go");
     assert_eq!(go20.fidelity, Some(Fidelity::Close));
-    assert_eq!(
-        go20.tls.extension_order.as_deref(),
-        Some("0-5-10-11-13-65281-16-18-43-51")
-    );
+    assert_eq!(go20.tls.extension_order.as_deref(), Some("0-5-10-11-13-65281-16-18-43-51"));
     assert!(!go20.http1_only());
 
     // Python 3.8 links OpenSSL 1.1.1, so it offers X448, ffdhe4096+ and the
@@ -876,36 +688,22 @@ fn other_runtime_stacks_are_embedded() {
     let ruby = fingerprint::find("ruby3.3_nethttp").unwrap();
     assert_eq!(ruby.family, "ruby");
     assert!(ruby.http1_only());
-    assert!(ruby
-        .tls
-        .curves
-        .as_deref()
-        .unwrap()
-        .starts_with("X25519MLKEM768"));
+    assert!(ruby.tls.curves.as_deref().unwrap().starts_with("X25519MLKEM768"));
     let dart = fingerprint::find("dart_httpclient").unwrap();
     assert_eq!(dart.family, "dart");
     assert!(dart.http1_only());
     assert_eq!(dart.fidelity, Some(Fidelity::Exact));
-    assert_eq!(
-        dart.tls.extension_order.as_deref(),
-        Some("0-23-65281-10-11-35-13-51-45-43")
-    );
+    assert_eq!(dart.tls.extension_order.as_deref(), Some("0-23-65281-10-11-35-13-51-45-43"));
     let erlang = fingerprint::find("erlang_ssl").unwrap();
     assert_eq!(erlang.family, "erlang");
     assert!(erlang.http1_only());
-    assert_eq!(
-        erlang.tls.curves.as_deref(),
-        Some("X25519:P-521:P-384:P-256")
-    );
+    assert_eq!(erlang.tls.curves.as_deref(), Some("X25519:P-521:P-384:P-256"));
 
     // Deno's fetch goes through rustls and keeps HTTP/2.
     let deno = fingerprint::find("deno_fetch").unwrap();
     assert_eq!(deno.family, "deno");
     assert!(!deno.http1_only());
-    assert_eq!(
-        deno.tls.curves.as_deref(),
-        Some("X25519:P-256:P-384:X25519MLKEM768")
-    );
+    assert_eq!(deno.tls.curves.as_deref(), Some("X25519:P-256:P-384:X25519MLKEM768"));
 
     // .NET's SocketsHttpHandler negotiates HTTP/2 when asked to and falls back
     // to HTTP/1.1 by default; both records share one ClientHello.
@@ -961,10 +759,7 @@ fn http1_only_clients_keep_http11_and_their_alpn() {
         assert!(Profile::find(name).unwrap().http1_only(), "{name}");
         assert!(record.http2.is_none(), "{name} has no HTTP/2 settings");
         let prepared = Client::new(Profile::find(name).unwrap()).unwrap();
-        assert!(
-            prepared.prepared().http1_only(),
-            "{name} keeps HTTP/1.1 in the client"
-        );
+        assert!(prepared.prepared().http1_only(), "{name} keeps HTTP/1.1 in the client");
     }
     for name in [
         "go1.26",
@@ -999,10 +794,7 @@ fn http1_only_clients_keep_http11_and_their_alpn() {
         "ios_safari26",
         "opera91",
     ] {
-        assert!(
-            !Profile::find(name).unwrap().http1_only(),
-            "{name} may negotiate HTTP/2"
-        );
+        assert!(!Profile::find(name).unwrap().http1_only(), "{name} may negotiate HTTP/2");
     }
     // The alias inherits the base profile's HTTP/1.1-only mode.
     assert!(Profile::find("python").unwrap().http1_only());
@@ -1024,16 +816,8 @@ fn clients_without_alpn_send_no_alpn() {
     ] {
         let record = fingerprint::find(name).unwrap();
         assert_eq!(record.alpn(), Some(&[][..]), "{name} captured no ALPN");
-        let tls = Profile::find(name)
-            .unwrap()
-            .emulation()
-            .tls_options
-            .unwrap();
-        assert_eq!(
-            tls.alpn_protocols.as_deref(),
-            Some(&[][..]),
-            "{name} keeps ALPN empty"
-        );
+        let tls = Profile::find(name).unwrap().emulation().tls_options.unwrap();
+        assert_eq!(tls.alpn_protocols.as_deref(), Some(&[][..]), "{name} keeps ALPN empty");
     }
     assert_eq!(
         fingerprint::find("python3.12_requests").unwrap().alpn(),
@@ -1073,12 +857,7 @@ fn aliases_resolve_to_their_base() {
         assert!(fingerprint::find(alias).unwrap().is_alias());
         assert_eq!(
             profile.emulation().tls_options.unwrap().cipher_list,
-            Profile::find(base)
-                .unwrap()
-                .emulation()
-                .tls_options
-                .unwrap()
-                .cipher_list,
+            Profile::find(base).unwrap().emulation().tls_options.unwrap().cipher_list,
             "{alias} sends the base cipher list"
         );
     }
@@ -1091,15 +870,9 @@ fn aliases_resolve_to_their_base() {
     // Aliasing a preset outside the library has no capture to rate.
     assert_eq!(Profile::find("chrome_android").unwrap().fidelity(), None);
     assert_eq!(Profile::find("chrome_android").unwrap().family(), "chrome");
-    assert_eq!(
-        Profile::find("chrome_android").unwrap().platform(),
-        "android"
-    );
+    assert_eq!(Profile::find("chrome_android").unwrap().platform(), "android");
     assert_eq!(Profile::find("safari_ios").unwrap().platform(), "ios");
-    assert_eq!(
-        Profile::find("okhttp_android").unwrap().platform(),
-        "android"
-    );
+    assert_eq!(Profile::find("okhttp_android").unwrap().platform(), "android");
 }
 
 #[test]
@@ -1165,10 +938,7 @@ fn external_json_installs_and_resolves() {
 
     let emulation = profile.emulation();
     let tls = emulation.tls_options.unwrap();
-    assert_eq!(
-        tls.alpn_protocols.as_deref(),
-        Some(&[AlpnProtocol::HTTP2, AlpnProtocol::HTTP1][..])
-    );
+    assert_eq!(tls.alpn_protocols.as_deref(), Some(&[AlpnProtocol::HTTP2, AlpnProtocol::HTTP1][..]));
     let http2 = emulation.http2_options.unwrap();
     assert_eq!(http2.initial_conn_window_size, 1_048_576 + 65_535);
     assert_eq!(http2.initial_window_size, 4_194_304);
@@ -1176,14 +946,7 @@ fn external_json_installs_and_resolves() {
     let client = Client::new(profile).unwrap();
     assert!(!client.prepared().http1_only());
     assert_eq!(
-        client
-            .prepared()
-            .emulation()
-            .headers
-            .get("user-agent")
-            .unwrap()
-            .to_str()
-            .unwrap(),
+        client.prepared().emulation().headers.get("user-agent").unwrap().to_str().unwrap(),
         "minimal/1.0"
     );
 
@@ -1243,10 +1006,7 @@ fn a_document_can_carry_http3_multipart_and_cookie_behavior() {
         http3.ciphers,
         "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
     );
-    assert!(http3
-        .settings
-        .iter()
-        .any(|setting| matches!(setting, rust_curl_impersonate::profile::H3Setting::Grease)));
+    assert!(http3.settings.iter().any(|setting| matches!(setting, rust_curl_impersonate::profile::H3Setting::Grease)));
     assert_eq!(prepared.http3_pseudo_order(), Some("m,a,s,p"));
     assert_eq!(http3.transport_parameters, "0x01:1200;0x0f:AUTO");
     assert_eq!(prepared.form_boundary(), Some(FormBoundary::Firefox));
@@ -1255,16 +1015,10 @@ fn a_document_can_carry_http3_multipart_and_cookie_behavior() {
 
     // A preset with no record keeps its behavior table entry.
     let preset = Client::new(Profile::find("chrome150").unwrap()).unwrap();
-    assert_eq!(
-        preset.prepared().form_boundary(),
-        Some(FormBoundary::WebKit)
-    );
+    assert_eq!(preset.prepared().form_boundary(), Some(FormBoundary::WebKit));
     assert!(preset.prepared().splits_cookies());
     assert_eq!(
-        Client::new(Profile::find("okhttp4_android").unwrap())
-            .unwrap()
-            .prepared()
-            .form_boundary(),
+        Client::new(Profile::find("okhttp4_android").unwrap()).unwrap().prepared().form_boundary(),
         None
     );
 }
@@ -1280,27 +1034,20 @@ fn invalid_documents_are_rejected_before_installing_anything() {
     .is_err());
 
     // A record cannot reuse an embedded or curl-impersonate name.
-    assert!(fingerprint::parse_json(
-        r#"{"name":"go1.26","tls":{"ciphers":"TLS_AES_128_GCM_SHA256"}}"#
-    )
-    .unwrap()[0]
-        .clone()
-        .install()
-        .is_err());
-    assert!(fingerprint::parse_json(
-        r#"{"name":"chrome150","tls":{"ciphers":"TLS_AES_128_GCM_SHA256"}}"#
-    )
-    .unwrap()[0]
-        .clone()
-        .install()
-        .is_err());
+    assert!(
+        fingerprint::parse_json(r#"{"name":"go1.26","tls":{"ciphers":"TLS_AES_128_GCM_SHA256"}}"#).unwrap()[0].clone().install().is_err()
+    );
+    assert!(
+        fingerprint::parse_json(r#"{"name":"chrome150","tls":{"ciphers":"TLS_AES_128_GCM_SHA256"}}"#).unwrap()[0]
+            .clone()
+            .install()
+            .is_err()
+    );
 
     // Empty names and unknown bases fail validation.
     let empty = fingerprint::parse_json(r#"{"name":""}"#).unwrap().remove(0);
     assert!(empty.validate().is_err());
-    let orphan = fingerprint::parse_json(r#"{"name":"test_orphan","extends":"does-not-exist"}"#)
-        .unwrap()
-        .remove(0);
+    let orphan = fingerprint::parse_json(r#"{"name":"test_orphan","extends":"does-not-exist"}"#).unwrap().remove(0);
     assert!(orphan.validate().is_err());
     assert!(orphan.emulation().is_err());
 }
@@ -1382,9 +1129,7 @@ fn library_http3_profile_inherits_the_records_tls_handshake() {
     // google_connection_options: Chrome sends ORIG,NOIP to a non-Google
     // origin and adds ECCP only for Google's own hosts (NetLog over
     // quic.nginx.org vs www.google.com).
-    assert!(http3
-        .transport_parameters
-        .contains("12584:0x4f5249474e4f4950"));
+    assert!(http3.transport_parameters.contains("12584:0x4f5249474e4f4950"));
     // Chrome advertises active_connection_id_limit 5. Without it the peer
     // assumes RFC 9000's default 2.
     assert!(http3.transport_parameters.contains("14:5"));
@@ -1399,10 +1144,7 @@ fn library_http3_profile_inherits_the_records_tls_handshake() {
         quic.extension_permutation.len(),
         policy_extension_count(record.tls.extension_order.as_deref().unwrap())
     );
-    assert!(
-        !quic.key_shares.is_empty(),
-        "the QUIC ClientHello must send a key share"
-    );
+    assert!(!quic.key_shares.is_empty(), "the QUIC ClientHello must send a key share");
     assert_eq!(quic.key_shares.len(), record.tls.key_shares.as_deref().unwrap().split(':').count());
 }
 
@@ -1420,12 +1162,7 @@ fn library_records_send_their_headers_on_http3() {
     // HTTP/3 request from an empty profile list used to drop every header, so
     // the request went out with no user-agent at all.
     let client = Client::new(Profile::find("chrome160").unwrap()).unwrap();
-    let h3: Vec<String> = client
-        .headers_after_negotiation(true)
-        .unwrap()
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
+    let h3: Vec<String> = client.headers_after_negotiation(true).unwrap().into_iter().map(|(name, _)| name).collect();
     assert!(h3.contains(&"user-agent".to_string()), "H3 headers: {h3:?}");
     assert!(h3.contains(&"accept-language".to_string()), "H3 headers: {h3:?}");
     // The record's own HTTP/3 order puts sec-ch-ua-platform first.
@@ -1440,19 +1177,10 @@ async fn the_http3_request_uses_the_records_header_order() {
     // `assemble_headers` is exactly what the send path writes, so this checks
     // the wire order the server would see rather than an intermediate list.
     let client = Client::new(Profile::find("chrome160").unwrap()).unwrap();
-    let sent: Vec<String> = client
-        .http3_endpoint()
-        .unwrap()
-        .assemble_headers("example.com", "/", None)
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
+    let sent: Vec<String> =
+        client.http3_endpoint().unwrap().assemble_headers("example.com", "/", None).into_iter().map(|(name, _)| name).collect();
 
-    let pseudo: Vec<&str> = sent
-        .iter()
-        .take(4)
-        .map(String::as_str)
-        .collect();
+    let pseudo: Vec<&str> = sent.iter().take(4).map(String::as_str).collect();
     assert_eq!(pseudo, [":method", ":authority", ":scheme", ":path"]);
     // NetLog showed sec-ch-ua-platform, then user-agent, then sec-ch-ua.
     let regular: Vec<&str> = sent[4..].iter().map(String::as_str).collect();
@@ -1468,12 +1196,10 @@ async fn the_http3_request_uses_the_records_header_order() {
 /// Stock BoringSSL rejects them; scripts/boringssl/chrome4832.patch lets them
 /// through. Records that carry ML-DSA can only be built on the patched one.
 fn mldsa_available() -> bool {
-    rust_curl_impersonate::Client::builder(
-        rust_curl_impersonate::Profile::find("chrome150").unwrap(),
-    )
-    .sigalgs("mldsa44:ecdsa_secp256r1_sha256")
-    .build()
-    .is_ok()
+    rust_curl_impersonate::Client::builder(rust_curl_impersonate::Profile::find("chrome150").unwrap())
+        .sigalgs("mldsa44:ecdsa_secp256r1_sha256")
+        .build()
+        .is_ok()
 }
 
 #[test]
@@ -1526,10 +1252,7 @@ fn cronet_is_its_own_stack_next_to_the_platform_client() {
 
     // The one thing the transport cannot do: Cronet greases three lists, and
     // BoringSSL's switch greases five together.
-    assert!(record
-        .deviations
-        .iter()
-        .any(|note| note.contains("greases only")));
+    assert!(record.deviations.iter().any(|note| note.contains("greases only")));
 
     // Real HTTP/2 parameters, recorded from the same client.
     let http2 = record.http2.as_ref().expect("cronet record has HTTP/2");

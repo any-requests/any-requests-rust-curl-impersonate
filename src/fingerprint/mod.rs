@@ -1,5 +1,9 @@
 //! Fingerprints for non-browser HTTP clients, from loadable providers.
 //!
+//! The file layout follows the job each piece does: `codec` holds the
+//! HTTP/3 fields, `parse` turns preset strings into transport enums,
+//! `catalog` resolves and enumerates records, `json` reads and writes them.
+//!
 //! curl-impersonate's 48 presets cover browsers, Tor and Android's OkHttp. This
 //! module adds a data-driven library for the clients and browser builds those
 //! presets do not describe: Go's `net/http`, Python (`requests`/`urllib`/
@@ -33,28 +37,39 @@
 //! library keeps the captured value in the record so the gap is visible instead
 //! of silently changing the profile.
 
-use std::sync::OnceLock;
-
 use serde::{Deserialize, Serialize};
 use wreq::header::{HeaderMap, HeaderName, HeaderValue, OrigHeaderMap};
 use wreq::http2::{Http2Options, Priorities, Priority, StreamDependency};
-use wreq::tls::{AlpnProtocol, AlpsProtocol, ExtensionType, KeyShare, TlsOptions, TlsVersion};
-use wreq::Emulation;
+use wreq::tls::{AlpsProtocol, ExtensionType, KeyShare, TlsOptions};
 
 use crate::form::FormBoundary;
 use crate::policy;
 use crate::profile::{H3Setting, Http3Profile, Profile};
 
+pub mod catalog;
+pub mod codec;
+pub mod emulation;
+pub mod install;
+pub mod json;
+pub mod parse;
 pub mod provider;
+pub mod registry;
+
+#[cfg(test)]
+mod tests;
+
+pub use catalog::{
+    builtin, by_family, by_library, covering_versions, distinct_shapes, entries, entry_for_version, families, find, for_version, libraries,
+    names, newest, preset_family, preset_platform, records, versions, LibraryEntry, PoolRule, VersionPool,
+};
+pub use codec::Http3Fingerprint;
+pub use json::{load_json, load_json_file, parse_json, to_json};
 
 pub use provider::{
-    provider_of, providers, refresh_providers, register_provider, register_provider_with_priority,
-    unregister_provider, BuiltinProvider, DirProvider, FingerprintProvider, FnProvider,
-    JsonProvider, ProviderInfo, RemoteProvider, PRIORITY_BUILTIN, PRIORITY_CLOUD, PRIORITY_USER,
+    provider_of, providers, refresh_providers, register_provider, register_provider_with_priority, unregister_provider, BuiltinProvider,
+    DirProvider, FingerprintProvider, FnProvider, JsonProvider, ProviderInfo, RemoteProvider, PRIORITY_BUILTIN, PRIORITY_CLOUD,
+    PRIORITY_USER,
 };
-
-/// The embedded library. Regenerate with `tools/gen_fingerprints.py`.
-const BUILTIN_JSON: &str = include_str!("builtin.json");
 
 /// How closely the transport can reproduce the captured bytes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -339,108 +354,6 @@ pub struct PriorityFrame {
     pub exclusive: bool,
 }
 
-/// HTTP/3 (QUIC) inputs for a record, in the same names [`ProfileSpec`] uses.
-///
-/// Every field is optional: an unset field stays unset rather than being copied
-/// from a preset. A record that sets none of them has no HTTP/3 profile. The
-/// cipher list falls back to the record's TLS ciphers unless
-/// [`Self::ciphers`] supplies one.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-pub struct Http3Fingerprint {
-    /// QUIC key-exchange groups, in ClientHello order.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub curves: Option<String>,
-    /// Groups a key share is generated for on the QUIC handshake. Unset falls
-    /// back to the record's TLS key shares.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_shares: Option<String>,
-    /// HTTP/3 SETTINGS, `1:v;6:v` or `GREASE`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub settings: Option<String>,
-    /// QUIC initial packet number. `-1` is the Neqo range.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_packet_number: Option<i64>,
-    /// Signature algorithms for the QUIC ClientHello.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sigalgs: Option<String>,
-    /// QUIC cipher list. When both this and [`crate::Fingerprint::tls`] ciphers
-    /// are unset, the HTTP/3 profile cannot be built.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ciphers: Option<String>,
-    /// QUIC transport parameters in curl-impersonate's `id:value` syntax.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transport_parameters: Option<String>,
-    /// HTTP/3 pseudo-header order, letters `m`, `a`, `s`, `p`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pseudo_order: Option<String>,
-    /// ClientHello extension ids for the QUIC handshake, `0-5-10`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub extension_order: Option<String>,
-    /// GREASE values in the QUIC ClientHello.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grease: Option<bool>,
-    /// TLS session ticket extension on the QUIC handshake.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_ticket: Option<bool>,
-    /// BoringSSL's permuted-extension behavior for QUIC.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permute_extensions: Option<bool>,
-    /// Send a GREASE ECH extension on the QUIC handshake.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ech_grease: Option<bool>,
-    /// Send `signed_certificate_timestamp` on the QUIC handshake.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signed_cert_timestamps: Option<bool>,
-    /// Use the newer ALPS code point on the QUIC handshake.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub new_alps: Option<bool>,
-    /// Query OCSP for the origin's certificate over QUIC.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ocsp_stapling: Option<bool>,
-    /// Delegated credential signature algorithms for QUIC.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegated_credentials: Option<String>,
-    /// `record_size_limit` value. `Some(0)` means the extension is not sent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub record_size_limit: Option<u16>,
-    /// `zlib`, `brotli`, or `zstd`, separated by commas or colons.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cert_compression: Option<String>,
-    /// HTTP/3 header order. Unset keeps the record's regular header order.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub header_order: Option<String>,
-    /// HTTP/3 request headers, in send order.
-    #[serde(default)]
-    pub headers: Vec<(String, String)>,
-}
-
-impl Http3Fingerprint {
-    /// Whether any HTTP/3 field is set.
-    pub fn wants_http3(&self) -> bool {
-        self.curves.is_some()
-            || self.key_shares.is_some()
-            || self.settings.is_some()
-            || self.initial_packet_number.is_some()
-            || self.sigalgs.is_some()
-            || self.ciphers.is_some()
-            || self.transport_parameters.is_some()
-            || self.pseudo_order.is_some()
-            || self.extension_order.is_some()
-            || self.grease.is_some()
-            || self.session_ticket.is_some()
-            || self.permute_extensions.is_some()
-            || self.ech_grease.is_some()
-            || self.signed_cert_timestamps.is_some()
-            || self.new_alps.is_some()
-            || self.ocsp_stapling.is_some()
-            || self.delegated_credentials.is_some()
-            || self.record_size_limit.is_some()
-            || self.cert_compression.is_some()
-            || self.header_order.is_some()
-            || !self.headers.is_empty()
-    }
-}
-
 impl Fingerprint {
     /// A string that is equal for two records that send the same
     /// ClientHello: the cipher list, groups, sigalgs, ALPN and the extension
@@ -448,12 +361,7 @@ impl Fingerprint {
     /// connection, and values BoringSSL cannot send are left out because
     /// they never reach the wire.
     pub fn wire_shape(&self) -> String {
-        let mut extensions: Vec<&str> = self
-            .tls
-            .extension_order
-            .as_deref()
-            .map(|order| order.split('-').collect())
-            .unwrap_or_default();
+        let mut extensions: Vec<&str> = self.tls.extension_order.as_deref().map(|order| order.split('-').collect()).unwrap_or_default();
         extensions.sort_unstable();
         format!(
             "c={}|g={}|s={}|a={}|e={}",
@@ -486,90 +394,6 @@ impl Fingerprint {
         self.deviation_text.as_deref()
     }
 
-    /// Build the wire options for this record.
-    ///
-    /// An alias delegates to the base profile. The result is not cached, so a
-    /// caller can modify its copy without changing the library.
-    pub fn emulation(&self) -> Result<Emulation, String> {
-        if let Some(base) = &self.extends {
-            let profile = Profile::find(base)
-                .ok_or_else(|| format!("{} extends unknown profile {base}", self.name))?;
-            return Ok(profile.emulation());
-        }
-        let tls = self.tls_options()?;
-        let http2 = self
-            .http2
-            .as_ref()
-            .map(Http2Fingerprint::options)
-            .transpose()?;
-        let (headers, order) = self.header_map()?;
-        let mut builder = Emulation::builder().tls_options(tls);
-        if let Some(http2) = http2 {
-            builder = builder.http2_options(http2);
-        }
-        if !headers.is_empty() {
-            builder = builder.headers(headers).orig_headers(order);
-        }
-        Ok(builder.build(wreq::Group::new(self.name.clone())))
-    }
-
-    /// Register this record under its name.
-    ///
-    /// The built-in library and the 48 curl-impersonate targets keep their
-    /// names. [`Profile::find`] returns the new profile afterwards.
-    pub fn install(self) -> Result<Profile, String> {
-        if self.name.is_empty() {
-            return Err("fingerprint name is empty".to_string());
-        }
-        if crate::profile::TARGETS.contains(&self.name.as_str()) {
-            return Err(format!("{} is already a built-in target", self.name));
-        }
-        if find(&self.name).is_some() {
-            return Err(format!(
-                "{} is already in the fingerprint library",
-                self.name
-            ));
-        }
-        if let Some(base) = &self.extends {
-            let profile = Profile::find(base)
-                .ok_or_else(|| format!("{} extends unknown profile {base}", self.name))?;
-            let meta = crate::profile::StoredMeta {
-                family: leak(&self.family),
-                platform: leak(&self.platform),
-                fidelity: self.fidelity,
-                deviation: profile.deviation_note(),
-                http1_only: profile.http1_only() || self.http1_only(),
-                form_boundary: profile.form_boundary(),
-                split_cookies: Some(profile.split_cookies()),
-            };
-            return crate::profile::insert_spec(
-                &self.name,
-                profile.emulation(),
-                profile.http3_profile(),
-                profile.http3_status_request(),
-                meta,
-            );
-        }
-        let emulation = self.emulation()?;
-        let http3 = self.http3_profile()?;
-        let http3_status_request = http3.as_ref().map(|_| {
-            self.http3
-                .as_ref()
-                .and_then(|http3| http3.ocsp_stapling)
-                .unwrap_or(false)
-        });
-        let meta = crate::profile::StoredMeta {
-            family: leak(&self.family),
-            platform: leak(&self.platform),
-            fidelity: self.fidelity,
-            deviation: self.deviation().map(leak),
-            http1_only: self.http1_only(),
-            form_boundary: self.form_boundary(),
-            split_cookies: self.split_cookies,
-        };
-        crate::profile::insert_spec(&self.name, emulation, http3, http3_status_request, meta)
-    }
-
     /// The ALPN list, or `None` to keep the transport default.
     pub fn alpn(&self) -> Option<&[String]> {
         self.tls.alpn.as_deref()
@@ -577,12 +401,7 @@ impl Fingerprint {
 
     /// Whether the client must not negotiate HTTP/2.
     pub fn http1_only(&self) -> bool {
-        self.http1_only
-            || self
-                .tls
-                .alpn
-                .as_deref()
-                .is_some_and(|alpn| alpn == ["http/1.1"])
+        self.http1_only || self.tls.alpn.as_deref().is_some_and(|alpn| alpn == ["http/1.1"])
     }
 
     /// The multipart boundary style the record names, when it names one.
@@ -605,8 +424,7 @@ impl Fingerprint {
     /// caller can modify its copy without changing the library.
     pub fn http3_profile(&self) -> Result<Option<Http3Profile>, String> {
         if let Some(base) = &self.extends {
-            let profile = Profile::find(base)
-                .ok_or_else(|| format!("{} extends unknown profile {base}", self.name))?;
+            let profile = Profile::find(base).ok_or_else(|| format!("{} extends unknown profile {base}", self.name))?;
             return Ok(profile.http3_profile());
         }
         let Some(http3) = &self.http3 else {
@@ -624,24 +442,27 @@ impl Fingerprint {
             .or_else(|| self.tls.ciphers.clone())
             .ok_or_else(|| "HTTP/3 needs the cipher list the record supplied".to_string())?;
         let sigalgs = match http3.sigalgs.as_deref().or(self.tls.sigalgs.as_deref()) {
-            Some(list) => policy::install_sigalgs(list),
+            Some(list) => {
+                let installed = policy::install_sigalgs(list);
+                // The QUIC ClientHello reads these names through the same
+                // BoringSSL table as TLS, which drops an unknown one silently.
+                if policy::sigalg_codes(&installed).is_none() {
+                    return Err(policy::unknown_sigalgs_message(&installed));
+                }
+                installed
+            }
             None => String::new(),
         };
-        let curves = http3
-            .curves
-            .as_deref()
-            .or(self.tls.curves.as_deref())
-            .unwrap_or("");
+        let curves = http3.curves.as_deref().or(self.tls.curves.as_deref()).unwrap_or("");
         // Key shares are what the QUIC ClientHello actually generates a share
         // for. A record whose `http3` block leaves them unset means "same as the
         // TLS handshake", the way curl-impersonate falls back for http3_curves
         // and http3_sig_hash_algs. Leaving them empty makes BoringSSL send no
         // key share at all, which is not what the captured client does.
-        let key_shares: &'static [KeyShare] =
-            match http3.key_shares.as_deref().or(self.tls.key_shares.as_deref()) {
-                Some(spec) => Box::leak(key_shares(spec)?.into_boxed_slice()),
-                None => &[],
-            };
+        let key_shares: &'static [KeyShare] = match http3.key_shares.as_deref().or(self.tls.key_shares.as_deref()) {
+            Some(spec) => Box::leak(parse::key_shares(spec)?.into_boxed_slice()),
+            None => &[],
+        };
         let settings: &'static [H3Setting] = match http3.settings.as_deref() {
             Some(spec) => Box::leak(policy::http3_settings(spec)?.into_boxed_slice()),
             None => &[],
@@ -650,38 +471,32 @@ impl Fingerprint {
         // the HTTP/3 block wins, otherwise the record's TLS handshake decides.
         // An empty permutation would send the extensions in BoringSSL's order,
         // which is not the captured order.
-        let extension_permutation: &'static [ExtensionType] =
-            match http3.extension_order.as_deref().or(self.tls.extension_order.as_deref()) {
-                Some(spec) => Box::leak(extension_types(spec)?.into_boxed_slice()),
-                None => &[],
-            };
-        let cert_compression: &'static [&'static str] =
-            match http3.cert_compression.as_deref().or(self.tls.cert_compression.as_deref()) {
-                Some(spec) => {
-                    let names = policy::cert_compression_names(spec)?;
-                    let leaked: Vec<&'static str> = names.iter().map(|name| leak(name)).collect();
-                    Box::leak(leaked.into_boxed_slice())
-                }
-                None => &[],
-            };
+        let extension_permutation: &'static [ExtensionType] = match http3.extension_order.as_deref().or(self.tls.extension_order.as_deref())
+        {
+            Some(spec) => Box::leak(policy::extension_types(spec)?.into_boxed_slice()),
+            None => &[],
+        };
+        let cert_compression: &'static [&'static str] = match http3.cert_compression.as_deref().or(self.tls.cert_compression.as_deref()) {
+            Some(spec) => {
+                let names = policy::cert_compression_names(spec)?;
+                let leaked: Vec<&'static str> = names.iter().map(|name| parse::leak(name)).collect();
+                Box::leak(leaked.into_boxed_slice())
+            }
+            None => &[],
+        };
         let pseudo_order = match http3.pseudo_order.as_deref() {
             Some(order) => {
                 policy::pseudo_letters(order)?;
-                leak(order)
+                parse::leak(order)
             }
             None => "",
         };
-        let header_order = http3.header_order.as_deref().map(leak);
+        let header_order = http3.header_order.as_deref().map(parse::leak);
         let headers: &'static [(&'static str, &'static str)] = if http3.headers.is_empty() {
             &[]
         } else {
             Box::leak(
-                http3
-                    .headers
-                    .iter()
-                    .map(|(name, value)| (leak(name), leak(value)))
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice(),
+                http3.headers.iter().map(|(name, value)| (parse::leak(name), parse::leak(value))).collect::<Vec<_>>().into_boxed_slice(),
             )
         };
         // Every knob falls back to the record's TLS handshake. A `http3` block
@@ -689,38 +504,28 @@ impl Fingerprint {
         // http3_curves / http3_sig_hash_algs / http3_tls_extension_order.
         Ok(Some(Http3Profile {
             grease: http3.grease.unwrap_or(self.tls.grease),
-            signed_cert_timestamps: http3
-                .signed_cert_timestamps
-                .unwrap_or(self.tls.signed_cert_timestamps),
+            signed_cert_timestamps: http3.signed_cert_timestamps.unwrap_or(self.tls.signed_cert_timestamps),
             session_ticket: http3.session_ticket.unwrap_or(self.tls.session_ticket),
-            curves: leak(curves),
-            sigalgs: leak(&sigalgs),
-            ciphers: leak(&ciphers),
-            permute_extensions: http3
-                .permute_extensions
-                .unwrap_or(self.tls.permute_extensions),
+            curves: parse::leak(curves),
+            sigalgs: parse::leak(&sigalgs),
+            ciphers: parse::leak(&ciphers),
+            permute_extensions: http3.permute_extensions.unwrap_or(self.tls.permute_extensions),
             ech_grease: http3.ech_grease.unwrap_or(self.tls.ech_grease),
             new_alps: http3.new_alps.unwrap_or(self.tls.new_alps_codepoint),
-            delegated_credentials: http3
-                .delegated_credentials
-                .as_deref()
-                .or(self.tls.delegated_credentials.as_deref())
-                .map(leak),
+            delegated_credentials: http3.delegated_credentials.as_deref().or(self.tls.delegated_credentials.as_deref()).map(parse::leak),
             record_size_limit: http3.record_size_limit.or(self.tls.record_size_limit),
             extension_permutation,
             key_shares,
             cert_compression,
             settings,
             transport_parameters: match http3.transport_parameters.as_deref() {
-                Some(spec) => leak(spec),
+                Some(spec) => parse::leak(spec),
                 None => "",
             },
             // Trust anchors ride along with the TLS handshake; a QUIC record
             // sends the same extension 51764 Chrome does.
             trust_anchors: match self.tls.trust_anchors.as_deref() {
-                Some(hex) => Some(&*Box::leak(
-                    policy::trust_anchors_hex(hex)?.into_boxed_slice(),
-                )),
+                Some(hex) => Some(&*Box::leak(policy::trust_anchors_hex(hex)?.into_boxed_slice())),
                 None => None,
             },
             cid_profile: None,
@@ -776,21 +581,18 @@ impl Fingerprint {
         // captured set.
         if !tls.permute_extensions {
             if let Some(spec) = &tls.extension_order {
-                let types = policy::extension_ids(spec)?
-                    .into_iter()
-                    .map(ExtensionType::from)
-                    .collect::<Vec<_>>();
+                let types = policy::extension_ids(spec)?.into_iter().map(ExtensionType::from).collect::<Vec<_>>();
                 builder = builder.extension_permutation(types);
             }
         }
         if let Some(spec) = &tls.key_shares {
-            builder = builder.key_shares(key_shares(spec)?);
+            builder = builder.key_shares(parse::key_shares(spec)?);
         }
         if let Some(limit) = tls.record_size_limit {
             builder = builder.record_size_limit(limit);
         }
         if let Some(spec) = &tls.cert_compression {
-            builder = builder.certificate_compressors(compressors(spec)?);
+            builder = builder.certificate_compressors(crate::profile::compress::named_list(spec)?);
         }
         if let Some(list) = &tls.delegated_credentials {
             builder = builder.delegated_credentials(list.clone());
@@ -815,18 +617,13 @@ impl Fingerprint {
             builder = builder.trust_anchors(policy::trust_anchors_hex(hex)?);
         }
         if let Some(version) = tls.min_version.as_deref() {
-            builder = builder.min_tls_version(parse_version(version)?);
+            builder = builder.min_tls_version(parse::parse_version(version)?);
         }
         if let Some(version) = tls.max_version.as_deref() {
-            builder = builder.max_tls_version(parse_version(version)?);
+            builder = builder.max_tls_version(parse::parse_version(version)?);
         }
         if let Some(protocols) = &tls.alpn {
-            builder = builder.alpn_protocols(
-                protocols
-                    .iter()
-                    .map(|name| alpn(name))
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
+            builder = builder.alpn_protocols(protocols.iter().map(|name| parse::alpn(name)).collect::<Result<Vec<_>, _>>()?);
         }
         Ok(builder.build())
     }
@@ -839,10 +636,8 @@ impl Fingerprint {
         let mut headers = HeaderMap::new();
         let mut order = OrigHeaderMap::new();
         for (name, value) in &pairs {
-            let header_name =
-                HeaderName::try_from(name.as_str()).map_err(|error| error.to_string())?;
-            let header_value =
-                HeaderValue::try_from(value.as_str()).map_err(|error| error.to_string())?;
+            let header_name = HeaderName::try_from(name.as_str()).map_err(|error| error.to_string())?;
+            let header_value = HeaderValue::try_from(value.as_str()).map_err(|error| error.to_string())?;
             headers.append(header_name, header_value);
             order.insert(name.clone());
         }
@@ -876,11 +671,7 @@ impl Fingerprint {
             return Ok(());
         }
         let emulation = self.emulation()?;
-        wreq::Client::builder()
-            .emulation(emulation)
-            .build()
-            .map(|_| ())
-            .map_err(|error| format!("{}: {error}", self.name))
+        wreq::Client::builder().emulation(emulation).build().map(|_| ()).map_err(|error| format!("{}: {error}", self.name))
     }
 }
 
@@ -930,12 +721,7 @@ impl Http2Fingerprint {
             // A PRIORITY frame claims a stream id. h2 starts the first
             // request at the next odd id, so a capture whose ids are 3..13
             // needs the request to start at 15.
-            let highest = self
-                .priorities
-                .iter()
-                .map(|frame| frame.stream_id)
-                .max()
-                .unwrap_or(0);
+            let highest = self.priorities.iter().map(|frame| frame.stream_id).max().unwrap_or(0);
             http2.initial_stream_id = Some(highest.saturating_add(2));
             http2.priorities = Some(builder.build());
         }
@@ -948,691 +734,20 @@ impl Http2Fingerprint {
             let value = u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
             let setting = wreq::http2::Setting::from_id(id, value);
             if let Some(setting) = setting {
-                http2.experimental_settings = Some(
-                    wreq::http2::ExperimentalSettings::builder()
-                        .push(setting)
-                        .build(),
-                );
+                http2.experimental_settings = Some(wreq::http2::ExperimentalSettings::builder().push(setting).build());
                 // `Settings::for_each` only emits an unknown id that also
                 // appears in the order, so the order is rebuilt from the
                 // preset plus this id.
                 let mut order = wreq::http2::SettingsOrder::builder();
-                if let Ok(pairs) = policy::setting_pairs(
-                    self.settings.as_deref().unwrap_or(""),
-                ) {
-                    for pair in pairs {
-                        if let Some(known) = crate::prepare::setting_id(pair.id) {
-                            order = order.push(known);
-                        }
+                let pairs = policy::setting_pairs(self.settings.as_deref().unwrap_or("")).unwrap_or_default();
+                for pair in pairs {
+                    if let Some(known) = crate::prepare::setting_id(pair.id) {
+                        order = order.push(known);
                     }
                 }
                 http2.settings_order = Some(order.push(id.into()).build());
             }
         }
         Ok(http2)
-    }
-}
-
-fn leak(value: &str) -> &'static str {
-    Box::leak(value.to_string().into_boxed_str())
-}
-
-fn alpn(name: &str) -> Result<AlpnProtocol, String> {
-    match name {
-        "h2" => Ok(AlpnProtocol::HTTP2),
-        "http/1.1" => Ok(AlpnProtocol::HTTP1),
-        "h3" => Ok(AlpnProtocol::HTTP3),
-        other => Err(format!("unsupported ALPN protocol {other}")),
-    }
-}
-
-fn parse_version(version: &str) -> Result<TlsVersion, String> {
-    match version {
-        "1.0" => Ok(TlsVersion::TLS_1_0),
-        "1.1" => Ok(TlsVersion::TLS_1_1),
-        "1.2" => Ok(TlsVersion::TLS_1_2),
-        "1.3" => Ok(TlsVersion::TLS_1_3),
-        other => Err(format!("unsupported TLS version {other}")),
-    }
-}
-
-fn extension_types(spec: &str) -> Result<Vec<ExtensionType>, String> {
-    Ok(policy::extension_ids(spec)?
-        .into_iter()
-        .map(ExtensionType::from)
-        .collect())
-}
-
-fn key_shares(spec: &str) -> Result<Vec<KeyShare>, String> {
-    let mut shares = Vec::new();
-    for name in spec.split(':') {
-        if name.is_empty() {
-            continue;
-        }
-        let share = match name {
-            "P-256" | "P256" => KeyShare::P256,
-            "P-384" | "P384" => KeyShare::P384,
-            "P-521" | "P521" => KeyShare::P521,
-            "X25519" => KeyShare::X25519,
-            "X25519MLKEM768" => KeyShare::X25519_MLKEM768,
-            "X25519Kyber768Draft00" => KeyShare::X25519_KYBER768_DRAFT00,
-            "P256Kyber768Draft00" => KeyShare::P256_KYBER768_DRAFT00,
-            "MLKEM1024" => KeyShare::MLKEM1024,
-            "ffdhe2048" | "dhe2048" => KeyShare::FFDHE2048,
-            "ffdhe3072" | "dhe3072" => KeyShare::FFDHE3072,
-            other => return Err(format!("unsupported key share group {other}")),
-        };
-        shares.push(share);
-    }
-    Ok(shares)
-}
-
-fn compressors(
-    spec: &str,
-) -> Result<Vec<&'static dyn wreq::tls::compress::CertificateCompressor>, String> {
-    let names = policy::cert_compression_names(spec)?;
-    let mut out = Vec::with_capacity(names.len());
-    for name in names {
-        let compressor = crate::profile::compress::named(&name)
-            .ok_or_else(|| format!("unknown certificate compression {name}"))?;
-        out.push(compressor);
-    }
-    Ok(out)
-}
-
-/// Every fingerprint embedded in this crate, in file order.
-///
-/// This is the built-in provider's records only. [`records`] adds the records
-/// every other registered provider supplies.
-pub fn builtin() -> &'static [Fingerprint] {
-    static LIBRARY: OnceLock<&'static [Fingerprint]> = OnceLock::new();
-    LIBRARY.get_or_init(|| {
-        Box::leak(
-            parse_builtin()
-                .expect("built-in fingerprint JSON")
-                .into_boxed_slice(),
-        )
-    })
-}
-
-/// Parse the embedded library.
-pub(crate) fn parse_builtin() -> Result<Vec<Fingerprint>, String> {
-    parse_json(BUILTIN_JSON)
-}
-
-/// Every record from every registered provider, in first-provider order.
-///
-/// When two providers supply a record with the same name, the higher-priority
-/// one wins and takes the name's position. The embedded library comes first,
-/// so the built-in names keep their order.
-pub fn records() -> &'static [&'static Fingerprint] {
-    &provider::snapshot().records
-}
-
-/// Resolve one fingerprint by name, across every registered provider.
-pub fn find(name: &str) -> Option<&'static Fingerprint> {
-    provider::snapshot().index.get(name).copied()
-}
-
-/// Every resolvable fingerprint's name, in [`records`] order.
-pub fn names() -> Vec<&'static str> {
-    records()
-        .iter()
-        .map(|record| record.name.as_str())
-        .collect()
-}
-
-/// Every family that has at least one record, in [`records`] order.
-pub fn families() -> Vec<&'static str> {
-    let mut families = Vec::new();
-    for record in records() {
-        if !record.family.is_empty() && !families.contains(&record.family.as_str()) {
-            families.push(record.family.as_str());
-        }
-    }
-    families
-}
-
-/// Records in one family, in [`records`] order.
-pub fn by_family(family: &str) -> impl Iterator<Item = &'static Fingerprint> + '_ {
-    records()
-        .iter()
-        .copied()
-        .filter(move |record| record.family == family)
-}
-
-/// Safari presets and the library/version each one represents.
-///
-/// The 48 curl-impersonate presets are not capture records, but they are real
-/// browser profiles and they include Safari 26.0 and 27.0 - newer than any
-/// capture taken here. The enumeration layer has to expose them or a caller
-/// could not name the newest Safari at all.
-const SAFARI_PRESETS: &[(&str, &str, &str)] = &[
-    // (target, library, version)
-    ("safari153", "webkit-macos", "15.3"),
-    ("safari155", "webkit-macos", "15.5"),
-    ("safari170", "webkit-macos", "17.0"),
-    ("safari172_ios", "webkit", "17.2"),
-    ("safari180", "webkit-macos", "18.0"),
-    ("safari180_ios", "webkit", "18.0"),
-    ("safari184", "webkit-macos", "18.4"),
-    ("safari184_ios", "webkit", "18.4"),
-    ("safari260", "webkit-macos", "26.0"),
-    ("safari2601", "webkit-macos", "26.0.1"),
-    ("safari260_ios", "webkit", "26.0"),
-    ("safari270", "webkit-macos", "27.0"),
-    ("safari270_ios", "webkit", "27.0"),
-];
-
-/// Every request-library name the library distinguishes, in record order.
-///
-/// The list is the enumeration a caller filters by; a record without a
-/// `library` field is one whose stack is not meaningful (a command-line
-/// client, a runtime without a platform TLS stack).
-pub fn libraries() -> Vec<&'static str> {
-    let mut found = Vec::new();
-    for record in records() {
-        if !record.library.is_empty() && !found.contains(&record.library.as_str()) {
-            found.push(record.library.as_str());
-        }
-    }
-    found
-}
-
-/// One enumerable entry: either a capture record or a preset that stands in
-/// for a browser version no capture was taken at.
-#[derive(Debug, Clone, Copy)]
-pub enum LibraryEntry {
-    /// A capture record from the fingerprint library.
-    Capture(&'static Fingerprint),
-    /// A curl-impersonate preset, given by the name `Profile::find` accepts.
-    Preset(&'static str),
-}
-
-impl LibraryEntry {
-    /// The name `Profile::find` accepts.
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::Capture(record) => record.name(),
-            Self::Preset(target) => target,
-        }
-    }
-
-    /// The version this entry represents.
-    pub fn version(&self) -> &'static str {
-        match self {
-            Self::Capture(record) => record.version.as_str(),
-            Self::Preset(target) => SAFARI_PRESETS
-                .iter()
-                .find(|(name, _, _)| *name == *target)
-                .map(|(_, _, version)| *version)
-                .unwrap_or(""),
-        }
-    }
-
-    /// The library this entry belongs to.
-    pub fn library(&self) -> &'static str {
-        match self {
-            Self::Capture(record) => record.library.as_str(),
-            Self::Preset(target) => SAFARI_PRESETS
-                .iter()
-                .find(|(name, _, _)| *name == *target)
-                .map(|(_, library, _)| *library)
-                .unwrap_or(""),
-        }
-    }
-}
-
-/// Every entry of one library: its captures plus its presets, newest first.
-///
-/// The presets matter for Safari: curl-impersonate ships 26.0 and 27.0,
-/// which are newer than every capture in this repository, so leaving them
-/// out would make "the newest version" unreachable.
-pub fn entries(library: &str) -> Vec<LibraryEntry> {
-    let mut found: Vec<LibraryEntry> = by_library(library)
-        .map(LibraryEntry::Capture)
-        .collect();
-    found.extend(
-        SAFARI_PRESETS
-            .iter()
-            .filter(|(_, preset_library, _)| *preset_library == library)
-            .map(|(target, _, _)| LibraryEntry::Preset(target)),
-    );
-    found.sort_by(|left, right| compare_versions(right.version(), left.version()));
-    found
-}
-
-/// Records that came from one request library, in record order.
-pub fn by_library(library: &str) -> impl Iterator<Item = &'static Fingerprint> + '_ {
-    records()
-        .iter()
-        .copied()
-        .filter(move |record| record.library == library)
-}
-
-/// Every version a library was captured at, newest first.
-///
-/// Versions are compared as dot-separated numbers, so `"26.0"` sorts ahead
-/// of `"18.5"` and `"15.10"` ahead of `"15.9"`.
-///
-/// An empty result means the library's captures name no version, not that it
-/// has no records: `cfnetwork` is built from app profiles that upstream files
-/// with `Version: "1"` and whose requests only carry
-/// `CFNetwork/1474 Darwin/23.0.0`. Address those libraries by shape with
-/// [`distinct_shapes`] or a [`VersionPool`].
-pub fn versions(library: &str) -> Vec<&'static str> {
-    let mut found: Vec<&'static str> = by_library(library)
-        .map(|record| record.version.as_str())
-        .filter(|version| !version.is_empty())
-        .collect();
-    found.sort_by(|left, right| compare_versions(right, left));
-    found.dedup();
-    found
-}
-
-/// The record whose capture covers `version` of `library`.
-///
-/// A version is covered when the library has a capture at that version, or
-/// when it has captures on both sides of it whose ClientHello is the same
-/// shape - Safari 15.5 through 18.0 send one ClientHello, so a lookup for
-/// 16.2 returns that shape (with the newest covered version named in
-/// [`covering_versions`]).
-pub fn for_version(library: &str, version: &str) -> Option<&'static Fingerprint> {
-    if let Some(exact) = by_library(library).find(|record| record.version == version) {
-        return Some(exact);
-    }
-    // Walk every capture, not just the distinct shapes: two records that
-    // share a shape can bracket a version even though the shape list has
-    // already collapsed them into one entry.
-    let mut records: Vec<&'static Fingerprint> = by_library(library).collect();
-    records.sort_by(|left, right| compare_versions(&left.version, &right.version));
-    let mut older: Option<&'static Fingerprint> = None;
-    let mut newer: Option<&'static Fingerprint> = None;
-    for record in records.iter() {
-        match compare_versions(&record.version, version) {
-            std::cmp::Ordering::Less => older = Some(record),
-            std::cmp::Ordering::Greater => {
-                if newer.is_none() {
-                    newer = Some(record);
-                }
-            }
-            std::cmp::Ordering::Equal => return Some(record),
-        }
-    }
-    match (older, newer) {
-        // Both neighbours exist: they bracket the version, so it is covered
-        // only when both sides send the same shape (Safari 15.5-18.0 do).
-        (Some(older_record), Some(newer_record)) => {
-            if older_record.wire_shape() == newer_record.wire_shape() {
-                Some(newer_record)
-            } else {
-                None
-            }
-        }
-        // Below the oldest capture: the oldest shape is the closest answer.
-        (None, Some(newer_record)) => Some(newer_record),
-        // Above the newest: the newest shape is the closest answer.
-        (Some(older_record), None) => Some(older_record),
-        (None, None) => None,
-    }
-}
-
-/// The entry (capture or preset) that covers `version`, newest preset included.
-///
-/// Prefer this over [`for_version`] when the caller may name a Safari version
-/// newer than any capture: the presets carry Safari 26.0 and 27.0.
-pub fn entry_for_version(library: &str, version: &str) -> Option<LibraryEntry> {
-    if let Some(exact) = entries(library)
-        .into_iter()
-        .find(|entry| entry.version() == version)
-    {
-        return Some(exact);
-    }
-    // `entries` sorts newest first. Walk it and keep the smallest entry that
-    // is still at or above `version`: that is the nearest one above.
-    let all = entries(library);
-    let mut nearest_above: Option<LibraryEntry> = None;
-    let mut largest_below: Option<LibraryEntry> = None;
-    for entry in &all {
-        match compare_versions(entry.version(), version) {
-            std::cmp::Ordering::Greater => nearest_above = Some(*entry),
-            std::cmp::Ordering::Less => {
-                if largest_below.is_none() {
-                    largest_below = Some(*entry);
-                }
-            }
-            std::cmp::Ordering::Equal => return Some(*entry),
-        }
-    }
-    // Above the newest entry (nothing below either): the newest is the
-    // closest thing the library can name.
-    nearest_above.or(largest_below)
-}
-
-/// The captured versions that share `version`'s ClientHello, oldest first.
-///
-/// Returns just the exact version when its shape is unique. A caller that
-/// asks for 16.2 learns that 15.5-18.0 are the captures behind that shape.
-pub fn covering_versions(library: &str, version: &str) -> Vec<&'static str> {
-    let Some(record) = for_version(library, version) else {
-        return Vec::new();
-    };
-    let shape = record.wire_shape();
-    let mut found: Vec<&'static str> = by_library(library)
-        .filter(|candidate| candidate.wire_shape() == shape)
-        .map(|candidate| candidate.version.as_str())
-        .filter(|candidate| !candidate.is_empty())
-        .collect();
-    found.sort_by(|left, right| compare_versions(left, right));
-    found.dedup();
-    found
-}
-
-/// The newest record for a library.
-pub fn newest(library: &str) -> Option<&'static Fingerprint> {
-    by_library(library).max_by(|left, right| compare_versions(&left.version, &right.version))
-}
-
-/// One record per distinct wire fingerprint in a library, newest first.
-///
-/// Several versions often send byte-identical ClientHellos (Safari 15.5
-/// through 18.0 are one fingerprint), so a version pool that randomly picks
-/// a record would weight those years by how many captures happened to be
-/// taken. This returns the distinct shapes instead, which is what a
-/// version pool wants when the point is "look like some version of this
-/// library" rather than "look like the specific version I named".
-pub fn distinct_shapes(library: &str) -> Vec<&'static Fingerprint> {
-    // Sort newest first, then keep the first of each shape, so the
-    // representative of a shape shared by several releases is their newest
-    // (Safari 15.5-18.0 share one shape; 18.0 is the right name for it).
-    let mut records: Vec<&'static Fingerprint> = by_library(library).collect();
-    records.sort_by(|left, right| compare_versions(&right.version, &left.version));
-    distinct_shapes_of(records)
-}
-
-/// Compare two version strings numerically, component by component.
-fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
-    let mut left_parts = left.split('.');
-    let mut right_parts = right.split('.');
-    loop {
-        match (left_parts.next(), right_parts.next()) {
-            (None, None) => return std::cmp::Ordering::Equal,
-            (None, Some(_)) => return std::cmp::Ordering::Less,
-            (Some(_), None) => return std::cmp::Ordering::Greater,
-            (Some(a), Some(b)) => {
-                let a_num: u64 = a.parse().unwrap_or(0);
-                let b_num: u64 = b.parse().unwrap_or(0);
-                match a_num.cmp(&b_num) {
-                    std::cmp::Ordering::Equal => continue,
-                    other => return other,
-                }
-            }
-        }
-    }
-}
-
-/// A rule for picking one record out of a library's versions.
-///
-/// The enumeration layer is name-based: `Client::new(pool.pick()?)` after a
-/// `VersionPool` chooses. Supported rules cover the common cases without
-/// pulling in a random-number dependency at the call site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PoolRule {
-    /// Uniform over the distinct wire shapes, so years that reuse one
-    /// ClientHello do not outweigh the others.
-    #[default]
-    RandomShape,
-    /// Uniform over every captured record, so every captured version is
-    /// equally likely.
-    RandomVersion,
-    /// The newest captured version.
-    Newest,
-    /// A version picked by `Selector` rather than by chance.
-    Fixed,
-}
-
-/// A pool of records for one library, optionally narrowed to a version range.
-///
-/// ```
-/// use rust_curl_impersonate::fingerprint::{self, PoolRule, VersionPool};
-/// let pool = VersionPool::for_library("webkit")
-///     .with_rule(PoolRule::RandomShape)
-///     .at_least("15.0");
-/// if let Some(record) = pool.pick() {
-///     let _ = record.name();
-/// }
-/// ```
-#[derive(Debug, Clone)]
-pub struct VersionPool {
-    library: String,
-    rule: PoolRule,
-    minimum: Option<String>,
-    maximum: Option<String>,
-}
-
-impl VersionPool {
-    /// A pool over one library's records.
-    pub fn for_library(library: impl Into<String>) -> Self {
-        Self {
-            library: library.into(),
-            rule: PoolRule::RandomShape,
-            minimum: None,
-            maximum: None,
-        }
-    }
-
-    /// Restricts the pool to versions at or above `version`.
-    pub fn at_least(mut self, version: impl Into<String>) -> Self {
-        self.minimum = Some(version.into());
-        self
-    }
-
-    /// Restricts the pool to versions at or below `version`.
-    pub fn at_most(mut self, version: impl Into<String>) -> Self {
-        self.maximum = Some(version.into());
-        self
-    }
-
-    /// The rule this pool applies.
-    pub fn rule(&self) -> PoolRule {
-        self.rule
-    }
-
-    /// Chooses the rule.
-    pub fn with_rule(mut self, rule: PoolRule) -> Self {
-        self.rule = rule;
-        self
-    }
-
-    /// The library this pool draws from.
-    pub fn library(&self) -> &str {
-        &self.library
-    }
-
-    /// Every entry the pool can return, newest first.
-    ///
-    /// Presets are included, so a pool over `webkit` offers Safari 27.0 even
-    /// though no capture of it exists.
-    pub fn candidates(&self) -> Vec<LibraryEntry> {
-        let mut found: Vec<LibraryEntry> = entries(&self.library)
-            .into_iter()
-            .filter(|entry| self.in_range(entry.version()))
-            .collect();
-        if self.rule == PoolRule::RandomShape {
-            found = self.distinct_shapes(found);
-        }
-        found
-    }
-
-    /// One entry chosen by the rule, or the newest when the rule is fixed.
-    pub fn pick(&self) -> Option<LibraryEntry> {
-        let candidates = self.candidates();
-        if candidates.is_empty() {
-            return None;
-        }
-        match self.rule {
-            PoolRule::Newest | PoolRule::Fixed => candidates.first().copied(),
-            PoolRule::RandomShape | PoolRule::RandomVersion => {
-                let mut bytes = [0u8; 8];
-                if getrandom::fill(&mut bytes).is_err() {
-                    return candidates.first().copied();
-                }
-                let index = u64::from_be_bytes(bytes) % candidates.len() as u64;
-                candidates.get(index as usize).copied()
-            }
-        }
-    }
-
-    /// Keep one entry per distinct ClientHello, newest first.
-    fn distinct_shapes(&self, candidates: Vec<LibraryEntry>) -> Vec<LibraryEntry> {
-        let mut seen: Vec<String> = Vec::new();
-        let mut shapes = Vec::new();
-        for entry in candidates {
-            let shape = match entry {
-                LibraryEntry::Capture(record) => record.wire_shape(),
-                LibraryEntry::Preset(target) => format!("preset:{target}"),
-            };
-            if seen.contains(&shape) {
-                continue;
-            }
-            seen.push(shape);
-            shapes.push(entry);
-        }
-        shapes
-    }
-
-    fn in_range(&self, version: &str) -> bool {
-        if let Some(minimum) = self.minimum.as_deref() {
-            if compare_versions(version, minimum) == std::cmp::Ordering::Less {
-                return false;
-            }
-        }
-        if let Some(maximum) = self.maximum.as_deref() {
-            if compare_versions(version, maximum) == std::cmp::Ordering::Greater {
-                return false;
-            }
-        }
-        true
-    }
-}
-
-/// Distinct wire shapes out of an already sorted record list.
-fn distinct_shapes_of(
-    records: Vec<&'static Fingerprint>,
-) -> Vec<&'static Fingerprint> {
-    let mut seen = Vec::new();
-    let mut shapes = Vec::new();
-    for record in records {
-        let shape = record.wire_shape();
-        if seen.contains(&shape) {
-            continue;
-        }
-        seen.push(shape);
-        shapes.push(record);
-    }
-    shapes
-}
-
-/// Parse a JSON document containing one record or a list of records.
-pub fn parse_json(text: &str) -> Result<Vec<Fingerprint>, String> {
-    #[derive(Deserialize)]
-    struct Document {
-        fingerprints: Vec<Fingerprint>,
-    }
-
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Input {
-        List(Vec<Fingerprint>),
-        // Boxed: `Fingerprint` is ~1 KB and the enum is a one-shot parse
-        // result, so an inline `One` would make every `List`/`Named` value pay
-        // for it.
-        One(Box<Fingerprint>),
-        Named(Document),
-    }
-
-    let mut records =
-        match serde_json::from_str::<Input>(text).map_err(|error| error.to_string())? {
-            Input::List(records) => records,
-            Input::One(record) => vec![*record],
-            Input::Named(document) => document.fingerprints,
-        };
-    for record in &mut records {
-        if !record.deviations.is_empty() {
-            record.deviation_text = Some(record.deviations.join("; "));
-        }
-    }
-    Ok(records)
-}
-
-/// Parse a JSON document and register every record.
-///
-/// Returns the profiles in the same order as the document. A record whose name
-/// already resolves is rejected before anything is changed.
-pub fn load_json(text: &str) -> Result<Vec<Profile>, String> {
-    let records = parse_json(text)?;
-    if records.is_empty() {
-        return Err("fingerprint document is empty".to_string());
-    }
-    let mut seen = Vec::new();
-    for record in &records {
-        if seen.contains(&record.name) {
-            return Err(format!("{} appears twice in the document", record.name));
-        }
-        // Check every name and every wire input before installing anything.
-        record.validate()?;
-        // `validate` stops at BoringSSL; this builds the client a caller
-        // would, so a bad cipher, curve or signature name fails here.
-        record.wire_check()?;
-        if Profile::find(&record.name).is_some() {
-            return Err(format!("{} is already registered", record.name));
-        }
-        seen.push(record.name.clone());
-    }
-    let mut profiles = Vec::with_capacity(records.len());
-    for record in records {
-        profiles.push(record.install()?);
-    }
-    Ok(profiles)
-}
-
-/// Read a JSON document from disk and register every record.
-pub fn load_json_file(path: impl AsRef<std::path::Path>) -> Result<Vec<Profile>, String> {
-    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-    load_json(&text)
-}
-
-/// Serialize records back to JSON.
-pub fn to_json(records: &[Fingerprint]) -> Result<String, String> {
-    serde_json::to_string_pretty(records).map_err(|error| error.to_string())
-}
-
-/// Inferred family for one of the 48 curl-impersonate targets.
-pub fn preset_family(name: &str) -> &'static str {
-    if name.starts_with("chrome") || name.starts_with("edge") {
-        "chrome"
-    } else if name.starts_with("firefox") {
-        "firefox"
-    } else if name.starts_with("safari") {
-        "safari"
-    } else if name.starts_with("okhttp") {
-        "okhttp"
-    } else if name.starts_with("tor") {
-        "tor"
-    } else {
-        "browser"
-    }
-}
-
-/// Inferred platform for one of the 48 curl-impersonate targets.
-pub fn preset_platform(name: &str) -> &'static str {
-    if name.ends_with("_android") {
-        "android"
-    } else if name.ends_with("_ios") {
-        "ios"
-    } else if name.ends_with("_macos") {
-        "macos"
-    } else {
-        ""
     }
 }

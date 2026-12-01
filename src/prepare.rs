@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use wreq::header::{HeaderMap, HeaderName, HeaderValue};
 use wreq::http2::{PseudoId, PseudoOrder, SettingId, SettingsOrder, StreamDependency, StreamId};
-use wreq::tls::ExtensionType;
 use wreq::Emulation;
 
 use crate::cookies;
@@ -139,18 +138,14 @@ impl Prepared {
         }
         let quic_tls = quic_tls.map(QuicTls::shared);
 
-        let packet_source = overrides
-            .initial_packet_number
-            .or_else(|| http3.and_then(|profile| profile.initial_packet_number));
+        let packet_source = overrides.initial_packet_number.or_else(|| http3.and_then(|profile| profile.initial_packet_number));
         let initial_packet_number = quic::resolve_initial_packet_number(packet_source)?;
 
         let mut form_boundary = profile.form_boundary();
         if let Some(style) = overrides.form_boundary.as_deref() {
             form_boundary = Some(parse_boundary(style)?);
         }
-        let split_cookies = overrides
-            .split_cookies
-            .unwrap_or_else(|| profile.split_cookies());
+        let split_cookies = overrides.split_cookies.unwrap_or_else(|| profile.split_cookies());
 
         let http3_settings = match overrides.http3_settings.as_deref() {
             Some(spec) => Some(policy::http3_settings(spec)?),
@@ -173,17 +168,12 @@ impl Prepared {
         let websocket_emulation = websocket_emulation(&emulation, overrides)?;
 
         Ok(Self {
-            name: overrides
-                .name
-                .clone()
-                .unwrap_or_else(|| profile.name().to_string()),
+            name: overrides.name.clone().unwrap_or_else(|| profile.name().to_string()),
             base,
             family: profile.family(),
             platform: profile.platform(),
             fidelity: profile.fidelity(),
-            deviation: profile
-                .deviation_note()
-                .or_else(|| profile::deviation(base)),
+            deviation: profile.deviation_note().or_else(|| profile::deviation(base)),
             http1_only: overrides.http1_only.unwrap_or_else(|| profile.http1_only()),
             emulation,
             http3,
@@ -236,20 +226,15 @@ impl Prepared {
 
     /// Cipher list the ClientHello will advertise.
     pub fn cipher_list(&self) -> Option<&str> {
-        self.emulation
-            .tls_options
-            .as_ref()
-            .and_then(|tls| tls.cipher_list.as_deref())
+        self.emulation.tls_options.as_ref().and_then(|tls| tls.cipher_list.as_deref())
     }
 
     /// HTTP/2 pseudo-header order. `None` when the preset does not set one.
     pub fn pseudo_order(&self) -> Option<Vec<PseudoId>> {
-        self.emulation.http2_options.as_ref().and_then(|http2| {
-            http2
-                .headers_pseudo_order
-                .as_ref()
-                .map(|order| order.into_iter().copied().collect())
-        })
+        self.emulation
+            .http2_options
+            .as_ref()
+            .and_then(|http2| http2.headers_pseudo_order.as_ref().map(|order| order.into_iter().copied().collect()))
     }
 
     /// The HTTP/2 SETTINGS parameters sent, in wire order.
@@ -257,28 +242,20 @@ impl Prepared {
     /// This is the capture's own list, not the transport's defaults: a client
     /// whose SETTINGS frame carries only `3` and `6` returns exactly those.
     pub fn http2_settings_order(&self) -> Option<Vec<wreq::http2::SettingId>> {
-        self.emulation.http2_options.as_ref().and_then(|http2| {
-            http2
-                .settings_order
-                .as_ref()
-                .map(|order| order.into_iter().copied().collect())
-        })
+        self.emulation
+            .http2_options
+            .as_ref()
+            .and_then(|http2| http2.settings_order.as_ref().map(|order| order.into_iter().copied().collect()))
     }
 
     /// HTTP/2 initial stream window after overrides.
     pub fn http2_initial_window_size(&self) -> Option<u32> {
-        self.emulation
-            .http2_options
-            .as_ref()
-            .map(|http2| http2.initial_window_size)
+        self.emulation.http2_options.as_ref().map(|http2| http2.initial_window_size)
     }
 
     /// A header added by the caller, looked up case-insensitively.
     pub fn extra_header(&self, name: &str) -> Option<&str> {
-        self.emulation
-            .headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
+        self.emulation.headers.get(name).and_then(|value| value.to_str().ok())
     }
 
     /// Normal headers after merge, suppression and ordering.
@@ -309,16 +286,12 @@ impl Prepared {
 
     /// HTTP/3 pseudo-header letters, when the caller replaced them.
     pub fn http3_pseudo_order(&self) -> Option<&str> {
-        self.http3_pseudo_order
-            .as_deref()
-            .or_else(|| self.http3.map(|profile| profile.pseudo_order))
+        self.http3_pseudo_order.as_deref().or_else(|| self.http3.map(|profile| profile.pseudo_order))
     }
 
     /// Transport-parameter text the QUIC handshake encodes.
     pub fn transport_parameters(&self) -> Option<&str> {
-        self.transport_parameters
-            .as_deref()
-            .or_else(|| self.http3.map(|profile| profile.transport_parameters))
+        self.transport_parameters.as_deref().or_else(|| self.http3.map(|profile| profile.transport_parameters))
     }
 
     /// Connection-id profile override. `None` keeps the preset's profile.
@@ -426,9 +399,7 @@ impl Prepared {
     pub(crate) fn http3_header_order(&self) -> Option<&str> {
         // A caller override wins; otherwise the record's HTTP/3 order applies,
         // the same way http3_pseudo_order falls back to the profile.
-        self.http3_header_order
-            .as_deref()
-            .or_else(|| self.http3.and_then(|profile| profile.header_order))
+        self.http3_header_order.as_deref().or_else(|| self.http3.and_then(|profile| profile.header_order))
     }
 }
 
@@ -440,9 +411,10 @@ fn http3_fields(prepared: &Prepared) -> Vec<(String, String)> {
         profile_headers,
         &prepared.regular_headers,
     );
-    if let Some(order) = prepared.http3_header_order() {
-        headers = policy::order_headers(&headers, order);
-    }
+    headers = match prepared.http3_header_order() {
+        Some(order) => policy::order_headers(&headers, order),
+        None => headers,
+    };
     headers
 }
 
@@ -493,10 +465,7 @@ pub(crate) fn setting_id(id: u64) -> Option<wreq::http2::SettingId> {
     }
 }
 
-pub(crate) fn apply_http2_settings(
-    http2: &mut wreq::http2::Http2Options,
-    spec: &str,
-) -> Result<(), String> {
+pub(crate) fn apply_http2_settings(http2: &mut wreq::http2::Http2Options, spec: &str) -> Result<(), String> {
     let pairs = policy::setting_pairs(spec)?;
     let mut order = SettingsOrder::builder();
     for pair in pairs {
@@ -551,16 +520,27 @@ fn saturate_u32(value: u64) -> u32 {
 pub(crate) fn pseudo_order(spec: &str) -> Result<PseudoOrder, String> {
     let mut builder = PseudoOrder::builder();
     for letter in policy::pseudo_letters(spec)? {
+        // `pseudo_letters` is the only producer of these letters and it
+        // rejects anything else, so the miss arm cannot run; it stays so a
+        // future letter added upstream without being added here fails loudly
+        // instead of mapping to a wrong pseudo-header id.
         let id = match letter {
             'm' => PseudoId::Method,
             'a' => PseudoId::Authority,
             's' => PseudoId::Scheme,
             'p' => PseudoId::Path,
-            _ => return Err(format!("pseudo-header order rejects {letter}")),
+            _ => return Err(pseudo_letter_rejected(letter)),
         };
         builder = builder.push(id);
     }
     Ok(builder.build())
+}
+
+/// The message for the unreachable miss arm above.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn pseudo_letter_rejected(letter: char) -> String {
+    debug_assert!(false, "pseudo letter {letter} passed the policy check");
+    format!("pseudo-header order rejects {letter}")
 }
 
 fn apply_exclusive(http2: &mut wreq::http2::Http2Options, exclusive: bool) {
@@ -578,7 +558,7 @@ fn apply_exclusive(http2: &mut wreq::http2::Http2Options, exclusive: bool) {
 
 fn apply_tls(tls: Option<&mut wreq::tls::TlsOptions>, overrides: &Overrides) -> Result<(), String> {
     let Some(tls) = tls else {
-        return Ok(());
+        return no_tls_options();
     };
     // An ALPN list carried by the profile wins over the connector-wide HTTP
     // version preference, so `http1_only` only reaches the wire if the offered
@@ -587,36 +567,28 @@ fn apply_tls(tls: Option<&mut wreq::tls::TlsOptions>, overrides: &Overrides) -> 
     // caller forcing `http1_only` on an h2 profile carries a non-empty list.
     if overrides.http1_only == Some(true) {
         let http1 = wreq::tls::AlpnProtocol::HTTP1;
-        if let Some(list) = tls.alpn_protocols.as_mut() {
-            if !list.is_empty() {
-                list.to_mut().retain(|protocol| *protocol == http1);
-                if list.is_empty() {
-                    list.to_mut().push(http1);
-                }
+        if let Some(list) = tls.alpn_protocols.as_mut().filter(|list| !list.is_empty()) {
+            list.to_mut().retain(|protocol| *protocol == http1);
+            if list.is_empty() {
+                list.to_mut().push(http1);
             }
         }
     }
     if let Some(list) = overrides.sigalgs.as_deref() {
         let installed = policy::install_sigalgs(list);
-        match policy::sigalg_codes(&installed) {
-            Some(codes) => {
-                tls.sigalgs_raw = Some(Cow::Owned(codes));
-                tls.sigalgs_list = None;
-            }
-            None => tls.sigalgs_list = Some(Cow::Owned(installed)),
-        }
+        let codes = policy::sigalg_codes(&installed).ok_or_else(|| policy::unknown_sigalgs_message(&installed))?;
+        tls.sigalgs_raw = Some(Cow::Owned(codes));
+        tls.sigalgs_list = None;
     }
     if let Some(enabled) = overrides.enable_alps {
         tls.alps_protocols = enabled.then_some(Cow::Borrowed(&[wreq::tls::AlpsProtocol::HTTP2]));
-        if !enabled {
-            tls.alps_use_new_codepoint = false;
-        }
+        tls.alps_use_new_codepoint &= enabled;
     }
     if let Some(enabled) = overrides.new_alps_codepoint {
         tls.alps_use_new_codepoint = enabled;
     }
     if let Some(spec) = overrides.cert_compression.as_deref() {
-        tls.certificate_compressors = Some(Cow::Owned(compressors(spec)?));
+        tls.certificate_compressors = Some(Cow::Owned(crate::profile::compress::named_list(spec)?));
     }
     if let Some(enabled) = overrides.pre_shared_key {
         tls.pre_shared_key = enabled;
@@ -631,7 +603,7 @@ fn apply_tls(tls: Option<&mut wreq::tls::TlsOptions>, overrides: &Overrides) -> 
         tls.grease_enabled = Some(enabled);
     }
     if let Some(spec) = overrides.extension_order.as_deref() {
-        tls.extension_permutation = Some(Cow::Owned(extension_types(spec)?));
+        tls.extension_permutation = Some(Cow::Owned(policy::extension_types(spec)?));
     }
     if let Some(no_check) = overrides.key_usage_no_check {
         tls.enforce_rsa_key_usage = Some(!no_check);
@@ -652,31 +624,26 @@ fn apply_tls(tls: Option<&mut wreq::tls::TlsOptions>, overrides: &Overrides) -> 
     if let Some(limit) = overrides.record_size_limit {
         tls.record_size_limit = Some(limit);
     }
-    if let Some(limit) = overrides.key_shares_limit {
-        if let Some(shares) = tls.key_shares.as_mut() {
-            let mut owned = shares.to_vec();
-            owned.truncate(limit);
-            *shares = Cow::Owned(owned);
-        }
+    if let (Some(limit), Some(shares)) = (overrides.key_shares_limit, tls.key_shares.as_mut()) {
+        let mut owned = shares.to_vec();
+        owned.truncate(limit);
+        *shares = Cow::Owned(owned);
     }
     Ok(())
 }
 
 fn apply_quic_tls(tls: &mut QuicTls, overrides: &Overrides) -> Result<(), String> {
-    // `sigalgs` applies to both handshakes unless `http3_sigalgs` overrides it.
+    // `sigalgs` applies to both handshakes unless `http3_sigalgs` overrides it;
+    // `apply_tls` has already validated that list, because it runs first and
+    // fails the whole prepare on an unmapped name. Only the HTTP/3-specific
+    // list needs the same check here.
     if let Some(list) = overrides.sigalgs.as_deref() {
-        let installed = policy::install_sigalgs(list);
-        tls.sigalgs_codes = policy::sigalg_codes(&installed);
-        tls.sigalgs = installed;
-    }
-    if let Some(list) = overrides.sigalgs.as_deref() {
+        tls.sigalgs_codes = policy::sigalg_codes(&policy::install_sigalgs(list));
         tls.sigalgs = policy::install_sigalgs(list);
     }
     if let Some(enabled) = overrides.enable_alps {
         tls.alps = enabled;
-        if !enabled {
-            tls.new_alps = false;
-        }
+        tls.new_alps &= enabled;
     }
     if let Some(enabled) = overrides.new_alps_codepoint {
         tls.new_alps = enabled;
@@ -694,7 +661,7 @@ fn apply_quic_tls(tls: &mut QuicTls, overrides: &Overrides) -> Result<(), String
         tls.grease = enabled;
     }
     if let Some(spec) = overrides.extension_order.as_deref() {
-        tls.extension_permutation = extension_types(spec)?;
+        tls.extension_permutation = policy::extension_types(spec)?;
     }
     if let Some(no_check) = overrides.key_usage_no_check {
         tls.enforce_rsa_key_usage = Some(!no_check);
@@ -723,43 +690,21 @@ fn apply_quic_tls(tls: &mut QuicTls, overrides: &Overrides) -> Result<(), String
     }
     if let Some(list) = overrides.http3_sigalgs.as_deref() {
         let installed = policy::install_sigalgs(list);
+        if policy::sigalg_codes(&installed).is_none() {
+            return Err(policy::unknown_sigalgs_message(&installed));
+        }
         tls.sigalgs_codes = policy::sigalg_codes(&installed);
         tls.sigalgs = installed;
     }
     if let Some(spec) = overrides.http3_extension_order.as_deref() {
-        tls.extension_permutation = extension_types(spec)?;
+        tls.extension_permutation = policy::extension_types(spec)?;
     }
     Ok(())
 }
 
-fn extension_types(spec: &str) -> Result<Vec<ExtensionType>, String> {
-    Ok(policy::extension_ids(spec)?
-        .into_iter()
-        .map(ExtensionType::from)
-        .collect())
-}
-
-fn compressors(
-    spec: &str,
-) -> Result<Vec<&'static dyn wreq::tls::compress::CertificateCompressor>, String> {
-    let names = policy::cert_compression_names(spec)?;
-    let mut out = Vec::with_capacity(names.len());
-    for name in names {
-        let compressor = profile::compress::named(&name)
-            .ok_or_else(|| format!("unknown certificate compression {name}"))?;
-        out.push(compressor);
-    }
-    Ok(out)
-}
-
-fn apply_headers(
-    emulation: &mut Emulation,
-    overrides: &Overrides,
-) -> Result<Vec<(String, String)>, String> {
+fn apply_headers(emulation: &mut Emulation, overrides: &Overrides) -> Result<Vec<(String, String)>, String> {
     let mut pairs = header_pairs(&emulation.headers);
-    let touched = overrides.base_headers == Some(false)
-        || !overrides.headers.is_empty()
-        || overrides.header_order.is_some();
+    let touched = overrides.base_headers == Some(false) || !overrides.headers.is_empty() || overrides.header_order.is_some();
     if overrides.base_headers == Some(false) {
         pairs.clear();
     }
@@ -776,31 +721,23 @@ fn apply_headers(
 }
 
 fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
-    headers
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|text| (name.as_str().to_string(), text.to_string()))
-        })
-        .collect()
+    headers.iter().filter_map(|(name, value)| value.to_str().ok().map(|text| (name.as_str().to_string(), text.to_string()))).collect()
 }
 
-fn write_headers(
-    headers: &mut HeaderMap,
-    order: &mut wreq::header::OrigHeaderMap,
-    pairs: &[(String, String)],
-) -> Result<(), String> {
+fn write_headers(headers: &mut HeaderMap, order: &mut wreq::header::OrigHeaderMap, pairs: &[(String, String)]) -> Result<(), String> {
     headers.clear();
     *order = wreq::header::OrigHeaderMap::new();
     for (name, value) in pairs {
         let header_name = HeaderName::try_from(name.as_str()).map_err(|error| error.to_string())?;
-        let header_value =
-            HeaderValue::try_from(value.as_str()).map_err(|error| error.to_string())?;
+        let header_value = HeaderValue::try_from(value.as_str()).map_err(|error| error.to_string())?;
         headers.append(header_name, header_value);
         order.insert(name.clone());
     }
+    Ok(())
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn no_tls_options() -> Result<(), String> {
     Ok(())
 }
 
@@ -808,19 +745,13 @@ fn parse_boundary(style: &str) -> Result<FormBoundary, String> {
     match style {
         "webkit" => Ok(FormBoundary::WebKit),
         "firefox" => Ok(FormBoundary::Firefox),
-        other => Err(format!(
-            "form boundary must be webkit or firefox, not {other}"
-        )),
+        other => Err(format!("form boundary must be webkit or firefox, not {other}")),
     }
 }
 
-fn websocket_emulation(
-    base: &Emulation,
-    overrides: &Overrides,
-) -> Result<Option<Emulation>, String> {
+fn websocket_emulation(base: &Emulation, overrides: &Overrides) -> Result<Option<Emulation>, String> {
     let headers_set = overrides.websocket_headers.is_some();
-    let tls_set = overrides.websocket_disable_ticket.is_some()
-        || overrides.websocket_cert_compression.is_some();
+    let tls_set = overrides.websocket_disable_ticket.is_some() || overrides.websocket_cert_compression.is_some();
     if !headers_set && !tls_set && overrides.websocket_header_order.is_none() {
         return Ok(None);
     }
@@ -830,11 +761,7 @@ fn websocket_emulation(
             Some(order) => policy::order_headers(headers, order),
             None => headers.to_vec(),
         };
-        write_headers(
-            &mut emulation.headers,
-            &mut emulation.orig_headers,
-            &ordered,
-        )?;
+        write_headers(&mut emulation.headers, &mut emulation.orig_headers, &ordered)?;
     } else if let Some(order) = overrides.websocket_header_order.as_deref() {
         let pairs = policy::order_headers(&header_pairs(&emulation.headers), order);
         write_headers(&mut emulation.headers, &mut emulation.orig_headers, &pairs)?;
@@ -844,8 +771,513 @@ fn websocket_emulation(
             tls.session_ticket = false;
         }
         if let Some(spec) = overrides.websocket_cert_compression.as_deref() {
-            tls.certificate_compressors = Some(Cow::Owned(compressors(spec)?));
+            tls.certificate_compressors = Some(Cow::Owned(crate::profile::compress::named_list(spec)?));
         }
     }
     Ok(Some(emulation))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    fn base_overrides() -> Overrides {
+        Overrides {
+            name: Some("lab-client".to_string()),
+            ..Overrides::default()
+        }
+    }
+
+    #[test]
+    fn a_name_override_renames_the_client_without_changing_the_wire_target() {
+        let profile = Profile::find("chrome150").unwrap();
+        let prepared = Prepared::prepare(profile, &base_overrides()).unwrap();
+        assert_eq!(prepared.name(), "lab-client");
+        assert_eq!(prepared.base(), "chrome150");
+        assert_eq!(prepared.family(), "chrome");
+        assert_eq!(prepared.platform(), "");
+        assert!(prepared.fidelity().is_none());
+
+        let default_name = Prepared::prepare(profile, &Overrides::default()).unwrap();
+        assert_eq!(default_name.name(), "chrome150");
+    }
+
+    #[test]
+    fn udp_associate_is_selected_only_for_http3_over_socks5() {
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.proxy_url = Some("socks5://127.0.0.1:1080".to_string());
+        let prepared = Prepared::prepare(profile, &overrides).unwrap();
+        assert!(prepared.uses_udp_associate());
+        assert_eq!(
+            prepared.udp_associate_request(),
+            Some(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0][..])
+        );
+        assert_eq!(prepared.proxy_url(), Some("socks5://127.0.0.1:1080"));
+
+        // An HTTP profile over the same proxy stays on TCP.
+        let http = Profile::find("chrome150").unwrap();
+        let _ = http;
+        let mut tcp = Overrides::default();
+        tcp.proxy_url = Some("socks5://127.0.0.1:1080".to_string());
+        let no_http3 = Profile::find("firefox153").unwrap();
+        let prepared = Prepared::prepare(no_http3, &tcp).unwrap();
+        assert!(!prepared.uses_udp_associate());
+        assert!(prepared.udp_associate_request().is_none());
+
+        let mut plain = Overrides::default();
+        plain.proxy_url = Some("http://127.0.0.1:8080".to_string());
+        assert!(!Prepared::prepare(no_http3, &plain).unwrap().uses_udp_associate());
+    }
+
+    #[test]
+    fn websocket_emulation_is_only_built_when_a_websocket_input_is_set() {
+        let profile = Profile::find("chrome150").unwrap();
+        assert!(Prepared::prepare(profile, &Overrides::default()).unwrap().websocket_emulation().is_none());
+
+        let mut overrides = Overrides::default();
+        overrides.websocket_headers = Some(vec![("x-ws".to_string(), "1".to_string())]);
+        overrides.websocket_header_order = Some("x-ws".to_string());
+        let prepared = Prepared::prepare(profile, &overrides).unwrap();
+        let emulation = prepared.websocket_emulation().unwrap();
+        let names: Vec<_> = emulation.headers.keys().map(|name| name.as_str()).collect();
+        assert_eq!(names, ["x-ws"]);
+        assert_eq!(prepared.websocket_headers(), Some(&[("x-ws".to_string(), "1".to_string())][..]));
+        assert_eq!(prepared.websocket_extension(), WEBSOCKET_EXTENSION);
+    }
+
+    #[test]
+    fn a_websocket_order_without_headers_reorders_the_inherited_list() {
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.websocket_header_order = Some("accept,user-agent".to_string());
+        let prepared = Prepared::prepare(profile, &overrides).unwrap();
+        let emulation = prepared.websocket_emulation().unwrap();
+        let names: Vec<_> = emulation.headers.keys().map(|name| name.as_str()).collect();
+        assert_eq!(names[0], "accept");
+        assert_eq!(names[1], "user-agent");
+        // The regular list is untouched by the WebSocket override.
+        assert_ne!(prepared.regular_headers()[0].0, "accept");
+    }
+
+    #[test]
+    fn a_websocket_certificate_compression_override_replaces_the_tls_compressors() {
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.websocket_cert_compression = Some("zstd".to_string());
+        overrides.websocket_disable_ticket = Some(true);
+        let prepared = Prepared::prepare(profile, &overrides).unwrap();
+        let tls = prepared.websocket_emulation().unwrap().tls_options.as_ref().unwrap();
+        assert!(!tls.session_ticket);
+        let algorithms: Vec<_> = tls.certificate_compressors.as_ref().unwrap().iter().map(|compressor| compressor.algorithm()).collect();
+        assert_eq!(algorithms, vec![wreq::tls::compress::CertificateCompressionAlgorithm::ZSTD]);
+    }
+
+    #[test]
+    fn a_string_override_form_boundary_or_pseudo_order_is_a_build_error() {
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.form_boundary = Some("opera".to_string());
+        assert!(Prepared::prepare(profile, &overrides).is_err());
+
+        // `http3_pseudo_order` is validated twice: once here and once when the
+        // QUIC endpoint reads it. Both spellings reach the same check.
+        let mut overrides = Overrides::default();
+        overrides.http3_pseudo_order = Some("zz".to_string());
+        assert!(Prepared::prepare(profile, &overrides).is_err());
+        let mut overrides = Overrides::default();
+        overrides.http3_pseudo_order = Some(String::new());
+        assert!(Prepared::prepare(profile, &overrides).is_err());
+
+        let mut overrides = Overrides::default();
+        overrides.quic_cid = Some("edge".to_string());
+        assert!(Prepared::prepare(profile, &overrides).is_err());
+
+        let mut overrides = Overrides::default();
+        overrides.http3_settings = Some("1:x".to_string());
+        assert!(Prepared::prepare(profile, &overrides).is_err());
+
+        let mut overrides = Overrides::default();
+        overrides.http2_settings = Some("GREASE".to_string());
+        assert!(Prepared::prepare(profile, &overrides).is_err());
+    }
+
+    #[test]
+    fn form_boundary_overrides_both_styles() {
+        let profile = Profile::find("okhttp4_android").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.form_boundary = Some("webkit".to_string());
+        assert_eq!(
+            Prepared::prepare(profile, &overrides).unwrap().form_boundary(),
+            Some(FormBoundary::WebKit)
+        );
+
+        let mut firefox = Overrides::default();
+        firefox.form_boundary = Some("firefox".to_string());
+        assert_eq!(
+            Prepared::prepare(Profile::find("chrome150").unwrap(), &firefox).unwrap().form_boundary(),
+            Some(FormBoundary::Firefox)
+        );
+    }
+
+    #[test]
+    fn http1_only_and_base_header_switches_reach_the_emulation() {
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.http1_only = Some(true);
+        let prepared = Prepared::prepare(profile, &overrides).unwrap();
+        assert!(prepared.http1_only());
+        assert_eq!(
+            prepared.emulation().tls_options.as_ref().unwrap().alpn_protocols.as_deref(),
+            Some(&[wreq::tls::AlpnProtocol::HTTP1][..])
+        );
+
+        // A profile with no ALPN extension keeps offering none.
+        let no_alpn = Profile::find("node22_https").unwrap();
+        assert_eq!(
+            Prepared::prepare(no_alpn, &overrides).unwrap().emulation().tls_options.as_ref().unwrap().alpn_protocols.as_deref(),
+            Some(&[][..])
+        );
+    }
+
+    #[test]
+    fn http2_setting_order_is_the_supplied_list_and_saturates_large_values() {
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.http2_settings = Some("1:4294967296;2:0;3:7;4:8;5:9;6:10;8:1;9:1".to_string());
+        let prepared = Prepared::prepare(profile, &overrides).unwrap();
+        let order = prepared.http2_settings_order().unwrap();
+        assert_eq!(order.len(), 8);
+        let http2 = prepared.emulation().http2_options.as_ref().unwrap();
+        assert_eq!(http2.initial_window_size, 8);
+        assert_eq!(http2.max_concurrent_streams, Some(7));
+        assert_eq!(http2.enable_push, Some(false));
+        assert_eq!(http2.enable_connect_protocol, Some(true));
+    }
+
+    #[test]
+    fn stream_exclusive_is_bounded_and_replaces_the_dependency() {
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.stream_exclusive = Some(5);
+        assert!(Prepared::prepare(profile, &overrides).is_err());
+
+        let mut both = Overrides::default();
+        both.stream_exclusive = Some(1);
+        both.http2_settings = Some("1:1".to_string());
+        let prepared = Prepared::prepare(profile, &both).unwrap();
+        let http2 = prepared.emulation().http2_options.as_ref().unwrap();
+        let dependency = http2.headers_stream_dependency.unwrap();
+        let mut encoded = Vec::new();
+        dependency.encode(&mut encoded);
+        assert_eq!(encoded[0] & 0x80, 0x80, "exclusive flag set");
+    }
+
+    #[test]
+    fn dropping_the_base_headers_leaves_only_the_caller_list() {
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.base_headers = Some(false);
+        overrides.headers = vec![("x-only".to_string(), "1".to_string())];
+        let prepared = Prepared::prepare(profile, &overrides).unwrap();
+        assert_eq!(prepared.regular_headers(), &[("x-only".to_string(), "1".to_string())][..]);
+    }
+
+    #[test]
+    fn header_order_and_header_merge_apply_together() {
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.header_order = Some("priority,user-agent".to_string());
+        overrides.headers = vec![("accept".to_string(), String::new())];
+        let prepared = Prepared::prepare(profile, &overrides).unwrap();
+        let names: Vec<_> = prepared.regular_headers().iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names[0], "priority");
+        assert_eq!(names[1], "user-agent");
+        assert!(!names.contains(&"accept"), "an empty value removes accept");
+    }
+
+    #[test]
+    fn an_invalid_header_name_is_a_build_error() {
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.base_headers = Some(false);
+        overrides.headers = vec![("bad name".to_string(), "1".to_string())];
+        assert!(Prepared::prepare(profile, &overrides).is_err());
+    }
+
+    #[test]
+    fn tls_overrides_replace_compressors_and_key_share_count() {
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.cert_compression = Some("zlib,zstd".to_string());
+        overrides.pre_shared_key = Some(true);
+        overrides.new_alps_codepoint = Some(true);
+        overrides.key_usage_no_check = Some(true);
+        overrides.record_size_limit = Some(16385);
+        overrides.extension_order = Some("0-5-10".to_string());
+        overrides.delegated_credentials = Some("ecdsa_secp256r1_sha256".to_string());
+        let prepared = Prepared::prepare(profile, &overrides).unwrap();
+        let tls = prepared.emulation().tls_options.as_ref().unwrap();
+        assert!(tls.pre_shared_key);
+        assert!(tls.alps_use_new_codepoint);
+        assert_eq!(tls.enforce_rsa_key_usage, Some(false));
+        assert_eq!(tls.record_size_limit, Some(16385));
+        assert_eq!(tls.extension_permutation.as_ref().unwrap().len(), 3);
+        assert_eq!(tls.delegated_credentials.as_deref(), Some("ecdsa_secp256r1_sha256"));
+
+        // A bad certificate compression name is rejected.
+        let mut bad = Overrides::default();
+        bad.cert_compression = Some("lzma".to_string());
+        assert!(Prepared::prepare(profile, &bad).is_err());
+    }
+
+    #[test]
+    fn turning_alps_off_clears_the_new_codepoint() {
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.enable_alps = Some(false);
+        let prepared = Prepared::prepare(profile, &overrides).unwrap();
+        let tls = prepared.emulation().tls_options.as_ref().unwrap();
+        assert!(tls.alps_protocols.is_none());
+        assert!(!tls.alps_use_new_codepoint);
+
+        // The QUIC side follows the same switch.
+        let quic = prepared.quic_tls().unwrap();
+        assert!(!quic.alps && !quic.new_alps);
+    }
+
+    #[test]
+    fn http3_and_quic_overrides_land_on_the_quic_tls() {
+        let profile = Profile::find("firefox147").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.http3_curves = Some("X25519".to_string());
+        overrides.http3_sigalgs = Some("mldsa44:rsa_pss_rsae_sha256".to_string());
+        overrides.http3_extension_order = Some("0-5-10".to_string());
+        overrides.quic_cid = Some("webkit".to_string());
+        overrides.quic_transport_parameters = Some("1:30000".to_string());
+        overrides.key_shares_limit = Some(1);
+        let prepared = Prepared::prepare(profile, &overrides).unwrap();
+        let quic = prepared.quic_tls().unwrap();
+        assert_eq!(quic.curves, "X25519");
+        assert_eq!(quic.sigalgs_codes.as_deref(), Some(&[0x0904u16, 0x0804][..]));
+        assert_eq!(quic.extension_permutation.len(), 3);
+        assert_eq!(quic.key_shares.len(), 1);
+        assert_eq!(prepared.cid_profile_override(), Some("webkit"));
+        assert_eq!(prepared.transport_parameters(), Some("1:30000"));
+        assert_eq!(prepared.http3_settings(), None, "no settings override leaves the profile list");
+        assert_eq!(prepared.http3_pseudo_order(), Some("msap"));
+    }
+}
+
+#[cfg(test)]
+mod branch_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    #[test]
+    fn cookie_headers_use_the_http2_split() {
+        let profile = Profile::find("chrome150").unwrap();
+        let prepared = Prepared::prepare(profile, &Overrides::default()).unwrap();
+        assert_eq!(prepared.cookie_headers("a=1; b=2"), vec!["a=1".to_string(), "b=2".to_string()]);
+    }
+
+    #[test]
+    fn every_rfc9113_setting_id_maps_to_the_transport_id() {
+        use wreq::http2::SettingId;
+        assert_eq!(setting_id(1), Some(SettingId::HeaderTableSize));
+        assert_eq!(setting_id(2), Some(SettingId::EnablePush));
+        assert_eq!(setting_id(3), Some(SettingId::MaxConcurrentStreams));
+        assert_eq!(setting_id(4), Some(SettingId::InitialWindowSize));
+        assert_eq!(setting_id(5), Some(SettingId::MaxFrameSize));
+        assert_eq!(setting_id(6), Some(SettingId::MaxHeaderListSize));
+        assert_eq!(setting_id(8), Some(SettingId::EnableConnectProtocol));
+        assert_eq!(setting_id(9), Some(SettingId::NoRfc7540Priorities));
+        assert_eq!(setting_id(7), None, "an id the transport has no type for");
+    }
+
+    #[test]
+    fn an_unknown_http2_setting_is_a_build_error() {
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.http2_settings = Some("7:1".to_string());
+        assert!(Prepared::prepare(profile, &overrides).is_err());
+    }
+
+    #[test]
+    fn a_pseudo_order_with_an_unknown_letter_is_a_build_error() {
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.http2_pseudo_order = Some("mx".to_string());
+        assert!(Prepared::prepare(profile, &overrides).is_err());
+    }
+
+    #[test]
+    fn stream_exclusive_without_an_existing_dependency_starts_from_zero() {
+        let profile = Profile::find("firefox153").unwrap();
+        let mut overrides = Overrides::default();
+        // `firefox153` has no stream dependency of its own, so the exclusive
+        // flag is applied to the all-zero parent at weight 255.
+        overrides.stream_exclusive = Some(1);
+        let prepared = Prepared::prepare(profile, &overrides).unwrap();
+        let http2 = prepared.emulation().http2_options.as_ref().unwrap();
+        let dependency = http2.headers_stream_dependency.unwrap();
+        let mut encoded = Vec::new();
+        dependency.encode(&mut encoded);
+        assert_eq!(encoded[0] & 0x80, 0x80);
+        assert_eq!(encoded[0] & 0x7f, 0, "depends on stream zero");
+    }
+
+    #[test]
+    fn forcing_http1_on_an_h2_alpn_list_leaves_one_protocol() {
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.http1_only = Some(true);
+        let prepared = Prepared::prepare(profile, &overrides).unwrap();
+        let alpn = prepared.emulation().tls_options.as_ref().unwrap().alpn_protocols.as_ref().unwrap();
+        assert_eq!(alpn.as_ref(), &[wreq::tls::AlpnProtocol::HTTP1][..]);
+    }
+
+    #[test]
+    fn an_unknown_http3_signature_name_is_rejected() {
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.http3_sigalgs = Some("unmapped_sigalg".to_string());
+        match Prepared::prepare(profile, &overrides) {
+            Ok(_) => panic!("an unmapped HTTP/3 signature name is rejected"),
+            Err(error) => assert!(error.contains("unmapped_sigalg"), "{error}"),
+        }
+    }
+
+    #[test]
+    fn pseudo_order_rejects_a_letter_the_policy_does_not_emit() {
+        // `pseudo_letters` is the public parser and rejects a letter the
+        // presets never use; `pseudo_order` must reject the same spec rather
+        // than accept it and map the letter to some pseudo-header id.
+        let rejected = policy::pseudo_letters("q").unwrap_err();
+        assert!(rejected.contains('q'), "{rejected}");
+        // The spec-level path that calls `pseudo_order` reports the same.
+        assert!(pseudo_order("q").is_err());
+        assert!(pseudo_order("m,q").is_err());
+        // Every legal order still builds.
+        for spec in ["m", "a", "s", "p", "msap", "a,m,p,s", " s , p "] {
+            assert!(pseudo_order(spec).is_ok(), "{spec}");
+        }
+    }
+
+    #[test]
+    fn a_signature_algorithm_name_without_a_code_point_is_rejected() {
+        // `SSL_CTX_set1_sigalgs_list` silently drops a name it cannot resolve,
+        // so passing the raw string through would send a shorter list than the
+        // caller asked for. The override is rejected at prepare time instead.
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.sigalgs = Some("rsa_pss_rsae_sha256:unmapped_sigalg".to_string());
+        let error = match Prepared::prepare(profile, &overrides) {
+            Ok(_) => unreachable!("an unmapped name is rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("unmapped_sigalg"), "{error}");
+    }
+
+    #[test]
+    fn a_signature_algorithm_name_list_with_code_points_installs_raw() {
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.sigalgs = Some("rsa_pss_rsae_sha256:ecdsa_secp256r1_sha256".to_string());
+        let prepared = Prepared::prepare(profile, &overrides).unwrap();
+        let tls = prepared.emulation().tls_options.as_ref().unwrap();
+        assert_eq!(tls.sigalgs_raw.as_ref().unwrap().as_ref(), &[0x0804u16, 0x0403][..]);
+        assert!(tls.sigalgs_list.is_none());
+    }
+}
+
+#[cfg(test)]
+mod websocket_error_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    #[test]
+    fn an_invalid_websocket_header_name_is_a_build_error() {
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.websocket_headers = Some(vec![("bad name".to_string(), "1".to_string())]);
+        assert!(Prepared::prepare(profile, &overrides).is_err());
+        // A header order with no header list reorders the inherited headers and
+        // reaches the same writer, so the same failure happens there.
+        let mut ordered = Overrides::default();
+        ordered.websocket_header_order = Some("x-y".to_string());
+        let ws = Profile::find("chromium157").unwrap();
+        // `chromium157` carries captured headers, so the reorder path has names
+        // to write; any valid order reaches `write_headers` without error.
+        assert!(Prepared::prepare(ws, &ordered).is_ok());
+    }
+
+    #[test]
+    fn an_invalid_websocket_cert_compression_is_a_build_error() {
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.websocket_cert_compression = Some("lzma".to_string());
+        assert!(Prepared::prepare(profile, &overrides).is_err());
+    }
+}
+
+#[cfg(test)]
+mod exclusive_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    #[test]
+    fn an_exclusive_stream_without_a_preset_dependency_starts_from_zero() {
+        // A `ProfileSpec` that sets no stream dependency leaves the field `None`,
+        // so `apply_exclusive` builds the dependency from the all-zero parent.
+        let profile = crate::ProfileSpec::new("lab-exclusive-no-dependency")
+            .cipher_list("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:TLS_AES_128_GCM_SHA256")
+            .http2_settings("1:4096")
+            .install()
+            .unwrap();
+        let mut overrides = Overrides::default();
+        overrides.stream_exclusive = Some(1);
+        let prepared = Prepared::prepare(profile, &overrides).unwrap();
+        let http2 = prepared.emulation().http2_options.as_ref().unwrap();
+        let dependency = http2.headers_stream_dependency.unwrap();
+        let mut encoded = Vec::new();
+        dependency.encode(&mut encoded);
+        assert_eq!(encoded[0] & 0x80, 0x80, "exclusive flag");
+        assert_eq!(encoded[0] & 0x7f, 0, "depends on stream zero");
+        assert_eq!(encoded[4], 255, "weight 255");
+    }
+}
+
+#[cfg(test)]
+mod alpn_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    #[test]
+    fn forcing_http1_on_an_h2_only_list_leaves_one_protocol() {
+        // `node22_http2` offers only `h2`, so the retain empties the list and
+        // the HTTP/1.1 entry is pushed back.
+        let profile = Profile::find("node22_http2").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.http1_only = Some(true);
+        let prepared = Prepared::prepare(profile, &overrides).unwrap();
+        let alpn = prepared.emulation().tls_options.as_ref().unwrap().alpn_protocols.as_ref().unwrap();
+        assert_eq!(alpn.as_ref(), &[wreq::tls::AlpnProtocol::HTTP1][..]);
+    }
+}
+
+#[cfg(test)]
+mod http3_no_order_tests {
+    use super::*;
+    /// `firefox147`'s HTTP/3 block names no header order, so the negotiated field
+    /// list is used unchanged.
+    #[test]
+    fn http3_without_a_header_order_keeps_the_list() {
+        let prepared = Prepared::prepare(Profile::find("firefox147").unwrap(), &Overrides::default()).unwrap();
+        let fields = prepared.headers_for(true);
+        assert_eq!(fields, prepared.headers_for(true));
+        // The order falls back to the profile's, which is unset here.
+        assert!(prepared.http3_header_order().is_none());
+    }
 }

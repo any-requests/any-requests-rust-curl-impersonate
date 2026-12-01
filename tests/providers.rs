@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rust_curl_impersonate::fingerprint::provider::{
-    register_provider, register_provider_with_priority, unregister_provider, BuiltinProvider,
-    DirProvider, FnProvider, JsonProvider, RemoteProvider, PRIORITY_BUILTIN, PRIORITY_USER,
+    register_provider, register_provider_with_priority, unregister_provider, BuiltinProvider, DirProvider, FnProvider, JsonProvider,
+    RemoteProvider, PRIORITY_BUILTIN, PRIORITY_USER,
 };
 use rust_curl_impersonate::fingerprint::{self, Fingerprint};
 use rust_curl_impersonate::profile::H3Setting;
@@ -24,9 +24,7 @@ use rust_curl_impersonate::{Client, FormBoundary, Profile};
 static REGISTRY: Mutex<()> = Mutex::new(());
 
 fn exclusive() -> std::sync::MutexGuard<'static, ()> {
-    REGISTRY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    REGISTRY.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn record(name: &str, family: &str) -> Fingerprint {
@@ -37,9 +35,7 @@ fn record(name: &str, family: &str) -> Fingerprint {
             // Registration builds the client a caller would, so the fixture
             // needs a list BoringSSL accepts: a TLS 1.3-only list fails with
             // NO_CIPHER_MATCH.
-            ciphers: Some(
-                "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:TLS_AES_128_GCM_SHA256".to_string(),
-            ),
+            ciphers: Some("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:TLS_AES_128_GCM_SHA256".to_string()),
             alpn: Some(vec!["http/1.1".to_string()]),
             ..Default::default()
         },
@@ -52,10 +48,7 @@ fn document(name: &str, family: &str) -> String {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "rust-curl-impersonate-provider-{}-{name}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("rust-curl-impersonate-provider-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -65,9 +58,7 @@ fn scratch(name: &str) -> PathBuf {
 fn the_embedded_library_is_the_default_provider() {
     let _registry = exclusive();
     let providers = fingerprint::providers();
-    let builtin = providers
-        .first()
-        .expect("the embedded provider is registered");
+    let builtin = providers.first().expect("the embedded provider is registered");
     assert_eq!(builtin.id, BuiltinProvider::ID);
     assert_eq!(builtin.priority, PRIORITY_BUILTIN);
     assert_eq!(builtin.records, fingerprint::builtin().len());
@@ -83,11 +74,7 @@ fn the_embedded_library_is_the_default_provider() {
 #[test]
 fn a_json_provider_makes_its_records_resolvable() {
     let _registry = exclusive();
-    register_provider(JsonProvider::new(
-        "prov-json",
-        document("prov_json_client", "go"),
-    ))
-    .unwrap();
+    register_provider(JsonProvider::new("prov-json", document("prov_json_client", "go"))).unwrap();
 
     let record = fingerprint::find("prov_json_client").expect("the provider's record");
     assert_eq!(record.family, "go");
@@ -97,10 +84,7 @@ fn a_json_provider_makes_its_records_resolvable() {
     assert_eq!(profile.family(), "go");
     assert!(profile.http1_only());
     assert!(profile.emulation().tls_options.is_some());
-    assert_eq!(
-        fingerprint::provider_of("prov_json_client").unwrap().id,
-        "prov-json"
-    );
+    assert_eq!(fingerprint::provider_of("prov_json_client").unwrap().id, "prov-json");
 
     unregister_provider("prov-json").unwrap();
     assert!(fingerprint::find("prov_json_client").is_none());
@@ -112,8 +96,7 @@ fn a_higher_priority_provider_shadows_a_lower_one() {
     let _registry = exclusive();
     let mut patched = record("go1.26", "patched");
     // A TLS 1.3-only list is rejected when the client is built.
-    patched.tls.ciphers =
-        Some("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:TLS_AES_128_GCM_SHA256".to_string());
+    patched.tls.ciphers = Some("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:TLS_AES_128_GCM_SHA256".to_string());
     register_provider_with_priority(
         JsonProvider::new("prov-shadow", serde_json::to_string(&patched).unwrap()),
         PRIORITY_USER,
@@ -121,20 +104,11 @@ fn a_higher_priority_provider_shadows_a_lower_one() {
     .unwrap();
 
     assert_eq!(fingerprint::find("go1.26").unwrap().family, "patched");
-    let info = fingerprint::providers()
-        .into_iter()
-        .find(|info| info.id == "prov-shadow")
-        .unwrap();
+    let info = fingerprint::providers().into_iter().find(|info| info.id == "prov-shadow").unwrap();
     assert!(info.overrides.contains(&"go1.26".to_string()));
     // The listing keeps the built-in record's position: the shadowed name is
     // still listed exactly once.
-    assert_eq!(
-        fingerprint::names()
-            .iter()
-            .filter(|name| **name == "go1.26")
-            .count(),
-        1
-    );
+    assert_eq!(fingerprint::names().iter().filter(|name| **name == "go1.26").count(), 1);
 
     unregister_provider("prov-shadow").unwrap();
     assert_ne!(fingerprint::find("go1.26").unwrap().family, "patched");
@@ -143,21 +117,10 @@ fn a_higher_priority_provider_shadows_a_lower_one() {
 #[test]
 fn equal_priority_goes_to_the_later_provider() {
     let _registry = exclusive();
-    register_provider(JsonProvider::new(
-        "prov-first",
-        document("prov_tie", "first"),
-    ))
-    .unwrap();
-    register_provider(JsonProvider::new(
-        "prov-second",
-        document("prov_tie", "second"),
-    ))
-    .unwrap();
+    register_provider(JsonProvider::new("prov-first", document("prov_tie", "first"))).unwrap();
+    register_provider(JsonProvider::new("prov-second", document("prov_tie", "second"))).unwrap();
     assert_eq!(fingerprint::find("prov_tie").unwrap().family, "second");
-    assert_eq!(
-        fingerprint::provider_of("prov_tie").unwrap().id,
-        "prov-second"
-    );
+    assert_eq!(fingerprint::provider_of("prov_tie").unwrap().id, "prov-second");
 
     unregister_provider("prov-second").unwrap();
     assert_eq!(fingerprint::find("prov_tie").unwrap().family, "first");
@@ -177,9 +140,7 @@ fn a_provider_is_validated_before_it_is_registered() {
     );
     let error = register_provider(JsonProvider::new("prov-dup", twice)).unwrap_err();
     assert!(error.contains("prov_dup"), "{error}");
-    assert!(!fingerprint::providers()
-        .iter()
-        .any(|info| info.id == "prov-dup"));
+    assert!(!fingerprint::providers().iter().any(|info| info.id == "prov-dup"));
 
     // A record with no name is rejected.
     let anonymous = r#"[{"name":""}]"#;
@@ -195,11 +156,7 @@ fn a_provider_is_validated_before_it_is_registered() {
 
     // A document that is not JSON is reported as an error.
     assert!(register_provider(JsonProvider::new("prov-bad", "{")).is_err());
-    assert!(register_provider(JsonProvider::from_path(
-        "prov-missing",
-        "/nonexistent/fingerprints.json"
-    ))
-    .is_err());
+    assert!(register_provider(JsonProvider::from_path("prov-missing", "/nonexistent/fingerprints.json")).is_err());
 }
 
 #[test]
@@ -209,11 +166,7 @@ fn a_record_may_extend_a_builtin_or_another_record() {
     let mut alias = record("prov_alias", "chrome");
     alias.tls = Default::default();
     alias.extends = Some("go1.26".to_string());
-    register_provider(JsonProvider::new(
-        "prov-alias",
-        serde_json::to_string(&alias).unwrap(),
-    ))
-    .unwrap();
+    register_provider(JsonProvider::new("prov-alias", serde_json::to_string(&alias).unwrap())).unwrap();
     let profile = Profile::find("prov_alias").unwrap();
     assert_eq!(profile.target(), "go1.26");
     assert_eq!(profile.family(), "chrome");
@@ -222,25 +175,15 @@ fn a_record_may_extend_a_builtin_or_another_record() {
     // An unknown base fails the whole registration and leaves no record.
     let mut orphan = record("prov_orphan", "go");
     orphan.extends = Some("no-such-profile".to_string());
-    let error = register_provider(JsonProvider::new(
-        "prov-orphan",
-        serde_json::to_string(&orphan).unwrap(),
-    ))
-    .unwrap_err();
+    let error = register_provider(JsonProvider::new("prov-orphan", serde_json::to_string(&orphan).unwrap())).unwrap_err();
     assert!(error.contains("no-such-profile"), "{error}");
     assert!(fingerprint::find("prov_orphan").is_none());
-    assert!(!fingerprint::providers()
-        .iter()
-        .any(|info| info.id == "prov-orphan"));
+    assert!(!fingerprint::providers().iter().any(|info| info.id == "prov-orphan"));
 
     // A record cannot extend itself; that would loop `Profile::find` forever.
     let mut selfie = record("prov_self", "go");
     selfie.extends = Some("prov_self".to_string());
-    let error = register_provider(JsonProvider::new(
-        "prov-self",
-        serde_json::to_string(&selfie).unwrap(),
-    ))
-    .unwrap_err();
+    let error = register_provider(JsonProvider::new("prov-self", serde_json::to_string(&selfie).unwrap())).unwrap_err();
     assert!(error.contains("cannot extend itself"), "{error}");
     assert!(fingerprint::find("prov_self").is_none());
 }
@@ -257,11 +200,7 @@ fn a_directory_provider_reads_every_document() {
     assert_eq!(fingerprint::find("prov_dir_a").unwrap().family, "python");
     assert_eq!(fingerprint::find("prov_dir_b").unwrap().family, "go");
     assert_eq!(
-        fingerprint::providers()
-            .into_iter()
-            .find(|info| info.id == "prov-dir")
-            .unwrap()
-            .records,
+        fingerprint::providers().into_iter().find(|info| info.id == "prov-dir").unwrap().records,
         2
     );
     unregister_provider("prov-dir").unwrap();
@@ -284,20 +223,13 @@ fn refresh_reloads_a_closure_provider() {
     let provider = FnProvider::new("prov-fn", move || {
         Ok(vec![record(
             "prov_fn_client",
-            if source.load(Ordering::SeqCst) == 0 {
-                "first"
-            } else {
-                "second"
-            },
+            if source.load(Ordering::SeqCst) == 0 { "first" } else { "second" },
         )])
     })
     .with_description("a closure that fetches records");
     register_provider(provider).unwrap();
     assert_eq!(fingerprint::find("prov_fn_client").unwrap().family, "first");
-    let info = fingerprint::providers()
-        .into_iter()
-        .find(|info| info.id == "prov-fn")
-        .unwrap();
+    let info = fingerprint::providers().into_iter().find(|info| info.id == "prov-fn").unwrap();
     assert_eq!(info.description, "a closure that fetches records");
 
     version.store(1, Ordering::SeqCst);
@@ -309,10 +241,7 @@ fn refresh_reloads_a_closure_provider() {
         refreshed.is_ok() || !refreshed.unwrap_err().contains("prov-fn"),
         "the closure provider reloads"
     );
-    assert_eq!(
-        fingerprint::find("prov_fn_client").unwrap().family,
-        "second"
-    );
+    assert_eq!(fingerprint::find("prov_fn_client").unwrap().family, "second");
 
     // A refresh leaves the embedded library untouched.
     assert!(fingerprint::find("go1.26").is_some());
@@ -344,10 +273,7 @@ fn a_failing_refresh_keeps_the_loaded_records() {
 fn provider_ids_are_reported_with_their_record_count() {
     let _registry = exclusive();
     register_provider(JsonProvider::new("prov-info", "[]")).unwrap();
-    let info = fingerprint::providers()
-        .into_iter()
-        .find(|info| info.id == "prov-info")
-        .unwrap();
+    let info = fingerprint::providers().into_iter().find(|info| info.id == "prov-info").unwrap();
     assert_eq!(info.records, 0);
     assert_eq!(info.priority, PRIORITY_USER);
     assert!(info.description.is_empty());
@@ -413,11 +339,9 @@ impl CloudServer {
                             for line in lines {
                                 let lower = line.to_ascii_lowercase();
                                 if lower.starts_with("if-none-match:") {
-                                    if_none_match =
-                                        Some(line["if-none-match:".len()..].trim().to_string());
+                                    if_none_match = Some(line["if-none-match:".len()..].trim().to_string());
                                 } else if lower.starts_with("authorization:") {
-                                    authorization =
-                                        Some(line["authorization:".len()..].trim().to_string());
+                                    authorization = Some(line["authorization:".len()..].trim().to_string());
                                 } else if lower.starts_with("x-client:") {
                                     x_client = Some(line["x-client:".len()..].trim().to_string());
                                 }
@@ -434,9 +358,7 @@ impl CloudServer {
                                     payload = b"";
                                 }
                             }
-                            if payload == body.as_bytes()
-                                && if_none_match.as_deref() == Some(etag.as_str())
-                            {
+                            if payload == body.as_bytes() && if_none_match.as_deref() == Some(etag.as_str()) {
                                 conditional.fetch_add(1, Ordering::SeqCst);
                                 status = "304 Not Modified";
                                 payload = b"";
@@ -487,16 +409,12 @@ fn a_remote_provider_fetches_and_revalidates() {
     let _registry = exclusive();
     let server = CloudServer::start(&document("prov_cloud_client", "cloud"), "\"v1\"", None);
     // Impersonating a target while downloading exercises the client rebuild.
-    let provider =
-        RemoteProvider::new("prov-remote", server.url("/library")).with_profile("chrome131");
+    let provider = RemoteProvider::new("prov-remote", server.url("/library")).with_profile("chrome131");
     register_provider(provider).unwrap();
 
     let record = fingerprint::find("prov_cloud_client").expect("the cloud record");
     assert_eq!(record.family, "cloud");
-    assert_eq!(
-        fingerprint::provider_of("prov_cloud_client").unwrap().id,
-        "prov-remote"
-    );
+    assert_eq!(fingerprint::provider_of("prov_cloud_client").unwrap().id, "prov-remote");
     let profile = Profile::find("prov_cloud_client").expect("a cloud record is a profile");
     assert_eq!(profile.family(), "cloud");
     assert!(server.total.load(Ordering::SeqCst) >= 1);
@@ -509,15 +427,8 @@ fn a_remote_provider_fetches_and_revalidates() {
         refreshed.is_ok() || !refreshed.unwrap_err().contains("prov-remote"),
         "the remote provider revalidates"
     );
-    assert!(
-        server.conditional.load(Ordering::SeqCst) >= 1,
-        "{:?}",
-        server.seen
-    );
-    assert_eq!(
-        fingerprint::find("prov_cloud_client").unwrap().family,
-        "cloud"
-    );
+    assert!(server.conditional.load(Ordering::SeqCst) >= 1, "{:?}", server.seen);
+    assert_eq!(fingerprint::find("prov_cloud_client").unwrap().family, "cloud");
 
     unregister_provider("prov-remote").unwrap();
     assert!(fingerprint::find("prov_cloud_client").is_none());
@@ -526,40 +437,26 @@ fn a_remote_provider_fetches_and_revalidates() {
 #[test]
 fn a_remote_provider_sends_a_bearer_token_and_custom_headers() {
     let _registry = exclusive();
-    let server = CloudServer::start(
-        &document("prov_cloud_auth", "cloud"),
-        "\"v1\"",
-        Some("secret"),
-    );
+    let server = CloudServer::start(&document("prov_cloud_auth", "cloud"), "\"v1\"", Some("secret"));
 
     // The right token loads and the custom header is visible to the server.
     let provider = RemoteProvider::new("prov-auth-ok", server.url("/private"))
         .with_bearer_token("secret")
         .with_header("X-Client", "rust-curl-impersonate");
     register_provider(provider).unwrap();
-    assert_eq!(
-        fingerprint::find("prov_cloud_auth").unwrap().family,
-        "cloud"
-    );
+    assert_eq!(fingerprint::find("prov_cloud_auth").unwrap().family, "cloud");
     let logged = server.seen.lock().unwrap().clone();
     assert!(
-        logged
-            .iter()
-            .any(|line| line.contains("x-client=Some(\"rust-curl-impersonate\")")),
+        logged.iter().any(|line| line.contains("x-client=Some(\"rust-curl-impersonate\")")),
         "{logged:?}"
     );
     unregister_provider("prov-auth-ok").unwrap();
 
     // A wrong token fails registration and leaves nothing behind.
-    let error = register_provider(
-        RemoteProvider::new("prov-auth-bad", server.url("/private")).with_bearer_token("wrong"),
-    )
-    .unwrap_err();
+    let error = register_provider(RemoteProvider::new("prov-auth-bad", server.url("/private")).with_bearer_token("wrong")).unwrap_err();
     assert!(error.contains("401"), "{error}");
     assert!(fingerprint::find("prov_cloud_auth").is_none());
-    assert!(!fingerprint::providers()
-        .iter()
-        .any(|info| info.id == "prov-auth-bad"));
+    assert!(!fingerprint::providers().iter().any(|info| info.id == "prov-auth-bad"));
 }
 
 #[test]
@@ -610,8 +507,7 @@ fn loading_or_refreshing_a_provider_does_not_block_lookups() {
     }
 
     // Registration's load blocks; lookups must stay responsive.
-    let register =
-        std::thread::spawn(move || register_provider(FnProvider::new("prov-block", load)));
+    let register = std::thread::spawn(move || register_provider(FnProvider::new("prov-block", load)));
     {
         gate.lock().unwrap().block = true;
     }
@@ -619,18 +515,10 @@ fn loading_or_refreshing_a_provider_does_not_block_lookups() {
     started.send(()).unwrap();
     let t = std::time::Instant::now();
     assert!(fingerprint::find("go1.26").is_some());
-    assert!(fingerprint::providers()
-        .iter()
-        .any(|info| info.id == "builtin"));
-    assert!(
-        t.elapsed() < Duration::from_secs(3),
-        "lookups waited on a provider load"
-    );
+    assert!(fingerprint::providers().iter().any(|info| info.id == "builtin"));
+    assert!(t.elapsed() < Duration::from_secs(3), "lookups waited on a provider load");
     go.send(()).unwrap();
-    register
-        .join()
-        .unwrap()
-        .expect("the blocked provider registers");
+    register.join().unwrap().expect("the blocked provider registers");
     assert_eq!(fingerprint::find("prov_blocked").unwrap().family, "go");
 
     // The same holds for a refresh whose reload blocks.
@@ -639,18 +527,10 @@ fn loading_or_refreshing_a_provider_does_not_block_lookups() {
     started.send(()).unwrap();
     let t = std::time::Instant::now();
     assert!(fingerprint::find("go1.26").is_some());
-    assert!(fingerprint::providers()
-        .iter()
-        .any(|info| info.id == "builtin"));
-    assert!(
-        t.elapsed() < Duration::from_secs(3),
-        "lookups waited on a refresh load"
-    );
+    assert!(fingerprint::providers().iter().any(|info| info.id == "builtin"));
+    assert!(t.elapsed() < Duration::from_secs(3), "lookups waited on a refresh load");
     go.send(()).unwrap();
-    refresh
-        .join()
-        .unwrap()
-        .expect("refresh applies once released");
+    refresh.join().unwrap().expect("refresh applies once released");
     assert_eq!(fingerprint::find("prov_blocked").unwrap().family, "go");
     unregister_provider("prov-block").unwrap();
 
@@ -663,11 +543,7 @@ fn loading_or_refreshing_a_provider_does_not_block_lookups() {
         settings: Some("1:1".to_string()),
         ..Default::default()
     });
-    let error = register_provider(JsonProvider::new(
-        "prov-broken",
-        serde_json::to_string(&broken).unwrap(),
-    ))
-    .unwrap_err();
+    let error = register_provider(JsonProvider::new("prov-broken", serde_json::to_string(&broken).unwrap())).unwrap_err();
     assert!(error.contains("cipher"), "{error}");
     assert!(fingerprint::find("prov_broken").is_none());
 }
@@ -681,8 +557,7 @@ fn a_provider_record_can_express_a_complete_browser_profile() {
     let mut full = record("prov_full_chrome", "chrome");
     // BoringSSL needs at least one TLS 1.2 suite, so the list is not TLS 1.3
     // only.
-    full.tls.ciphers =
-        Some("TLS_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".to_string());
+    full.tls.ciphers = Some("TLS_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".to_string());
     full.tls.alpn = Some(vec!["h2".to_string(), "http/1.1".to_string()]);
     // The QUIC handshake reuses the TLS key shares when the `http3` block does
     // not name its own.
@@ -697,11 +572,7 @@ fn a_provider_record_can_express_a_complete_browser_profile() {
         grease: Some(true),
         ..Default::default()
     });
-    register_provider(JsonProvider::new(
-        "prov-full",
-        serde_json::to_string(&full).unwrap(),
-    ))
-    .unwrap();
+    register_provider(JsonProvider::new("prov-full", serde_json::to_string(&full).unwrap())).unwrap();
 
     let profile = Profile::find("prov_full_chrome").expect("the provider record");
     assert_eq!(profile.form_boundary(), Some(FormBoundary::Firefox));
@@ -712,10 +583,7 @@ fn a_provider_record_can_express_a_complete_browser_profile() {
     let http3 = prepared.http3().expect("the record carries HTTP/3");
     // The HTTP/3 cipher list falls back to the record's TLS ciphers.
     assert_eq!(http3.ciphers, full.tls.ciphers.as_deref().unwrap());
-    assert!(http3
-        .settings
-        .iter()
-        .any(|setting| matches!(setting, H3Setting::Grease)));
+    assert!(http3.settings.iter().any(|setting| matches!(setting, H3Setting::Grease)));
     assert_eq!(http3.initial_packet_number, Some(1));
     assert_eq!(prepared.http3_pseudo_order(), Some("m,a,s,p"));
     // The QUIC ClientHello must carry a key share: the `http3` block leaves it
@@ -738,49 +606,26 @@ fn a_provider_record_can_override_a_builtin_preset() {
     // record that reuses a preset name replaces the preset's wire settings,
     // HTTP/3 inputs and request behavior, without editing the generated table.
     let before = Profile::find("chrome150").unwrap();
-    assert!(before
-        .emulation()
-        .tls_options
-        .unwrap()
-        .permute_extensions
-        .unwrap());
+    assert!(before.emulation().tls_options.unwrap().permute_extensions.unwrap());
 
     let mut patched = record("chrome150", "chrome");
     patched.tls.alpn = Some(vec!["h2".to_string(), "http/1.1".to_string()]);
-    patched.tls.ciphers =
-        Some("TLS_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".to_string());
+    patched.tls.ciphers = Some("TLS_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".to_string());
     patched.form_boundary = Some("firefox".to_string());
-    register_provider(JsonProvider::new(
-        "prov-preset",
-        serde_json::to_string(&patched).unwrap(),
-    ))
-    .unwrap();
+    register_provider(JsonProvider::new("prov-preset", serde_json::to_string(&patched).unwrap())).unwrap();
 
     // The preset name now resolves to the provider record's wire settings.
     let after = Profile::find("chrome150").unwrap();
     assert_eq!(
-        after
-            .emulation()
-            .tls_options
-            .unwrap()
-            .cipher_list
-            .as_deref(),
+        after.emulation().tls_options.unwrap().cipher_list.as_deref(),
         Some("TLS_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256")
     );
     let client = Client::new(after).unwrap();
-    assert_eq!(
-        client.prepared().form_boundary(),
-        Some(FormBoundary::Firefox)
-    );
+    assert_eq!(client.prepared().form_boundary(), Some(FormBoundary::Firefox));
 
     unregister_provider("prov-preset").unwrap();
     let restored = Profile::find("chrome150").unwrap();
-    assert!(restored
-        .emulation()
-        .tls_options
-        .unwrap()
-        .permute_extensions
-        .unwrap());
+    assert!(restored.emulation().tls_options.unwrap().permute_extensions.unwrap());
 }
 
 /// A record whose cipher list BoringSSL does not accept must fail when it is
@@ -791,11 +636,7 @@ fn a_record_with_a_unknown_cipher_is_rejected_at_registration() {
     let _registry = exclusive();
     let mut bad = record("prov_bad_cipher", "broken");
     bad.tls.ciphers = Some("NOT_A_CIPHER".to_string());
-    let error = register_provider(JsonProvider::new(
-        "prov-bad-cipher",
-        serde_json::to_string(&bad).unwrap(),
-    ))
-    .unwrap_err();
+    let error = register_provider(JsonProvider::new("prov-bad-cipher", serde_json::to_string(&bad).unwrap())).unwrap_err();
     assert!(error.contains("NO_CIPHER_MATCH"), "{error}");
     assert!(fingerprint::find("prov_bad_cipher").is_none());
 }

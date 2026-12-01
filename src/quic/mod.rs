@@ -12,8 +12,8 @@ mod params;
 pub mod spec;
 
 pub use crypto::{
-    client_hello_extensions_from, client_transport_parameter_from, initial_source_connection_id,
-    initial_source_connection_id_from, open_client_datagram, open_client_initial, OpenedInitial,
+    client_hello_extensions_from, client_transport_parameter_from, initial_source_connection_id, initial_source_connection_id_from,
+    open_client_datagram, open_client_initial, OpenedInitial,
 };
 pub use params::Rng;
 
@@ -29,3 +29,6 @@ pub(crate) fn resolve_initial_packet_number(preset: Option<i64>) -> Result<Optio
     let mut rng = params::SystemRng;
     Ok(Some(params::initial_packet_number(value, &mut rng)))
 }
+
+#[cfg(test)]
+pub(crate) mod testserver;

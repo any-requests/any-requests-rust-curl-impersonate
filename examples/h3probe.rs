@@ -20,22 +20,12 @@ async fn main() {
     let path = args.next().unwrap_or_else(|| "/".to_string());
     let profile = Profile::find(&target).unwrap_or_else(|| panic!("{target} is not a known profile"));
     let client = Client::new(profile).unwrap_or_else(|error| panic!("{target}: {error}"));
-    let endpoint: H3Endpoint = client
-        .http3_endpoint()
-        .unwrap_or_else(|error| panic!("{target} has no HTTP/3 profile: {error}"));
+    let endpoint: H3Endpoint = client.http3_endpoint().unwrap_or_else(|error| panic!("{target} has no HTTP/3 profile: {error}"));
 
-    let addr = (host.as_str(), 443)
-        .to_socket_addrs()
-        .expect("resolve")
-        .find(|addr| addr.is_ipv4())
-        .expect("ipv4");
+    let addr = (host.as_str(), 443).to_socket_addrs().expect("resolve").find(|addr| addr.is_ipv4()).expect("ipv4");
     println!("connecting to {addr} as {target}");
 
-    let outcome = tokio::time::timeout(
-        std::time::Duration::from_secs(8),
-        endpoint.get(addr, &host, &path),
-    )
-    .await;
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(8), endpoint.get(addr, &host, &path)).await;
     match outcome {
         Err(_) => {
             eprintln!("timed out after 8s with no response");

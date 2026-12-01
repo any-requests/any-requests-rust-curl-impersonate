@@ -16,36 +16,11 @@ fn main() {
 
     let tls = custom.prepared().cipher_list().expect("cipher");
     let tls_chrome = chrome.prepared().cipher_list().expect("chrome cipher");
-    let http2 = custom
-        .prepared()
-        .emulation()
-        .http2_options
-        .as_ref()
-        .expect("http2")
-        .header_table_size
-        .expect("header table");
-    let http2_chrome = chrome
-        .prepared()
-        .emulation()
-        .http2_options
-        .as_ref()
-        .expect("chrome http2")
-        .header_table_size
-        .expect("chrome header table");
-    let header = format!(
-        "x-lab-future:{}",
-        custom
-            .prepared()
-            .extra_header("x-lab-future")
-            .expect("header")
-    );
-    let header_chrome = format!(
-        "user-agent:{}",
-        chrome
-            .prepared()
-            .extra_header("user-agent")
-            .expect("user-agent")
-    );
+    let http2 = custom.prepared().emulation().http2_options.as_ref().expect("http2").header_table_size.expect("header table");
+    let http2_chrome =
+        chrome.prepared().emulation().http2_options.as_ref().expect("chrome http2").header_table_size.expect("chrome header table");
+    let header = format!("x-lab-future:{}", custom.prepared().extra_header("x-lab-future").expect("header"));
+    let header_chrome = format!("user-agent:{}", chrome.prepared().extra_header("user-agent").expect("user-agent"));
 
     println!("tls_cipher={tls}");
     println!("tls_cipher_chrome150={tls_chrome}");

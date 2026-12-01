@@ -16,16 +16,11 @@ async fn main() {
     let endpoint = H3Endpoint::bind(&profile).unwrap();
 
     let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
-    sink.set_read_timeout(Some(std::time::Duration::from_secs(3)))
-        .unwrap();
+    sink.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
     let addr = sink.local_addr().unwrap();
 
     let handle = tokio::spawn(async move {
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            endpoint.get(addr, "localhost", "/"),
-        )
-        .await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), endpoint.get(addr, "localhost", "/")).await;
     });
 
     let mut buf = [0u8; 4096];
@@ -51,18 +46,10 @@ fn dump_request_frame() {
             };
             h.push((n.to_string(), v.to_string()));
         }
-        h.extend(
-            profile
-                .headers
-                .iter()
-                .map(|(n, v)| (n.to_string(), v.to_string())),
-        );
+        h.extend(profile.headers.iter().map(|(n, v)| (n.to_string(), v.to_string())));
         h
     };
-    let refs: Vec<(&str, &str)> = owned
-        .iter()
-        .map(|(n, v)| (n.as_str(), v.as_str()))
-        .collect();
+    let refs: Vec<(&str, &str)> = owned.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
     let frame = h3::headers_frame(&refs);
     println!(
         "frame {} bytes: {}",

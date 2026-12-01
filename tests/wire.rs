@@ -10,8 +10,7 @@ use std::time::Duration;
 use rust_curl_impersonate::profile::{self, http3};
 use rust_curl_impersonate::quic::endpoint::H3Endpoint;
 use rust_curl_impersonate::quic::{
-    client_hello_extensions_from, client_transport_parameter_from,
-    initial_source_connection_id_from, open_client_datagram, OpenedInitial,
+    client_hello_extensions_from, client_transport_parameter_from, initial_source_connection_id_from, open_client_datagram, OpenedInitial,
 };
 use rust_curl_impersonate::{Client, Method, Profile};
 use wreq::header;
@@ -25,34 +24,13 @@ fn client(target: &str) -> Client {
 async fn chrome150_keeps_tls_and_leaves_http2_pseudo_order_unset() {
     let client = client("chrome150");
     let profile = Profile::find("chrome150").unwrap();
-    let preset_ciphers = profile
-        .emulation()
-        .tls_options
-        .unwrap()
-        .cipher_list
-        .unwrap();
+    let preset_ciphers = profile.emulation().tls_options.unwrap().cipher_list.unwrap();
 
-    assert_eq!(
-        client.prepared().cipher_list(),
-        Some(preset_ciphers.as_ref())
-    );
-    assert!(client
-        .prepared()
-        .cipher_list()
-        .unwrap()
-        .contains("TLS_AES_128_GCM_SHA256"));
+    assert_eq!(client.prepared().cipher_list(), Some(preset_ciphers.as_ref()));
+    assert!(client.prepared().cipher_list().unwrap().contains("TLS_AES_128_GCM_SHA256"));
     assert!(client.prepared().pseudo_order().is_none());
     assert!(client.prepared().deviation().unwrap().contains("mldsa44"));
-    assert!(!client
-        .prepared()
-        .emulation()
-        .tls_options
-        .as_ref()
-        .unwrap()
-        .sigalgs_list
-        .as_deref()
-        .unwrap()
-        .contains("mldsa"));
+    assert!(!client.prepared().emulation().tls_options.as_ref().unwrap().sigalgs_list.as_deref().unwrap().contains("mldsa"));
 
     let preset = http3("chrome150").unwrap();
     assert_eq!(client.prepared().http3(), Some(&preset));
@@ -63,34 +41,20 @@ async fn chrome150_keeps_tls_and_leaves_http2_pseudo_order_unset() {
     assert_eq!(endpoint.initial_packet_number(), Some(1));
     assert_eq!(endpoint.connection_id_lengths(), (8, 0));
     assert_eq!(endpoint.profile().settings, preset.settings);
-    assert_eq!(
-        endpoint.profile().transport_parameters,
-        preset.transport_parameters
-    );
+    assert_eq!(endpoint.profile().transport_parameters, preset.transport_parameters);
 
     let bound = H3Endpoint::bind(&preset).unwrap();
     assert_eq!(bound.initial_packet_number(), Some(1));
     assert_eq!(bound.profile().settings, preset.settings);
 
-    let request = client
-        .request_cookies(Method::GET, "https://example.com", "a=1; b=2")
-        .build()
-        .unwrap();
-    let cookies: Vec<_> = request
-        .headers()
-        .get_all(header::COOKIE)
-        .iter()
-        .map(|value| value.to_str().unwrap().to_string())
-        .collect();
+    let request = client.request_cookies(Method::GET, "https://example.com", "a=1; b=2").build().unwrap();
+    let cookies: Vec<_> = request.headers().get_all(header::COOKIE).iter().map(|value| value.to_str().unwrap().to_string()).collect();
     assert_eq!(cookies, ["a=1", "b=2"]);
 
     let boundary = client.multipart().unwrap().boundary().to_string();
     assert!(boundary.starts_with("------WebKitFormBoundary"));
     assert_eq!(boundary.len(), "------WebKitFormBoundary".len() + 16);
-    assert!(boundary
-        .chars()
-        .skip("------WebKitFormBoundary".len())
-        .all(|c| c.is_ascii_alphanumeric()));
+    assert!(boundary.chars().skip("------WebKitFormBoundary".len()).all(|c| c.is_ascii_alphanumeric()));
 
     assert_eq!(
         client.websocket_deflate("wss://example.com").extensions(),
@@ -121,21 +85,10 @@ fn firefox133_splits_cookies_and_uses_its_pseudo_order() {
     let boundary = client.multipart().unwrap().boundary().to_string();
     assert!(boundary.starts_with("------geckoformboundary"));
     assert_eq!(boundary.len(), "------geckoformboundary".len() + 32);
-    assert!(boundary
-        .chars()
-        .skip("------geckoformboundary".len())
-        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    assert!(boundary.chars().skip("------geckoformboundary".len()).all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
 
-    let request = client
-        .request_cookies(Method::GET, "https://example.com", "a=1; b=2")
-        .build()
-        .unwrap();
-    let cookies: Vec<_> = request
-        .headers()
-        .get_all(header::COOKIE)
-        .iter()
-        .map(|value| value.to_str().unwrap().to_string())
-        .collect();
+    let request = client.request_cookies(Method::GET, "https://example.com", "a=1; b=2").build().unwrap();
+    let cookies: Vec<_> = request.headers().get_all(header::COOKIE).iter().map(|value| value.to_str().unwrap().to_string()).collect();
     assert_eq!(cookies, ["a=1", "b=2"]);
 }
 
@@ -175,12 +128,7 @@ async fn firefox147_initial_packet_number_stays_inside_neqo_range() {
 #[test]
 fn override_keeps_the_preset_and_applies_the_caller_changes() {
     let profile = Profile::find("chrome150").unwrap();
-    let cipher_list = profile
-        .emulation()
-        .tls_options
-        .unwrap()
-        .cipher_list
-        .unwrap();
+    let cipher_list = profile.emulation().tls_options.unwrap().cipher_list.unwrap();
     let client = Client::builder(profile)
         .header("X-Lab", "1")
         .http2_initial_window_size(123_456)
@@ -195,13 +143,7 @@ fn override_keeps_the_preset_and_applies_the_caller_changes() {
     assert_eq!(client.prepared().base(), "chrome150");
     assert_eq!(client.prepared().cipher_list(), Some(cipher_list.as_ref()));
     assert_eq!(
-        client
-            .prepared()
-            .emulation()
-            .http2_options
-            .as_ref()
-            .unwrap()
-            .header_table_size,
+        client.prepared().emulation().http2_options.as_ref().unwrap().header_table_size,
         Some(65536)
     );
     assert_eq!(client.prepared().http2_initial_window_size(), Some(123_456));
@@ -227,48 +169,31 @@ async fn http3_socks5_uses_udp_associate() {
     tokio::spawn(async move {
         let (mut sock, _) = tcp.accept().await.unwrap();
         let mut greeting = [0u8; 3];
-        tokio::io::AsyncReadExt::read_exact(&mut sock, &mut greeting)
-            .await
-            .unwrap();
+        tokio::io::AsyncReadExt::read_exact(&mut sock, &mut greeting).await.unwrap();
         assert_eq!(greeting, [0x05, 0x01, 0x00]);
-        tokio::io::AsyncWriteExt::write_all(&mut sock, &[0x05, 0x00])
-            .await
-            .unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut sock, &[0x05, 0x00]).await.unwrap();
         let mut request = [0u8; 10];
-        tokio::io::AsyncReadExt::read_exact(&mut sock, &mut request)
-            .await
-            .unwrap();
+        tokio::io::AsyncReadExt::read_exact(&mut sock, &mut request).await.unwrap();
         let _ = seen_tx.send(request);
         let ip = match relay_addr.ip() {
             std::net::IpAddr::V4(ip) => ip.octets(),
             std::net::IpAddr::V6(_) => panic!("relay is ipv4"),
         };
         let port = relay_addr.port().to_be_bytes();
-        let reply = [
-            0x05, 0x00, 0x00, 0x01, ip[0], ip[1], ip[2], ip[3], port[0], port[1],
-        ];
-        tokio::io::AsyncWriteExt::write_all(&mut sock, &reply)
-            .await
-            .unwrap();
+        let reply = [0x05, 0x00, 0x00, 0x01, ip[0], ip[1], ip[2], ip[3], port[0], port[1]];
+        tokio::io::AsyncWriteExt::write_all(&mut sock, &reply).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
     });
 
     let profile = Profile::find("chrome150").unwrap();
-    let client = Client::builder(profile)
-        .proxy_url(&format!("socks5://127.0.0.1:{tcp_port}"))
-        .unwrap()
-        .build()
-        .unwrap();
+    let client = Client::builder(profile).proxy_url(&format!("socks5://127.0.0.1:{tcp_port}")).unwrap().build().unwrap();
     assert!(client.prepared().uses_udp_associate());
     assert_eq!(client.prepared().udp_associate_request().unwrap()[1], 0x03);
 
     let dest: SocketAddr = "1.2.3.4:443".parse().unwrap();
     let request = tokio::spawn(async move { client.http3_get(dest, "example.com", "/").await });
 
-    let command = tokio::time::timeout(std::time::Duration::from_secs(5), seen_rx)
-        .await
-        .expect("socks handshake")
-        .unwrap();
+    let command = tokio::time::timeout(std::time::Duration::from_secs(5), seen_rx).await.expect("socks handshake").unwrap();
     assert_eq!(command[0], 0x05);
     assert_eq!(command[1], 0x03);
 
@@ -290,11 +215,7 @@ async fn http3_socks5_uses_udp_associate() {
 /// First Initial from the client's real QUIC path, plus every coalesced Initial
 /// needed to finish the ClientHello.
 async fn capture_initial_flight(client: &Client) -> Vec<OpenedInitial> {
-    let endpoint = Arc::new(
-        client
-            .http3_endpoint()
-            .expect("preset has an http3 endpoint"),
-    );
+    let endpoint = Arc::new(client.http3_endpoint().expect("preset has an http3 endpoint"));
     capture_bound(endpoint).await
 }
 
@@ -304,11 +225,7 @@ async fn capture_bound(endpoint: Arc<H3Endpoint>) -> Vec<OpenedInitial> {
     let sending = {
         let endpoint = Arc::clone(&endpoint);
         tokio::spawn(async move {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(3),
-                endpoint.get(addr, "example.com", "/"),
-            )
-            .await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), endpoint.get(addr, "example.com", "/")).await;
         })
     };
 
@@ -325,16 +242,10 @@ async fn capture_bound(endpoint: Arc<H3Endpoint>) -> Vec<OpenedInitial> {
         buf.truncate(size);
         let packets = open_client_datagram(&buf).unwrap_or_else(|error| {
             let head = buf.len().min(48);
-            panic!(
-                "open initial: {error}; len {size}; head {:02x?}",
-                &buf[..head]
-            );
+            panic!("open initial: {error}; len {size}; head {:02x?}", &buf[..head]);
         });
         opened.extend(packets);
-        let payloads: Vec<&[u8]> = opened
-            .iter()
-            .map(|packet| packet.payload.as_slice())
-            .collect();
+        let payloads: Vec<&[u8]> = opened.iter().map(|packet| packet.payload.as_slice()).collect();
         match initial_source_connection_id_from(payloads) {
             Ok(_) => {
                 sending.abort();
@@ -347,24 +258,15 @@ async fn capture_bound(endpoint: Arc<H3Endpoint>) -> Vec<OpenedInitial> {
         }
     }
     sending.abort();
-    panic!(
-        "client hello not in the captured initials ({last_error}); packets {}",
-        opened.len()
-    );
+    panic!("client hello not in the captured initials ({last_error}); packets {}", opened.len());
 }
 
 fn source_connection_id(packets: &[OpenedInitial]) -> Vec<u8> {
-    let payloads: Vec<&[u8]> = packets
-        .iter()
-        .map(|packet| packet.payload.as_slice())
-        .collect();
+    let payloads: Vec<&[u8]> = packets.iter().map(|packet| packet.payload.as_slice()).collect();
     initial_source_connection_id_from(payloads).unwrap_or_else(|error| {
         panic!(
             "transport parameter 0x0f: {error}; packet numbers {:?}",
-            packets
-                .iter()
-                .map(|packet| packet.packet_number)
-                .collect::<Vec<_>>()
+            packets.iter().map(|packet| packet.packet_number).collect::<Vec<_>>()
         )
     })
 }
@@ -376,11 +278,7 @@ async fn chrome150_initial_carries_packet_number_one() {
     assert_eq!(expected, 1);
     let packets = capture_initial_flight(&client).await;
     let first = &packets[0];
-    assert!(
-        first.packet_len >= 1200,
-        "initial is {} bytes",
-        first.packet_len
-    );
+    assert!(first.packet_len >= 1200, "initial is {} bytes", first.packet_len);
     let param = source_connection_id(&packets);
     assert_eq!(first.packet_number, u64::from(expected));
     assert_eq!(first.src_cid, param);
@@ -398,11 +296,7 @@ async fn firefox147_initial_scid_matches_parameter_0x0f() {
     assert!((1..=1024).contains(&expected));
     let packets = capture_initial_flight(&client).await;
     let first = &packets[0];
-    assert!(
-        first.packet_len >= 1200,
-        "initial is {} bytes",
-        first.packet_len
-    );
+    assert!(first.packet_len >= 1200, "initial is {} bytes", first.packet_len);
     assert_eq!(
         first.packet_number,
         u64::from(expected),
@@ -422,10 +316,7 @@ async fn firefox147_initial_scid_matches_parameter_0x0f() {
 /// The advertised `active_connection_id_limit` on the wire, or `None` when the
 /// preset does not send it.
 fn advertised_cid_limit(packets: &[OpenedInitial]) -> Option<u64> {
-    let payloads: Vec<&[u8]> = packets
-        .iter()
-        .map(|packet| packet.payload.as_slice())
-        .collect();
+    let payloads: Vec<&[u8]> = packets.iter().map(|packet| packet.payload.as_slice()).collect();
     let value = client_transport_parameter_from(payloads, 0x0e).ok()?;
     let mut number = (value[0] & 0x3f) as u64;
     for byte in &value[1..] {
@@ -445,10 +336,7 @@ async fn chrome160_quic_client_hello_carries_key_share_alps_and_grease() {
     // silently lost those fields fails here even if `quic_tls()` looks right.
     let client = client("chrome160");
     let packets = capture_initial_flight(&client).await;
-    let payloads: Vec<&[u8]> = packets
-        .iter()
-        .map(|packet| packet.payload.as_slice())
-        .collect();
+    let payloads: Vec<&[u8]> = packets.iter().map(|packet| packet.payload.as_slice()).collect();
     let extensions = client_hello_extensions_from(payloads).expect("client hello");
     let kinds: Vec<u16> = extensions.iter().map(|(kind, _)| *kind).collect();
 
@@ -456,11 +344,7 @@ async fn chrome160_quic_client_hello_carries_key_share_alps_and_grease() {
     assert!(kinds.contains(&17613), "no ALPS extension: {kinds:?}");
     // Chrome 156+ sends draft-ietf-tls-trust-anchors here too; the QUIC
     // ClientHello must not drop the record's extension 51764.
-    let anchors = extensions
-        .iter()
-        .find(|(kind, _)| *kind == 51764)
-        .map(|(_, data)| data.clone())
-        .expect("trust anchors extension 51764");
+    let anchors = extensions.iter().find(|(kind, _)| *kind == 51764).map(|(_, data)| data.clone()).expect("trust anchors extension 51764");
     assert_eq!(
         u16::from_be_bytes([anchors[0], anchors[1]]) as usize,
         anchors.len() - 2,
@@ -476,11 +360,7 @@ async fn chrome160_quic_client_hello_carries_key_share_alps_and_grease() {
     assert!(kinds.contains(&43), "no supported_versions: {kinds:?}");
     // The transport-parameters extension must carry the preset's QUIC
     // parameters, not an empty body.
-    let params = extensions
-        .iter()
-        .find(|(kind, _)| *kind == 0x39)
-        .map(|(_, data)| data)
-        .expect("quic transport parameters extension");
+    let params = extensions.iter().find(|(kind, _)| *kind == 0x39).map(|(_, data)| data).expect("quic transport parameters extension");
     assert!(!params.is_empty(), "empty QUIC transport parameters");
     eprintln!("chrome160 QUIC ClientHello extensions: {kinds:?}");
 }
@@ -524,37 +404,20 @@ async fn firefox147_second_connection_stamps_its_own_source_connection_id() {
 fn websocket_deflate_offers_permessage_deflate() {
     let client = client("chrome150");
     let upgrade = client.websocket_deflate("wss://example.com");
-    assert_eq!(
-        upgrade.extensions(),
-        "permessage-deflate; client_max_window_bits"
-    );
+    assert_eq!(upgrade.extensions(), "permessage-deflate; client_max_window_bits");
 }
 
 #[test]
 fn preset_form_boundary_matches_webkit_or_firefox() {
-    let chrome = client("chrome150")
-        .multipart()
-        .unwrap()
-        .boundary()
-        .to_string();
+    let chrome = client("chrome150").multipart().unwrap().boundary().to_string();
     assert!(chrome.starts_with("------WebKitFormBoundary"));
     assert_eq!(chrome.len(), "------WebKitFormBoundary".len() + 16);
-    assert!(chrome
-        .chars()
-        .skip("------WebKitFormBoundary".len())
-        .all(|c| c.is_ascii_alphanumeric()));
+    assert!(chrome.chars().skip("------WebKitFormBoundary".len()).all(|c| c.is_ascii_alphanumeric()));
 
-    let firefox = client("firefox133")
-        .multipart()
-        .unwrap()
-        .boundary()
-        .to_string();
+    let firefox = client("firefox133").multipart().unwrap().boundary().to_string();
     assert!(firefox.starts_with("------geckoformboundary"));
     assert_eq!(firefox.len(), "------geckoformboundary".len() + 32);
-    assert!(firefox
-        .chars()
-        .skip("------geckoformboundary".len())
-        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    assert!(firefox.chars().skip("------geckoformboundary".len()).all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
 
     assert!(client("okhttp4_android").multipart().is_none());
 }
@@ -562,10 +425,7 @@ fn preset_form_boundary_matches_webkit_or_firefox() {
 #[tokio::test]
 async fn chrome150_override_packet_number_is_on_the_wire() {
     let profile = Profile::find("chrome150").unwrap();
-    let client = Client::builder(profile)
-        .initial_packet_number(7)
-        .build()
-        .unwrap();
+    let client = Client::builder(profile).initial_packet_number(7).build().unwrap();
     assert_eq!(client.prepared().initial_packet_number(), Some(7));
     let packets = capture_initial_flight(&client).await;
     assert_eq!(packets[0].packet_number, 7);
@@ -578,28 +438,17 @@ fn chrome150_names_the_mldsa_deviation_and_drops_those_algorithms() {
     assert_eq!(client.prepared().deviation(), Some(note));
     for name in ["mldsa44", "mldsa65", "mldsa87"] {
         assert!(note.contains(name), "{note}");
-        assert!(!client
-            .prepared()
-            .emulation()
-            .tls_options
-            .as_ref()
-            .unwrap()
-            .sigalgs_list
-            .as_deref()
-            .unwrap()
-            .contains(name));
+        assert!(!client.prepared().emulation().tls_options.as_ref().unwrap().sigalgs_list.as_deref().unwrap().contains(name));
     }
 }
 
 /// Whether the linked BoringSSL accepts ML-DSA codepoints, which chrome160
 /// carries. Stock BoringSSL rejects them.
 fn patched_mldsa() -> bool {
-    rust_curl_impersonate::Client::builder(
-        rust_curl_impersonate::Profile::find("chrome150").unwrap(),
-    )
-    .sigalgs("mldsa44:ecdsa_secp256r1_sha256")
-    .build()
-    .is_ok()
+    rust_curl_impersonate::Client::builder(rust_curl_impersonate::Profile::find("chrome150").unwrap())
+        .sigalgs("mldsa44:ecdsa_secp256r1_sha256")
+        .build()
+        .is_ok()
 }
 
 /// Read one TLS record off a local socket: the record body (a handshake
@@ -610,24 +459,16 @@ async fn read_client_hello_record(client: &Client) -> Vec<u8> {
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut head = [0u8; 5];
-        tokio::io::AsyncReadExt::read_exact(&mut socket, &mut head)
-            .await
-            .unwrap();
+        tokio::io::AsyncReadExt::read_exact(&mut socket, &mut head).await.unwrap();
         assert_eq!(head[0], 0x16, "not a handshake record: {:02x?}", head);
         let length = u16::from_be_bytes([head[3], head[4]]) as usize;
         let mut body = vec![0u8; length];
-        tokio::io::AsyncReadExt::read_exact(&mut socket, &mut body)
-            .await
-            .unwrap();
+        tokio::io::AsyncReadExt::read_exact(&mut socket, &mut body).await.unwrap();
         body
     });
 
     let url = format!("https://localhost:{port}/");
-    let _ = tokio::time::timeout(
-        Duration::from_secs(3),
-        client.get(&url).send(),
-    )
-    .await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), client.get(&url).send()).await;
 
     server.await.unwrap()
 }
@@ -646,8 +487,7 @@ struct ClientHello {
 fn parse_client_hello(record: &[u8]) -> ClientHello {
     // Record body begins with the handshake header: type and 3-byte length.
     assert_eq!(record[0], 1, "not a ClientHello: {:02x?}", &record[..8]);
-    let length = (record[1] as usize) << 16 | (record[2] as usize) << 8
-        | record[3] as usize;
+    let length = (record[1] as usize) << 16 | (record[2] as usize) << 8 | record[3] as usize;
     let hello = &record[4..];
     let mut pos = 2 + 32;
     pos += 1 + hello[pos] as usize; // session id
@@ -703,10 +543,7 @@ async fn ios_11_and_12_carry_the_deprecated_npn_extension() {
     for target in ["utls_ios11", "utls_ios12"] {
         let client = client(target);
         let ids = read_client_hello_extension_ids(&client).await;
-        assert!(
-            ids.contains(&13172),
-            "{target} did not offer NPN: {ids:?}"
-        );
+        assert!(ids.contains(&13172), "{target} did not offer NPN: {ids:?}");
     }
     // A TLS 1.3 preset must not gain NPN as a side effect.
     let ids = read_client_hello_extension_ids(&client("ios_safari26")).await;
@@ -720,19 +557,13 @@ fn a_captured_settings_order_is_not_padded_with_default_ids() {
     // Akamai fingerprint never matched. The record's order is now sent
     // verbatim.
     let swiftnio = client("swiftnio_ssl");
-    let order = swiftnio
-        .prepared()
-        .http2_settings_order()
-        .expect("the record names a SETTINGS order");
+    let order = swiftnio.prepared().http2_settings_order().expect("the record names a SETTINGS order");
     let sent: Vec<u16> = order.iter().map(|id| u16::from(*id)).collect();
     assert_eq!(sent, vec![3, 6], "unexpected SETTINGS order: {sent:?}");
 
     // A record that does name `4` keeps it, so the fix is not a blanket drop.
     let safari = client("ios_safari26");
-    let order = safari
-        .prepared()
-        .http2_settings_order()
-        .expect("ios_safari26 names a SETTINGS order");
+    let order = safari.prepared().http2_settings_order().expect("ios_safari26 names a SETTINGS order");
     let sent: Vec<u16> = order.iter().map(|id| u16::from(*id)).collect();
     assert!(sent.contains(&4), "{sent:?}");
 }
@@ -749,11 +580,7 @@ async fn padding_is_a_size_rule_not_a_stored_length() {
         let hello = read_client_hello(&client(name)).await;
         assert_eq!(hello.length, 508, "{name}: handshake {}", hello.length);
         assert!(hello.ciphers.contains(&0x1301), "{name}: no TLS 1.3 cipher");
-        assert!(
-            hello.extensions.contains(&21),
-            "{name} did not pad: {:?}",
-            hello.extensions
-        );
+        assert!(hello.extensions.contains(&21), "{name} did not pad: {:?}", hello.extensions);
     }
 }
 
@@ -763,11 +590,7 @@ async fn a_hello_below_the_padding_floor_is_left_alone() {
     // bytes, and the record says `omit`; the transport must not pad it either.
     let hello = read_client_hello(&client("dotnet8_http1")).await;
     assert!(hello.length < 256, "handshake {}", hello.length);
-    assert!(
-        !hello.extensions.contains(&21),
-        "dotnet8_http1 was padded: {:?}",
-        hello.extensions
-    );
+    assert!(!hello.extensions.contains(&21), "dotnet8_http1 was padded: {:?}", hello.extensions);
 }
 
 #[tokio::test]
@@ -791,29 +614,15 @@ fn is_grease(value: u16) -> bool {
 /// cipher ids; c hashes the sorted extension ids (SNI and ALPN excluded)
 /// followed by the signature algorithms in wire order.
 fn ja4_b_c(hello: &ClientHello) -> (String, String) {
-    let mut ciphers: Vec<String> = hello
-        .ciphers
-        .iter()
-        .filter(|id| !is_grease(**id))
-        .map(|id| format!("{id:04x}"))
-        .collect();
+    let mut ciphers: Vec<String> = hello.ciphers.iter().filter(|id| !is_grease(**id)).map(|id| format!("{id:04x}")).collect();
     ciphers.sort();
     let b = sha256_prefix(&ciphers.join(","));
 
-    let mut extensions: Vec<String> = hello
-        .extensions
-        .iter()
-        .filter(|id| !is_grease(**id) && **id != 0 && **id != 16)
-        .map(|id| format!("{id:04x}"))
-        .collect();
+    let mut extensions: Vec<String> =
+        hello.extensions.iter().filter(|id| !is_grease(**id) && **id != 0 && **id != 16).map(|id| format!("{id:04x}")).collect();
     extensions.sort();
     let mut text = extensions.join(",");
-    let sigalgs: Vec<String> = hello
-        .sigalgs
-        .iter()
-        .filter(|id| !is_grease(**id))
-        .map(|id| format!("{id:04x}"))
-        .collect();
+    let sigalgs: Vec<String> = hello.sigalgs.iter().filter(|id| !is_grease(**id)).map(|id| format!("{id:04x}")).collect();
     if !sigalgs.is_empty() {
         text.push('_');
         text.push_str(&sigalgs.join(","));
@@ -822,16 +631,9 @@ fn ja4_b_c(hello: &ClientHello) -> (String, String) {
 }
 
 fn sha256_prefix(text: &str) -> String {
-    let mut hasher =
-        btls::hash::Hasher::new(btls::hash::MessageDigest::sha256()).expect("sha256");
+    let mut hasher = btls::hash::Hasher::new(btls::hash::MessageDigest::sha256()).expect("sha256");
     hasher.update(text.as_bytes()).expect("update");
-    hasher
-        .finish()
-        .expect("finish")
-        .iter()
-        .take(6)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hasher.finish().expect("finish").iter().take(6).map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[tokio::test]
@@ -859,11 +661,7 @@ async fn android_records_reproduce_the_phone_captures() {
     ] {
         let hello = read_client_hello(&client(name)).await;
         let (b, c) = ja4_b_c(&hello);
-        assert_eq!(
-            (b.as_str(), c.as_str()),
-            expected,
-            "{name} no longer speaks what the device sent"
-        );
+        assert_eq!((b.as_str(), c.as_str()), expected, "{name} no longer speaks what the device sent");
     }
 }
 
@@ -913,12 +711,7 @@ async fn okhttp3_12_is_the_same_client_with_or_without_padding() {
     let padded = ClientHello {
         length: hello.length,
         ciphers: hello.ciphers.clone(),
-        extensions: hello
-            .extensions
-            .iter()
-            .copied()
-            .chain(std::iter::once(21))
-            .collect(),
+        extensions: hello.extensions.iter().copied().chain(std::iter::once(21)).collect(),
         sigalgs: hello.sigalgs.clone(),
     };
     let (b, c) = ja4_b_c(&padded);
@@ -940,12 +733,7 @@ async fn cronet119_is_the_same_client_with_or_without_padding() {
     let unpadded = ClientHello {
         length: hello.length,
         ciphers: hello.ciphers.clone(),
-        extensions: hello
-            .extensions
-            .iter()
-            .copied()
-            .filter(|id| *id != 21)
-            .collect(),
+        extensions: hello.extensions.iter().copied().filter(|id| *id != 21).collect(),
         sigalgs: hello.sigalgs.clone(),
     };
     let (b, c) = ja4_b_c(&unpadded);
@@ -973,12 +761,7 @@ async fn android_webview125_matches_the_phone_with_or_without_padding() {
     let unpadded = ClientHello {
         length: hello.length,
         ciphers: hello.ciphers.clone(),
-        extensions: hello
-            .extensions
-            .iter()
-            .copied()
-            .filter(|id| *id != 21)
-            .collect(),
+        extensions: hello.extensions.iter().copied().filter(|id| *id != 21).collect(),
         sigalgs: hello.sigalgs.clone(),
     };
     let (b, c) = ja4_b_c(&unpadded);

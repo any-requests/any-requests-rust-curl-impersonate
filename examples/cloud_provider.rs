@@ -23,8 +23,7 @@ use rust_curl_impersonate::fingerprint::{self, refresh_providers, register_provi
 use rust_curl_impersonate::{Client, Profile};
 
 fn main() -> Result<(), String> {
-    let url = std::env::var("FINGERPRINT_CLOUD_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:8747/fingerprints.json".to_string());
+    let url = std::env::var("FINGERPRINT_CLOUD_URL").unwrap_or_else(|_| "http://127.0.0.1:8747/fingerprints.json".to_string());
     let token = std::env::var("FINGERPRINT_CLOUD_TOKEN").ok();
 
     let mut provider = RemoteProvider::new("cloud-acme", &url)
@@ -38,20 +37,14 @@ fn main() -> Result<(), String> {
 
     // A record the cloud provider alone supplies resolves like any other.
     let premium = Profile::find("cloud_premium").expect("the cloud premium record");
-    println!(
-        "cloud_premium -> target {}, family {}",
-        premium.target(),
-        premium.family()
-    );
+    println!("cloud_premium -> target {}, family {}", premium.target(), premium.family());
 
     // A record can describe the whole profile — TLS, HTTP/2, HTTP/3, multipart
     // boundary and cookie splitting — without naming a built-in preset.
     let full = Profile::find("cloud_chrome_full").expect("the cloud full-profile record");
     let client = Client::new(full).map_err(|error| error.to_string())?;
     let prepared = client.prepared();
-    let http3 = prepared
-        .http3()
-        .expect("the record carries its own HTTP/3 inputs");
+    let http3 = prepared.http3().expect("the record carries its own HTTP/3 inputs");
     println!(
         "cloud_chrome_full -> http3 settings {:?}, initial packet {:?}, boundary {:?}, splits cookies {}",
         http3.settings.len(),
@@ -65,9 +58,7 @@ fn main() -> Result<(), String> {
     println!(
         "go1.26 -> family {} (provider {})",
         cloud_go.family(),
-        fingerprint::provider_of("go1.26")
-            .expect("go1.26 has a provider")
-            .id
+        fingerprint::provider_of("go1.26").expect("go1.26 has a provider").id
     );
 
     for info in fingerprint::providers() {

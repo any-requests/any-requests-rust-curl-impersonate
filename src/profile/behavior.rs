@@ -27,8 +27,9 @@ pub fn form_boundary(target: &str) -> Option<FormBoundary> {
     }
     match target {
         "okhttp4_android" => None,
-        "firefox133" | "firefox135" | "firefox144" | "firefox147" | "firefox153" | "firefox154"
-        | "firefox155" | "tor145" => Some(FormBoundary::Firefox),
+        "firefox133" | "firefox135" | "firefox144" | "firefox147" | "firefox153" | "firefox154" | "firefox155" | "tor145" => {
+            Some(FormBoundary::Firefox)
+        }
         _ => Some(FormBoundary::WebKit),
     }
 }

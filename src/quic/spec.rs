@@ -1,6 +1,6 @@
 //! TLS inputs the QUIC handshake installs.
 //!
-//! [`super::crypto`] reads this value and nothing else when it configures
+//! The QUIC session reads this value and nothing else when it configures
 //! BoringSSL. A preset starts here; caller overrides replace fields on the
 //! same value before the endpoint is bound.
 
@@ -63,11 +63,7 @@ impl QuicTls {
             extension_permutation: profile.extension_permutation.to_vec(),
             delegated_credentials: profile.delegated_credentials.map(str::to_string),
             record_size_limit: profile.record_size_limit,
-            cert_compression: profile
-                .cert_compression
-                .iter()
-                .map(|name| (*name).to_string())
-                .collect(),
+            cert_compression: profile.cert_compression.iter().map(|name| (*name).to_string()).collect(),
             key_shares: profile.key_shares.to_vec(),
             ech_grease: profile.ech_grease,
             alps: profile.new_alps,
@@ -83,8 +79,7 @@ impl QuicTls {
 
     /// Keep at most `limit` key shares. The handshake sends this list.
     pub fn limit_key_shares(&mut self, limit: usize) {
-        if self.key_shares.len() > limit {
-            self.key_shares.truncate(limit);
-        }
+        // `truncate` past the length is a no-op, so the length check is implied.
+        self.key_shares.truncate(limit);
     }
 }

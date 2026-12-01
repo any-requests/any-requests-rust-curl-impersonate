@@ -6,8 +6,9 @@
 //! [`RemoteProvider`] let a caller supply its own records — from a JSON
 //! document, from a directory of documents, from anything a closure can fetch,
 //! or from a URL that serves the library schema. That last one is the seam a
-//! cloud fingerprint service plugs into. [`Profile::find`] then resolves names
-//! across every registered provider.
+//! cloud fingerprint service plugs into.
+//! [`Profile::find`](crate::Profile::find) then resolves names across every
+//! registered provider.
 //!
 //! ```no_run
 //! use rust_curl_impersonate::fingerprint::provider::{JsonProvider, register_provider};
@@ -35,12 +36,20 @@
 //! called again by [`refresh_providers`], so it must be safe to run more than
 //! once and must not modify the registry itself.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
-use super::{parse_builtin, Fingerprint};
+use super::catalog::parse_builtin;
+use super::Fingerprint;
+
+// The registry lives in `super::registry` so this file stays a set of provider
+// *sources*. These re-exports keep the documented paths on
+// `fingerprint::provider` working: a caller written against
+// `provider::register_provider` must not have to learn the new file.
+pub use super::registry::{
+    provider_of, providers, refresh_providers, register_provider, register_provider_with_priority, unregister_provider, ProviderInfo,
+};
 
 /// Priority of the library embedded in this crate.
 pub const PRIORITY_BUILTIN: i32 = 0;
@@ -174,10 +183,9 @@ impl FingerprintProvider for JsonProvider {
     fn load(&self) -> Result<Vec<Fingerprint>, String> {
         let text = match &self.source {
             JsonSource::Text(text) => text.clone(),
-            JsonSource::File(path) => std::fs::read_to_string(path)
-                .map_err(|error| format!("{}: {error}", path.display()))?,
+            JsonSource::File(path) => std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?,
         };
-        super::parse_json(&text)
+        super::json::parse_json(&text)
     }
 }
 
@@ -214,27 +222,18 @@ impl DirProvider {
     }
 
     fn documents(&self) -> Result<Vec<PathBuf>, String> {
-        let entries = std::fs::read_dir(&self.dir)
-            .map_err(|error| format!("{}: {error}", self.dir.display()))?;
+        let entries = std::fs::read_dir(&self.dir).map_err(|error| format!("{}: {error}", self.dir.display()))?;
         let mut paths = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|error| error.to_string())?;
             let path = entry.path();
-            if path.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|extension| extension == "json")
-            {
+            if path.is_file() && path.extension().is_some_and(|extension| extension == "json") {
                 paths.push(path);
             }
         }
         paths.sort();
         if paths.is_empty() {
-            return Err(format!(
-                "provider {}: no JSON documents in {}",
-                self.id,
-                self.dir.display()
-            ));
+            return Err(format!("provider {}: no JSON documents in {}", self.id, self.dir.display()));
         }
         Ok(paths)
     }
@@ -256,10 +255,8 @@ impl FingerprintProvider for DirProvider {
     fn load(&self) -> Result<Vec<Fingerprint>, String> {
         let mut records = Vec::new();
         for path in self.documents()? {
-            let text = std::fs::read_to_string(&path)
-                .map_err(|error| format!("{}: {error}", path.display()))?;
-            let mut parsed =
-                super::parse_json(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+            let text = std::fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+            let mut parsed = super::json::parse_json(&text).map_err(|error| format!("{}: {error}", path.display()))?;
             records.append(&mut parsed);
         }
         Ok(records)
@@ -307,11 +304,7 @@ where
 
 impl<F> std::fmt::Debug for FnProvider<F> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("FnProvider")
-            .field("id", &self.id)
-            .field("priority", &self.priority)
-            .finish_non_exhaustive()
+        formatter.debug_struct("FnProvider").field("id", &self.id).field("priority", &self.priority).finish_non_exhaustive()
     }
 }
 
@@ -392,10 +385,7 @@ impl RemoteProvider {
     }
 
     fn fetch_client(profile: crate::Profile, timeout: Duration) -> crate::Client {
-        crate::Client::builder(profile)
-            .timeout(timeout)
-            .build()
-            .expect("the fetch profile builds a client")
+        crate::Client::builder(profile).timeout(timeout).build().expect("the fetch profile builds a client")
     }
 
     /// Set the description [`providers`] reports.
@@ -426,8 +416,7 @@ impl RemoteProvider {
     /// preset or fingerprint works; this builder panics when `name` does not
     /// resolve.
     pub fn with_profile(mut self, name: &str) -> Self {
-        let profile =
-            crate::Profile::find(name).unwrap_or_else(|| panic!("unknown fetch profile {name}"));
+        let profile = crate::Profile::find(name).unwrap_or_else(|| panic!("unknown fetch profile {name}"));
         self.profile = profile;
         self.client = Self::fetch_client(profile, self.timeout);
         self
@@ -441,11 +430,7 @@ impl RemoteProvider {
     }
 
     async fn fetch(&self) -> Result<Vec<Fingerprint>, String> {
-        let etag = self
-            .etag
-            .lock()
-            .map_err(|_| "etag cache poisoned".to_string())?
-            .clone();
+        let etag = self.etag.lock().map_err(|_| "etag cache poisoned".to_string())?.clone();
         let mut request = self.client.get(self.url.as_str());
         if let Some(etag) = etag {
             request = request.header("If-None-Match", etag);
@@ -459,33 +444,22 @@ impl RemoteProvider {
         let response = request.send().await.map_err(|error| error.to_string())?;
         let status = response.status().as_u16();
         if status == 304 {
-            return self
-                .cached
-                .lock()
-                .map_err(|_| "cache poisoned".to_string())?
-                .clone()
-                .ok_or_else(|| "server answered 304 without a cached document".to_string());
+            // A poisoned lock here cannot leave the cache inconsistent: the
+            // guarded value is a plain `Option<Vec<_>>`, with no invariant
+            // that an interrupted writer could break, so the value is read
+            // back rather than turned into an error.
+            let cached = self.cached.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            return cached.ok_or_else(|| "server answered 304 without a cached document".to_string());
         }
         if status != 200 {
             return Err(format!("server returned HTTP {status} for {}", self.url));
         }
-        let next_etag = response
-            .headers()
-            .get("etag")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
-        let records =
-            super::parse_json(&response.text().await.map_err(|error| error.to_string())?)?;
+        let next_etag = response.headers().get("etag").and_then(|value| value.to_str().ok()).map(str::to_string);
+        let records = super::json::parse_json(&response.text().await.map_err(|error| error.to_string())?)?;
         if let Some(etag) = next_etag {
-            *self
-                .etag
-                .lock()
-                .map_err(|_| "etag cache poisoned".to_string())? = Some(etag);
+            *self.etag.lock().map_err(|_| "etag cache poisoned".to_string())? = Some(etag);
         }
-        *self
-            .cached
-            .lock()
-            .map_err(|_| "cache poisoned".to_string())? = Some(records.clone());
+        *self.cached.lock().map_err(|_| "cache poisoned".to_string())? = Some(records.clone());
         Ok(records)
     }
 }
@@ -519,397 +493,358 @@ impl FingerprintProvider for RemoteProvider {
     }
 
     fn load(&self) -> Result<Vec<Fingerprint>, String> {
-        REMOTE_RUNTIME
-            .block_on(self.fetch())
-            .map_err(|error| format!("provider {}: {error}", self.id))
+        REMOTE_RUNTIME.block_on(self.fetch()).map_err(|error| format!("provider {}: {error}", self.id))
     }
 }
 
 /// Private runtime shared by every [`RemoteProvider`].
 static REMOTE_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("a tokio runtime for remote fingerprint providers")
+    tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a tokio runtime for remote fingerprint providers")
 });
 
-/// One provider as [`providers`] reports it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProviderInfo {
-    /// The provider's [`FingerprintProvider::id`].
-    pub id: String,
-    /// The provider's [`FingerprintProvider::description`], or an empty string.
-    pub description: String,
-    /// The precedence the provider was registered with.
-    pub priority: i32,
-    /// How many records the provider currently supplies.
-    pub records: usize,
-    /// Names this provider takes over from a lower-priority provider.
-    pub overrides: Vec<String>,
-}
+#[cfg(test)]
+mod tests {
+    use super::super::registry::*;
+    use super::*;
+    use crate::fingerprint::Fingerprint;
 
-/// The merged view every lookup reads.
-pub(crate) struct Snapshot {
-    /// Winning record per name, in first-provider order.
-    pub(crate) records: Vec<&'static Fingerprint>,
-    /// The same records keyed by name.
-    pub(crate) index: HashMap<&'static str, &'static Fingerprint>,
-}
-
-struct Registered {
-    provider: Arc<dyn FingerprintProvider>,
-    priority: i32,
-    /// Registration sequence, used to break priority ties.
-    order: usize,
-    records: &'static [Fingerprint],
-}
-
-struct State {
-    providers: Vec<Registered>,
-    builtin_loaded: bool,
-    next_order: usize,
-    snapshot: Option<&'static Snapshot>,
-}
-
-static STATE: LazyLock<RwLock<State>> = LazyLock::new(|| {
-    RwLock::new(State {
-        providers: Vec::new(),
-        builtin_loaded: false,
-        next_order: 0,
-        snapshot: None,
-    })
-});
-
-fn state() -> std::sync::RwLockReadGuard<'static, State> {
-    STATE.read().expect("fingerprint provider registry")
-}
-
-fn state_mut() -> std::sync::RwLockWriteGuard<'static, State> {
-    STATE.write().expect("fingerprint provider registry")
-}
-
-/// The merged records, loading the embedded library on first use.
-pub(crate) fn snapshot() -> &'static Snapshot {
-    {
-        let state = state();
-        if let Some(snapshot) = state.snapshot {
-            return snapshot;
+    fn record(name: &str) -> Fingerprint {
+        // A TLS 1.3 + TLS 1.2 suite, so `wire_check` accepts it.
+        Fingerprint {
+            name: name.to_string(),
+            tls: crate::fingerprint::TlsFingerprint {
+                ciphers: Some("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:TLS_AES_128_GCM_SHA256".to_string()),
+                alpn: Some(vec!["http/1.1".to_string()]),
+                ..Default::default()
+            },
+            ..Default::default()
         }
     }
-    let mut state = state_mut();
-    if state.snapshot.is_none() {
-        load_builtin(&mut state).expect("the embedded fingerprint JSON parses");
-    }
-    state.snapshot.expect("the snapshot was just built")
-}
 
-fn load_builtin(state: &mut State) -> Result<(), String> {
-    if state.builtin_loaded {
-        return Ok(());
+    /// Serializes the tests that share the process-wide registry.
+    fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+        // One crate-wide lock: the registry and the rebuild counter are
+        // process-wide, so a lock local to this module does not serialize a
+        // test in another module that registers a provider.
+        super::super::registry::REGISTRY_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-    let records: &'static [Fingerprint] = Box::leak(BuiltinProvider.load()?.into_boxed_slice());
-    state.providers.push(Registered {
-        provider: Arc::new(BuiltinProvider),
-        priority: PRIORITY_BUILTIN,
-        order: state.next_order,
-        records,
-    });
-    state.next_order += 1;
-    state.builtin_loaded = true;
-    rebuild(state);
-    Ok(())
-}
 
-/// Recompute the merged view. A later provider replaces a name in place, so
-/// the listing keeps the position the name first appeared at.
-fn rebuild(state: &mut State) {
-    let mut records: Vec<&'static Fingerprint> = Vec::new();
-    let mut index: HashMap<&'static str, &'static Fingerprint> = HashMap::new();
-    let mut positions: HashMap<&'static str, usize> = HashMap::new();
-    let mut order: Vec<usize> = (0..state.providers.len()).collect();
-    order.sort_by_key(|&at| (state.providers[at].priority, state.providers[at].order));
-    for at in order {
-        for record in state.providers[at].records {
-            let name = record.name.as_str();
-            match positions.get(name) {
-                Some(&position) => {
-                    records[position] = record;
-                    index.insert(name, record);
-                }
-                None => {
-                    positions.insert(name, records.len());
-                    index.insert(name, record);
-                    records.push(record);
-                }
+    #[test]
+    fn the_embedded_provider_reports_its_identity() {
+        assert_eq!(BuiltinProvider.id(), BuiltinProvider::ID);
+        assert_eq!(BuiltinProvider.priority(), PRIORITY_BUILTIN);
+        assert!(BuiltinProvider.description().contains("gen_fingerprints.py"));
+        assert!(!BuiltinProvider.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_trait_defaults_are_user_priority_and_no_description() {
+        #[derive(Debug)]
+        struct Defaults;
+        impl FingerprintProvider for Defaults {
+            fn id(&self) -> &str {
+                "defaults"
+            }
+            fn load(&self) -> Result<Vec<Fingerprint>, String> {
+                Ok(Vec::new())
             }
         }
+        assert_eq!(Defaults.description(), "");
+        assert_eq!(Defaults.priority(), PRIORITY_USER);
+        assert_eq!(Defaults.id(), "defaults");
+        assert!(FingerprintProvider::load(&Defaults).unwrap().is_empty());
     }
-    state.snapshot = Some(Box::leak(Box::new(Snapshot { records, index })));
-}
 
-/// Register `provider` with the priority it reports.
-///
-/// Fails when its id is empty, reserved, or already registered, when two of its
-/// records share a name, when an empty name appears, or when a record extends a
-/// profile no provider and no target supplies.
-pub fn register_provider<P>(provider: P) -> Result<(), String>
-where
-    P: FingerprintProvider + 'static,
-{
-    let priority = provider.priority();
-    register_boxed(Arc::new(provider), priority)
-}
+    #[test]
+    fn every_builder_sets_its_field() {
+        let json = JsonProvider::new("b-json", "[]").with_description("a json source").with_priority(7);
+        assert_eq!(json.id(), "b-json");
+        assert_eq!(json.description(), "a json source");
+        assert_eq!(json.priority(), 7);
 
-/// Register `provider`, overriding the priority it reports.
-///
-/// A higher priority wins a name clash; equal priorities go to the provider
-/// registered later.
-pub fn register_provider_with_priority<P>(provider: P, priority: i32) -> Result<(), String>
-where
-    P: FingerprintProvider + 'static,
-{
-    register_boxed(Arc::new(provider), priority)
-}
+        let dir = DirProvider::new("b-dir", "/tmp").with_description("a directory").with_priority(8);
+        assert_eq!(dir.id(), "b-dir");
+        assert_eq!(dir.description(), "a directory");
+        assert_eq!(dir.priority(), 8);
 
-fn register_boxed(provider: Arc<dyn FingerprintProvider>, priority: i32) -> Result<(), String> {
-    let id = provider.id().trim().to_string();
-    if id.is_empty() {
-        return Err("provider id is empty".to_string());
+        let func = FnProvider::new("b-fn", || Ok(Vec::new())).with_description("a closure").with_priority(9);
+        assert_eq!(func.id(), "b-fn");
+        assert_eq!(func.description(), "a closure");
+        assert_eq!(func.priority(), 9);
+        // The hand-written `Debug` carries the id and priority.
+        let debug = format!("{func:?}");
+        assert!(debug.contains("b-fn"));
+        assert!(debug.contains("priority: 9"));
+        // A provider whose closure returns nothing loads nothing.
+        let empty = FnProvider::new("b-fn-empty", || Ok(Vec::<Fingerprint>::new()));
+        assert!(FingerprintProvider::load(&empty).unwrap().is_empty());
     }
-    if id == BuiltinProvider::ID {
-        return Err(format!("provider id {id} is reserved"));
+
+    #[test]
+    fn a_json_provider_reads_a_file_at_load_time() {
+        let dir = std::env::temp_dir().join(format!("rust-curl-impersonate-json-provider-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("one.json");
+        std::fs::write(&path, serde_json::to_string(&record("lab-json-file")).unwrap()).unwrap();
+        let provider = JsonProvider::from_path("b-json-file", &path);
+        assert_eq!(provider.load().unwrap().len(), 1);
+        // A missing file is an error naming the path.
+        let missing = JsonProvider::from_path("b-json-missing", dir.join("absent.json"));
+        let error = missing.load().unwrap_err();
+        assert!(error.contains("absent.json"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    // `load` runs outside the write lock so a slow provider (a network fetch,
-    // say) never stalls lookups on another thread.
-    let records = provider.load()?;
-    let mut seen = HashMap::new();
-    for record in &records {
-        if record.name.is_empty() {
-            return Err(format!("provider {id} has a record with an empty name"));
-        }
-        if seen.insert(record.name.clone(), ()).is_some() {
-            return Err(format!(
-                "provider {id} has two records named {}",
-                record.name
-            ));
-        }
-        // A non-alias record must build its wire options now, so a malformed
-        // document is rejected at registration instead of on first use. An
-        // alias is checked by `check_bases` after it is in the snapshot.
-        if record.extends.is_none() {
-            record.emulation()?;
-            if record.http3.is_some() {
-                record.http3_profile()?;
-            }
-            // Cipher, curve and signature names are resolved by BoringSSL
-            // while the client is built, not while the record is parsed. A
-            // misspelled name would otherwise register fine and only fail
-            // when a caller builds a client for it.
-            record.wire_check()?;
-        }
+
+    #[test]
+    fn a_directory_provider_rejects_a_missing_directory() {
+        let provider = DirProvider::new("b-dir-missing", "/no/such/dir");
+        let error = provider.load().unwrap_err();
+        assert!(error.contains("/no/such/dir"), "{error}");
     }
-    {
+
+    #[test]
+    fn the_builtin_loader_and_snapshot_agree() {
+        let _guard = exclusive();
+        assert!(snapshot().index.contains_key("go1.26"));
+        // A second `load_builtin` is a no-op.
         let mut state = state_mut();
-        load_builtin(&mut state)?;
-        if state
-            .providers
-            .iter()
-            .any(|entry| entry.provider.id() == id)
-        {
-            return Err(format!("provider {id} is already registered"));
-        }
-        let records: &'static [Fingerprint] = Box::leak(records.into_boxed_slice());
-        let order = state.next_order;
-        state.next_order += 1;
-        state.providers.push(Registered {
-            provider,
-            priority,
-            order,
-            records,
+        load_builtin(&mut state).unwrap();
+        load_builtin(&mut state).unwrap();
+        drop(state);
+    }
+
+    #[test]
+    fn registering_rejects_reserved_and_duplicate_ids() {
+        let _guard = exclusive();
+        // An empty id.
+        let empty = FnProvider::new("", || Ok(Vec::<Fingerprint>::new()));
+        assert!(register_provider(empty).unwrap_err().contains("empty"));
+        // A reserved id.
+        let reserved = FnProvider::new(BuiltinProvider::ID, || Ok(Vec::<Fingerprint>::new()));
+        assert!(register_provider(reserved).unwrap_err().contains("reserved"));
+        // A valid one, then the same again.
+        let first = FnProvider::new("b-registered", || Ok(vec![record("lab-registered")]));
+        register_provider_with_priority(first, PRIORITY_USER).unwrap();
+        let again = FnProvider::new("b-registered", || Ok(Vec::<Fingerprint>::new()));
+        assert!(register_provider(again).unwrap_err().contains("already registered"));
+        // A record that extends itself is rejected, and unregistration undoes it.
+        let selfish = FnProvider::new("b-selfish", || {
+            let mut r = record("lab-selfish");
+            r.extends = Some("lab-selfish".to_string());
+            Ok(vec![r])
         });
-        rebuild(&mut state);
+        assert!(register_provider(selfish).unwrap_err().contains("extend itself"));
+        assert!(unregister_provider("b-registered").is_ok());
+        assert!(unregister_provider("b-selfish").is_err(), "never registered");
+        assert_eq!(provider_of("lab-registered"), None, "records are gone with it");
     }
-    // A record may extend one that only becomes resolvable once the provider is
-    // in the snapshot, so check the bases afterwards. `Profile::find` takes the
-    // registry read lock and must run with the write lock released.
-    if let Err(error) = check_bases(&id) {
-        let _ = unregister_provider(&id);
-        return Err(error);
-    }
-    Ok(())
-}
 
-/// Every provider's records must resolve their `extends` target.
-fn check_bases(id: &str) -> Result<(), String> {
-    let bases: Vec<(String, String)> = {
-        let state = state();
-        let Some(entry) = state
-            .providers
-            .iter()
-            .find(|entry| entry.provider.id() == id)
-        else {
-            return Ok(());
-        };
-        entry
-            .records
-            .iter()
-            .filter_map(|record| {
-                record
-                    .extends
-                    .as_ref()
-                    .map(|base| (record.name.clone(), base.clone()))
-            })
-            .collect()
-    };
-    for (name, base) in bases {
-        if name == base {
-            return Err(format!("{name} cannot extend itself"));
-        }
-        if crate::profile::Profile::find(&base).is_none() {
-            return Err(format!("{name} extends unknown profile {base}"));
-        }
+    #[test]
+    fn registering_rejects_bad_records() {
+        let _guard = exclusive();
+        // An empty name.
+        let nameless = FnProvider::new("b-nameless", || {
+            let mut r = record("x");
+            r.name.clear();
+            Ok(vec![r])
+        });
+        assert!(register_provider(nameless).unwrap_err().contains("empty name"));
+        // Two records sharing a name.
+        let duplicate = FnProvider::new("b-duplicate", || Ok(vec![record("lab-dup-name"), record("lab-dup-name")]));
+        assert!(register_provider(duplicate).unwrap_err().contains("two records"));
+        // An unknown base.
+        let orphan = FnProvider::new("b-orphan", || {
+            let mut r = record("lab-orphan");
+            r.extends = Some("no-such-base".to_string());
+            Ok(vec![r])
+        });
+        assert!(register_provider(orphan).unwrap_err().contains("unknown profile"));
+        // A record that cannot build its wire options.
+        let broken = FnProvider::new("b-broken", || {
+            let mut r = record("lab-broken");
+            r.tls.ciphers = Some("NOT_A_CIPHER".to_string());
+            Ok(vec![r])
+        });
+        assert!(register_provider(broken).is_err());
+        // The failed providers left nothing behind.
+        assert!(unregister_provider("b-nameless").is_err());
     }
-    Ok(())
-}
 
-/// Remove a provider and rebuild the merged view.
-///
-/// The embedded library cannot be removed. Names the provider supplied stop
-/// resolving unless another provider or a target still supplies them.
-pub fn unregister_provider(id: &str) -> Result<(), String> {
-    if id == BuiltinProvider::ID {
-        return Err("the embedded library cannot be unregistered".to_string());
+    #[test]
+    fn a_provider_that_fails_to_load_is_rejected_without_changing_the_registry() {
+        let _guard = exclusive();
+        let failing = FnProvider::new("b-failing", || Err("load failed".to_string()));
+        assert!(register_provider(failing).unwrap_err().contains("load failed"));
     }
-    let mut state = state_mut();
-    let before = state.providers.len();
-    state.providers.retain(|entry| entry.provider.id() != id);
-    if before == state.providers.len() {
-        return Err(format!("no provider named {id}"));
-    }
-    rebuild(&mut state);
-    Ok(())
-}
 
-/// Reload every provider except the embedded library.
-///
-/// Records that changed are replaced; records that did not are kept as they
-/// are. Failures are collected and returned after the providers that did load
-/// are applied. Each `load` runs without the registry lock, so a slow provider
-/// does not stall lookups; a provider unregistered while it reloads is skipped
-/// when the results are applied.
-pub fn refresh_providers() -> Result<(), String> {
-    // Make sure the embedded library is registered before the providers are
-    // collected.
-    let _ = snapshot();
-    let pending: Vec<(String, Arc<dyn FingerprintProvider>)> = {
-        let state = state();
-        state
-            .providers
-            .iter()
-            .filter(|entry| entry.provider.id() != BuiltinProvider::ID)
-            .map(|entry| (entry.provider.id().to_string(), Arc::clone(&entry.provider)))
-            .collect()
-    };
-    let mut loaded = Vec::with_capacity(pending.len());
-    for (id, provider) in pending {
-        loaded.push((id, provider.load()));
-    }
-    let mut failures = Vec::new();
-    {
-        let mut state = state_mut();
-        for (id, result) in loaded {
-            let Ok(records) = result else {
-                failures.push(format!("{id}: {}", result.unwrap_err()));
-                continue;
-            };
-            let Some(entry) = state
-                .providers
-                .iter_mut()
-                .find(|entry| entry.provider.id() == id)
-            else {
-                // The provider was unregistered while its load was running.
-                continue;
-            };
-            let changed = match (
-                serde_json::to_string(&entry.records),
-                serde_json::to_string(&records),
-            ) {
-                (Ok(current), Ok(next)) => current != next,
-                _ => true,
-            };
-            if changed {
-                entry.records = Box::leak(records.into_boxed_slice());
-            }
-        }
-        rebuild(&mut state);
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(failures.join("; "))
+    #[test]
+    fn the_remote_provider_builders_chain() {
+        // The builders are checked without a network; a fetch is covered by
+        // tests/providers.rs.
+        let provider = RemoteProvider::new("b-remote", "http://127.0.0.1:1/library")
+            .with_description("a remote source")
+            .with_priority(PRIORITY_CLOUD)
+            .with_bearer_token("token")
+            .with_header("X-Key", "value")
+            .with_profile("chrome131")
+            .with_timeout(Duration::from_secs(5));
+        assert_eq!(provider.id(), "b-remote");
+        assert_eq!(provider.description(), "a remote source");
+        assert_eq!(provider.priority(), PRIORITY_CLOUD);
+        // The fields are private, so the `Debug` output is what pins them.
+        let debug = format!("{provider:?}");
+        assert!(debug.contains("b-remote"));
+        assert!(debug.contains("a remote source"));
+        assert!(debug.contains("chrome131"));
+        // The bearer token is redacted.
+        assert!(debug.contains("bearer: Some(\"***\")"));
+        assert!(debug.contains("X-Key"));
+        assert!(!debug.contains("\"token\""), "the token is not printed");
     }
 }
 
-/// Every registered provider, in registration order.
-///
-/// The embedded library is always first. `overrides` lists the names a provider
-/// takes over from a lower-priority provider.
-pub fn providers() -> Vec<ProviderInfo> {
-    // Build the snapshot first so the embedded library is registered before the
-    // read lock is taken.
-    let _ = snapshot();
-    let state = state();
-    let mut infos: Vec<ProviderInfo> = state
-        .providers
-        .iter()
-        .map(|entry| ProviderInfo {
-            id: entry.provider.id().to_string(),
-            description: entry.provider.description().to_string(),
-            priority: entry.priority,
-            records: entry.records.len(),
-            overrides: Vec::new(),
-        })
-        .collect();
-    let mut order: Vec<usize> = (0..state.providers.len()).collect();
-    order.sort_by_key(|&at| (state.providers[at].priority, state.providers[at].order));
-    let mut owner: HashMap<&str, usize> = HashMap::new();
-    for at in order {
-        for record in state.providers[at].records {
-            if let Some(previous) = owner.insert(record.name.as_str(), at) {
-                if previous != at {
-                    infos[at].overrides.push(record.name.clone());
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+
+    /// A TCP peer that answers the first request with a document and an
+    /// ETag, then answers the conditional request with 304.
+    fn etag_server() -> (String, std::thread::JoinHandle<()>) {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let addr = listener.local_addr().expect("bound address");
+        let body = r#"{"fingerprints":[{"name":"lab-remote-304","tls":{"ciphers":"TLS_AES_128_GCM_SHA256","alpn":["http/1.1"]}}]}"#;
+        let handle = std::thread::spawn(move || {
+            for round in 0..2 {
+                let (mut stream, _) = listener.accept().expect("one request");
+                // Read the request head; the body, if any, is irrelevant.
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut request = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).expect("request line");
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    request.push_str(&line);
+                }
+                if round == 0 {
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(response.as_bytes()).expect("write 200");
+                } else {
+                    // The second request must have carried the validator.
+                    assert!(request.to_ascii_lowercase().contains("if-none-match: \"v1\""), "{request}");
+                    stream
+                        .write_all(b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .expect("write 304");
                 }
             }
-        }
+        });
+        (format!("http://{addr}/records.json"), handle)
     }
-    infos
+
+    #[test]
+    fn a_304_returns_the_cached_document() {
+        let (url, server) = etag_server();
+        let provider = RemoteProvider::new("lab-etag", url);
+        let first = provider.load().expect("the first fetch");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].name, "lab-remote-304");
+        // The second fetch sends If-None-Match, gets 304, and returns the
+        // document it cached on the first round.
+        let second = provider.load().expect("the conditional fetch");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].name, "lab-remote-304");
+        server.join().expect("the server saw both requests");
+    }
 }
 
-/// The provider whose records won `name`, or `None`.
-pub fn provider_of(name: &str) -> Option<ProviderInfo> {
-    let _ = snapshot();
-    let state = state();
-    // Highest precedence first: the first provider that has the name is the one
-    // the merged view took it from.
-    let mut order: Vec<usize> = (0..state.providers.len()).collect();
-    order.sort_by_key(|&at| {
-        std::cmp::Reverse((state.providers[at].priority, state.providers[at].order))
-    });
-    for at in order {
-        if state.providers[at]
-            .records
-            .iter()
-            .any(|record| record.name == name)
-        {
-            let entry = &state.providers[at];
-            return Some(ProviderInfo {
-                id: entry.provider.id().to_string(),
-                description: entry.provider.description().to_string(),
-                priority: entry.priority,
-                records: entry.records.len(),
-                overrides: Vec::new(),
-            });
-        }
+#[cfg(test)]
+mod refresh_tests {
+    use super::super::registry::*;
+    use super::*;
+
+    /// Every test here touches the process-wide registry, so the crate-wide
+    /// lock is what actually serializes them.
+    fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+        super::super::registry::REGISTRY_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-    None
+
+    #[test]
+    fn a_refresh_that_changes_nothing_does_not_rebuild_the_view() {
+        let _guard = exclusive();
+        // Every rebuild leaks its result, so a long-running process that
+        // refreshes on a timer must not rebuild when no provider changed. The
+        // counter is the observable; the leak itself would not show in a test.
+        let provider = FnProvider::new("refresh-noop", || {
+            Ok(vec![Fingerprint {
+                name: "lab-refresh-noop".to_string(),
+                tls: crate::fingerprint::TlsFingerprint {
+                    ciphers: Some("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:TLS_AES_128_GCM_SHA256".to_string()),
+                    alpn: Some(vec!["http/1.1".to_string()]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }])
+        });
+        register_provider(provider).unwrap();
+        // The counter is process-wide, so hold the serial guard for the whole
+        // sequence and compare before/after around the single refresh.
+        let before = REBUILDS.load(std::sync::atomic::Ordering::Relaxed);
+        refresh_providers().unwrap();
+        let unchanged = REBUILDS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(unchanged, before, "a refresh with identical records rebuilds nothing");
+        // A changed registry still rebuilds; unregistration exercises that path.
+        unregister_provider("refresh-noop").unwrap();
+        assert!(
+            REBUILDS.load(std::sync::atomic::Ordering::Relaxed) > unchanged,
+            "unregistering rebuilds the view"
+        );
+    }
+
+    #[test]
+    fn a_provider_unregistered_while_it_reloads_is_skipped() {
+        let _guard = exclusive();
+        let (_gate_in, _gate_out) = ((), ());
+        // Register a provider, then unregister it, then refresh: the refresh
+        // collects the provider's id, but it is already gone when the loaded
+        // records are applied, so the entry is skipped without panicking.
+        let provider = FnProvider::new("refresh-skip", || {
+            Ok(vec![Fingerprint {
+                name: "lab-refresh-skip".to_string(),
+                tls: crate::fingerprint::TlsFingerprint {
+                    ciphers: Some("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:TLS_AES_128_GCM_SHA256".to_string()),
+                    alpn: Some(vec!["http/1.1".to_string()]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }])
+        });
+        register_provider(provider).unwrap();
+        assert_eq!(
+            provider_of("lab-refresh-skip").map(|info| info.id),
+            Some("refresh-skip".to_string())
+        );
+        unregister_provider("refresh-skip").unwrap();
+        // A refresh with nothing registered to reload succeeds, and the
+        // unregistered provider's records no longer resolve.
+        assert!(refresh_providers().is_ok());
+        assert_eq!(provider_of("lab-refresh-skip"), None);
+
+        // A provider whose own `load` unregisters itself is missing from the
+        // registry by the time the reloaded records are applied, so the apply
+        // loop skips it rather than reinstalling the records.
+        let self_unregister = FnProvider::new("refresh-self-remove", || {
+            let _ = unregister_provider("refresh-self-remove");
+            Ok(Vec::<Fingerprint>::new())
+        });
+        register_provider(self_unregister).unwrap();
+        assert!(refresh_providers().is_ok());
+        assert!(unregister_provider("refresh-self-remove").is_err(), "gone");
+    }
 }

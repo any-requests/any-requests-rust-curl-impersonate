@@ -52,14 +52,8 @@ fn random_hex(len: usize) -> String {
 fn random(len: usize, alphabet: &[u8]) -> String {
     use std::io::Read;
     let mut bytes = vec![0u8; len];
-    std::fs::File::open("/dev/urandom")
-        .expect("urandom")
-        .read_exact(&mut bytes)
-        .expect("urandom");
-    bytes
-        .into_iter()
-        .map(|byte| alphabet[(byte as usize) % alphabet.len()] as char)
-        .collect()
+    std::fs::File::open("/dev/urandom").expect("urandom").read_exact(&mut bytes).expect("urandom");
+    bytes.into_iter().map(|byte| alphabet[(byte as usize) % alphabet.len()] as char).collect()
 }
 
 #[cfg(test)]
@@ -71,23 +65,14 @@ mod tests {
         let webkit = FormBoundary::WebKit.generate();
         assert!(webkit.starts_with("------WebKitFormBoundary"));
         assert_eq!(webkit.len(), "------WebKitFormBoundary".len() + 16);
-        assert!(webkit
-            .chars()
-            .skip("------WebKitFormBoundary".len())
-            .all(|c| c.is_ascii_alphanumeric()));
+        assert!(webkit.chars().skip("------WebKitFormBoundary".len()).all(|c| c.is_ascii_alphanumeric()));
 
         let firefox = FormBoundary::Firefox.generate();
         assert!(firefox.starts_with("------geckoformboundary"));
         assert_eq!(firefox.len(), "------geckoformboundary".len() + 32);
-        assert!(firefox
-            .chars()
-            .skip("------geckoformboundary".len())
-            .all(|c| c.is_ascii_hexdigit()));
+        assert!(firefox.chars().skip("------geckoformboundary".len()).all(|c| c.is_ascii_hexdigit()));
 
         // Two generations must not collide: the tail is random.
-        assert_ne!(
-            FormBoundary::WebKit.generate(),
-            FormBoundary::WebKit.generate()
-        );
+        assert_ne!(FormBoundary::WebKit.generate(), FormBoundary::WebKit.generate());
     }
 }

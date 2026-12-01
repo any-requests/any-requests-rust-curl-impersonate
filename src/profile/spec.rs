@@ -402,7 +402,13 @@ impl ProfileSpec {
             let installed = policy::install_sigalgs(list);
             tls = match policy::sigalg_codes(&installed) {
                 Some(codes) => tls.sigalgs_raw(codes),
-                None => tls.sigalgs_list(installed),
+                // `SSL_CTX_set1_sigalgs_list` silently drops a name it does not
+                // know, and an all-unknown list then sends nothing at all — a
+                // handshake with no signature algorithms, which is not the
+                // record the caller asked for. Reject it here so the mistake
+                // surfaces at install time, the same way a fingerprint's
+                // `wire_check` rejects it.
+                None => return Err(policy::unknown_sigalgs_message(&installed)),
             };
         }
         if let Some(enabled) = self.grease {
@@ -424,10 +430,10 @@ impl ProfileSpec {
             tls = tls.alps_use_new_codepoint(enabled);
         }
         if let Some(spec) = &self.cert_compression {
-            tls = tls.certificate_compressors(compressors(spec)?);
+            tls = tls.certificate_compressors(compress::named_list(spec)?);
         }
         if let Some(spec) = &self.extension_order {
-            let types = extension_types(spec)?;
+            let types = policy::extension_types(spec)?;
             tls = tls.extension_permutation(types);
         }
         if let Some(limit) = self.record_size_limit {
@@ -456,9 +462,7 @@ impl ProfileSpec {
             return Ok(None);
         }
         let mut http2 = Http2Options::builder().build();
-        if let Some(spec) = self.http2_settings.as_deref() {
-            crate::prepare::apply_http2_settings(&mut http2, spec)?;
-        }
+        self.http2_settings.as_deref().map_or(Ok(()), |spec| crate::prepare::apply_http2_settings(&mut http2, spec))?;
         if let Some(order) = self.http2_pseudo_order.as_deref() {
             http2.headers_pseudo_order = Some(crate::prepare::pseudo_order(order)?);
         }
@@ -485,10 +489,8 @@ impl ProfileSpec {
         let mut headers = HeaderMap::new();
         let mut order = OrigHeaderMap::new();
         for (name, value) in &pairs {
-            let header_name =
-                HeaderName::try_from(name.as_str()).map_err(|error| error.to_string())?;
-            let header_value =
-                HeaderValue::try_from(value.as_str()).map_err(|error| error.to_string())?;
+            let header_name = HeaderName::try_from(name.as_str()).map_err(|error| error.to_string())?;
+            let header_value = HeaderValue::try_from(value.as_str()).map_err(|error| error.to_string())?;
             headers.append(header_name, header_value);
             order.insert(name.clone());
         }
@@ -515,13 +517,11 @@ impl ProfileSpec {
             Some(spec) => Box::leak(policy::http3_settings(spec)?.into_boxed_slice()),
             None => &[],
         };
-        let extension_permutation: &'static [ExtensionType] =
-            match self.http3_extension_order.as_deref() {
-                Some(spec) => Box::leak(extension_types(spec)?.into_boxed_slice()),
-                None => &[],
-            };
-        let cert_compression: &'static [&'static str] = match self.http3_cert_compression.as_deref()
-        {
+        let extension_permutation: &'static [ExtensionType] = match self.http3_extension_order.as_deref() {
+            Some(spec) => Box::leak(policy::extension_types(spec)?.into_boxed_slice()),
+            None => &[],
+        };
+        let cert_compression: &'static [&'static str] = match self.http3_cert_compression.as_deref() {
             Some(spec) => {
                 let names = policy::cert_compression_names(spec)?;
                 let leaked: Vec<&'static str> = names.iter().map(|name| leak(name)).collect();
@@ -590,22 +590,213 @@ fn leak(text: &str) -> &'static str {
     Box::leak(text.to_string().into_boxed_str())
 }
 
-fn extension_types(spec: &str) -> Result<Vec<ExtensionType>, String> {
-    Ok(policy::extension_ids(spec)?
-        .into_iter()
-        .map(ExtensionType::from)
-        .collect())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cipher list BoringSSL accepts (TLS 1.2 suite included).
+    const CIPHERS: &str = "TLS_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256";
+
+    fn every_field(name: &str) -> ProfileSpec {
+        ProfileSpec::new(name)
+            .cipher_list(CIPHERS)
+            .curves("X25519:P-256")
+            .sigalgs("ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256")
+            .grease(true)
+            .permute_extensions(true)
+            .session_ticket(true)
+            .ech_grease(true)
+            .alps(true)
+            .new_alps_codepoint(true)
+            .cert_compression("zlib,zstd")
+            .extension_order("0-5-10")
+            .record_size_limit(16385)
+            .signed_cert_timestamps(true)
+            .ocsp_stapling(true)
+            .delegated_credentials("ecdsa_secp256r1_sha256")
+            .preserve_tls13_cipher_list(true)
+            .http2_settings("1:8192;2:0;3:7;4:8;5:9;6:10;8:1;9:1")
+            .http2_pseudo_order("mpas")
+            .http2_window_update(1_000_000)
+            .http2_initial_window_size(999)
+            .http2_streams(11)
+            .http2_no_priority(true)
+            .header("x-lab", "1")
+            .header_order("x-lab")
+            .http3_curves("X25519")
+            .http3_settings("1:9;6:3;GREASE")
+            .initial_packet_number(17)
+            .http3_sigalgs("mldsa44:rsa_pss_rsae_sha256")
+            .http3_ciphers(CIPHERS)
+            .http3_transport_parameters("1:30000")
+            .http3_pseudo_order("m,a,s,p")
+            .http3_extension_order("0-5-10")
+            .http3_grease(true)
+            .http3_session_ticket(true)
+            .http3_permute_extensions(true)
+            .http3_ech_grease(true)
+            .http3_signed_cert_timestamps(true)
+            .http3_new_alps(true)
+            .http3_delegated_credentials("ecdsa_secp256r1_sha256")
+            .http3_record_size_limit(16385)
+            .http3_cert_compression("zlib")
+    }
+
+    #[test]
+    fn every_builder_field_lands_on_the_emulation_and_the_http3_profile() {
+        let profile = every_field("lab-spec-every-field").install().unwrap();
+        assert_eq!(profile.target(), "lab-spec-every-field");
+        // A name outside the preset table infers the generic browser family.
+        assert_eq!(profile.family(), "browser");
+        // http3("...") is the generated table only, so a spec record is not in it.
+        assert!(super::super::http3("lab-spec-every-field").is_none());
+
+        let client = crate::Client::new(profile).unwrap();
+        let tls = client.prepared().emulation().tls_options.as_ref().unwrap();
+        assert_eq!(tls.curves_list.as_deref(), Some("X25519:P-256"));
+        assert_eq!(tls.grease_enabled, Some(true));
+        assert_eq!(tls.permute_extensions, Some(true));
+        assert!(tls.session_ticket);
+        assert!(tls.enable_ech_grease);
+        assert!(tls.alps_use_new_codepoint);
+        assert!(tls.alps_protocols.is_some());
+        assert_eq!(tls.record_size_limit, Some(16385));
+        assert!(tls.enable_signed_cert_timestamps);
+        assert!(tls.enable_ocsp_stapling);
+        assert_eq!(tls.delegated_credentials.as_deref(), Some("ecdsa_secp256r1_sha256"));
+        assert_eq!(tls.sigalgs_raw.as_deref(), Some(&[0x0403u16, 0x0804][..]));
+        let compressors = tls.certificate_compressors.as_ref().unwrap();
+        assert_eq!(compressors.len(), 2);
+        assert_eq!(tls.extension_permutation.as_ref().unwrap().len(), 3);
+
+        let http2 = client.prepared().emulation().http2_options.as_ref().unwrap();
+        assert_eq!(http2.header_table_size, Some(8192));
+        assert_eq!(http2.initial_window_size, 999);
+        assert_eq!(http2.initial_conn_window_size, 1_000_000);
+        assert_eq!(http2.max_concurrent_streams, Some(11));
+        assert_eq!(http2.no_rfc7540_priorities, Some(true));
+        // `PseudoOrder` appends the pseudo ids the spec left unnamed.
+        assert!(client.prepared().pseudo_order().unwrap().len() >= 4);
+        assert_eq!(client.prepared().regular_headers(), &[("x-lab".to_string(), "1".to_string())][..]);
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let endpoint = runtime.block_on(async { client.http3_endpoint().unwrap() });
+        let quic = endpoint.quic_tls();
+        assert_eq!(quic.curves, "X25519");
+        assert_eq!(quic.ciphers, CIPHERS);
+        assert_eq!(quic.sigalgs_codes.as_deref(), Some(&[0x0904u16, 0x0804][..]));
+        assert_eq!(quic.extension_permutation.len(), 3);
+        assert!(quic.grease);
+        assert!(quic.session_ticket);
+        assert!(quic.permute_extensions);
+        assert!(quic.ech_grease);
+        assert!(quic.signed_cert_timestamps);
+        assert!(quic.alps && quic.new_alps);
+        assert!(quic.status_request, "ocsp_stapling defaults true here");
+        assert_eq!(quic.record_size_limit, Some(16385));
+        assert_eq!(quic.delegated_credentials.as_deref(), Some("ecdsa_secp256r1_sha256"));
+        assert_eq!(quic.cert_compression, vec!["zlib".to_string()]);
+        assert_eq!(endpoint.initial_packet_number(), Some(17));
+        assert!(endpoint.transport_parameters().contains("30000"));
+        assert_eq!(endpoint.profile().pseudo_order, "m,a,s,p");
+        assert_eq!(
+            endpoint.settings_for_send(),
+            &[H3Setting::Value(1, 9), H3Setting::Value(6, 3), H3Setting::Grease]
+        );
+    }
+
+    #[test]
+    fn a_signature_name_without_a_code_point_is_rejected_at_install() {
+        // BoringSSL's `SSL_CTX_set1_sigalgs_list` silently drops a name it
+        // cannot resolve, so an unchecked list would install fine and send a
+        // shorter list (or none at all) on the wire. The install must fail the
+        // same way a fingerprint's `wire_check` does.
+        let error = ProfileSpec::new("lab-spec-bad-sig")
+            .cipher_list(CIPHERS)
+            .sigalgs("ecdsa_secp256r1_sha256:not_a_real_sigalg")
+            .install()
+            .expect_err("an unknown signature algorithm is rejected");
+        assert!(error.contains("not_a_real_sigalg"), "{error}");
+        // A list of names BoringSSL does know still installs.
+        assert!(ProfileSpec::new("lab-spec-good-sig").cipher_list(CIPHERS).sigalgs("ecdsa_secp256r1_sha256").install().is_ok());
+    }
+
+    #[test]
+    fn installing_a_built_in_shape_is_rejected_without_a_name() {
+        assert!(ProfileSpec::new("").install().is_err());
+        assert!(ProfileSpec::new("chrome150").install().is_err());
+        // Installed twice, the second install is an error.
+        let first = ProfileSpec::new("lab-spec-twice").cipher_list(CIPHERS).header("x", "1").install().unwrap();
+        assert_eq!(first.name(), "lab-spec-twice");
+        assert!(ProfileSpec::new("lab-spec-twice").cipher_list(CIPHERS).install().is_err());
+    }
+
+    #[test]
+    fn a_spec_without_a_cipher_reaches_the_handshake_unset() {
+        let profile = ProfileSpec::new("lab-spec-bare").install().unwrap();
+        let client = crate::Client::new(profile).unwrap();
+        let tls = client.prepared().emulation().tls_options.as_ref().unwrap();
+        assert!(tls.cipher_list.is_none());
+        assert!(tls.curves_list.is_none());
+        assert!(tls.sigalgs_list.is_none());
+        assert_eq!(tls.grease_enabled, None);
+        assert_eq!(tls.permute_extensions, None);
+        assert!(client.prepared().http3().is_none());
+    }
+
+    #[test]
+    fn http3_needs_a_cipher_and_a_packet_number_in_range() {
+        // A spec that asks for HTTP/3 without a cipher list cannot build.
+        assert!(ProfileSpec::new("lab-spec-no-cipher").http3_curves("X25519").install().is_err());
+        // A packet number outside the accepted range is an error.
+        assert!(ProfileSpec::new("lab-spec-bad-pn").cipher_list(CIPHERS).initial_packet_number(-2).install().is_err());
+        // A bad HTTP/3 setting list is rejected.
+        assert!(ProfileSpec::new("lab-spec-bad-settings").cipher_list(CIPHERS).http3_settings("1:x").install().is_err());
+        // A bad pseudo-header order is rejected.
+        assert!(ProfileSpec::new("lab-spec-bad-order").cipher_list(CIPHERS).http3_pseudo_order("zz").install().is_err());
+        // A bad extension order is rejected.
+        assert!(ProfileSpec::new("lab-spec-bad-ext").cipher_list(CIPHERS).extension_order("0-x").install().is_err());
+        // A bad certificate compression is rejected.
+        assert!(ProfileSpec::new("lab-spec-bad-compression").cipher_list(CIPHERS).cert_compression("lzma").install().is_err());
+    }
+
+    #[test]
+    fn a_bad_header_name_or_value_is_an_install_error() {
+        assert!(ProfileSpec::new("lab-spec-bad-header").cipher_list(CIPHERS).header("bad name", "1").install().is_err());
+    }
+
+    #[test]
+    fn http3_ciphers_fall_back_to_the_tcp_cipher_list() {
+        // Binding the endpoint needs a tokio runtime, so the work runs on its
+        // own current-thread runtime like an application would.
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let profile = ProfileSpec::new("lab-spec-fallback-ciphers").cipher_list(CIPHERS).http3_curves("X25519").install().unwrap();
+        let client = crate::Client::new(profile).unwrap();
+        let endpoint = runtime.block_on(async { client.http3_endpoint().unwrap() });
+        assert_eq!(endpoint.quic_tls().ciphers, CIPHERS);
+    }
+
+    #[test]
+    fn an_empty_sigalgs_list_becomes_an_empty_install() {
+        let profile = ProfileSpec::new("lab-spec-empty-sigalgs").cipher_list(CIPHERS).sigalgs("").install().unwrap();
+        let client = crate::Client::new(profile).unwrap();
+        let tls = client.prepared().emulation().tls_options.as_ref().unwrap();
+        // An empty list is a name list with no entries, which the transport
+        // installs as an empty raw list.
+        assert_eq!(tls.sigalgs_raw.as_deref(), Some(&[][..]));
+    }
 }
 
-fn compressors(
-    spec: &str,
-) -> Result<Vec<&'static dyn wreq::tls::compress::CertificateCompressor>, String> {
-    let names = policy::cert_compression_names(spec)?;
-    let mut out = Vec::with_capacity(names.len());
-    for name in names {
-        let compressor = compress::named(&name)
-            .ok_or_else(|| format!("unknown certificate compression {name}"))?;
-        out.push(compressor);
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    const CIPHERS: &str = "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:TLS_AES_128_GCM_SHA256";
+
+    #[test]
+    fn an_http2_setting_list_that_cannot_be_parsed_is_an_install_error() {
+        // `http2_settings` with a token that has no value fails inside
+        // `apply_http2_settings`, which is reached through `http2_options`.
+        assert!(ProfileSpec::new("lab-spec-empty-http2-settings").cipher_list(CIPHERS).http2_settings("").install().is_err());
     }
-    Ok(out)
 }

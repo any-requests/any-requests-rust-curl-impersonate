@@ -42,10 +42,7 @@ impl DirectResolver {
 
 impl Resolve for DirectResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        self.queries
-            .lock()
-            .expect("dns queries")
-            .push(name.as_str().to_string());
+        self.queries.lock().expect("dns queries").push(name.as_str().to_string());
         self.inner.resolve(name)
     }
 }
@@ -67,10 +64,7 @@ impl PolicyResolver {
 
 impl Resolve for PolicyResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let proxy_host = self
-            .proxy_host
-            .as_deref()
-            .is_some_and(|host| host.eq_ignore_ascii_case(name.as_str()));
+        let proxy_host = self.proxy_host.as_deref().is_some_and(|host| host.eq_ignore_ascii_case(name.as_str()));
         if self.delegated && !proxy_host {
             let addrs: Addrs = Box::new(std::iter::empty());
             return Box::pin(std::future::ready(Ok(addrs)));
