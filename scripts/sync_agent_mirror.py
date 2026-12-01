@@ -113,11 +113,21 @@ def manifest_for_site(source_repo):
 # from some networks while the Pages site is not.
 DOCS = [
     ("README.md", "README.md"),
+    # The Chinese README is a full mirror, stored next to README.md at the
+    # repository root and published next to it on the site as /README.zh-CN.md.
+    ("README.zh-CN.md", "README.zh-CN.md"),
     ("docs/embedding.md", "docs/embedding.md"),
     ("docs/wrapper-guide.md", "docs/wrapper-guide.md"),
     ("docs/provider-protocol.md", "docs/provider-protocol.md"),
+    ("docs/architecture.md", "docs/architecture.md"),
+    ("docs/testing.md", "docs/testing.md"),
+    ("docs/reference-coverage.md", "docs/reference-coverage.md"),
     ("bindings/ffi/rci.h", "rci.h"),
+    # Published twice: agent.md links it as /bindings/README.md, while the
+    # READMEs link it by its repository path, which has to resolve on the site
+    # too. Copies stay verbatim, so links do not need rewriting per location.
     ("bindings/ffi/README.md", "bindings/README.md"),
+    ("bindings/ffi/README.md", "bindings/ffi/README.md"),
 ]
 
 

@@ -27,6 +27,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-test
+      # Formatting and layout are gates, not review preferences: at the scale
+      # this library is headed for, a file that does one job and a module graph
+      # without a new cycle are what keep the tree navigable.
+      - name: Formatting matches rustfmt.toml
+        # `cargo fmt --all` would descend into `vendor/`, which holds crates
+        # with their own workspace roots. The tracked source of this repository
+        # is what the formatter owns.
+        run: rustfmt --edition 2021 --check $(git ls-files 'src/*.rs' 'src/**/*.rs' 'bindings/ffi/src/*.rs' 'bindings/ffi/tests/*.rs' 'tests/*.rs' 'examples/*.rs')
+      - name: Layout rules
+        run: python3 -I scripts/check_structure.py
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
@@ -55,7 +65,8 @@ jobs:
           # so an agent never needs raw.githubusercontent.com.
           for doc in ("README.md", "rci.h", "docs/embedding.md",
                       "docs/wrapper-guide.md", "docs/provider-protocol.md",
-                      "bindings/README.md"):
+                      "docs/architecture.md", "docs/testing.md",
+                      "README.zh-CN.md", "bindings/README.md"):
               assert os.path.isfile(os.path.join("website/public", doc)), doc
           manifest = json.load(open("website/public/.claude-plugin/marketplace.json"))
           entry = manifest["plugins"][0]
@@ -83,6 +94,29 @@ jobs:
           assert len(families) >= 25, f"only {len(families)} families"
           print(f"{len(real)} captures over {len(families)} families")
           PY
+
+  # A bottom-layer library must leave no reachable line untested. This runs the
+  # suite under a nightly compiler so `cfg(coverage_nightly)` turns the code's
+  # documented-unreachable markers on, then fails if any line that carries
+  # behaviour is uncovered. llvm-cov's closing-brace artifacts and the handful
+  # of BoringSSL-only guards are reported separately, not failed on.
+  coverage:
+    name: line coverage (every reachable line)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-coverage
+      - name: Coverage gate
+        run: bash scripts/coverage.sh
 
   consumer:
     name: downstream consumer without patches

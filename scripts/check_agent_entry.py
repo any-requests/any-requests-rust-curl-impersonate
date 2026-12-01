@@ -119,7 +119,9 @@ def check_site_docs():
     """Every document an agent.md link points at must be published here."""
     published = os.path.join(ROOT, "website", "public")
     for name in ("README.md", "rci.h", "docs/embedding.md", "docs/wrapper-guide.md",
-                 "docs/provider-protocol.md", "bindings/README.md"):
+                 "docs/provider-protocol.md", "docs/architecture.md",
+                 "docs/testing.md", "docs/reference-coverage.md",
+                 "README.zh-CN.md", "bindings/README.md"):
         path = os.path.join(published, name)
         assert os.path.isfile(path), f"{name} is not published"
     print("repository documents are published next to agent.md")
