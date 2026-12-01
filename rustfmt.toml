@@ -1,0 +1,28 @@
+# Formatting baseline for the library.
+#
+# `src/profile/generated.rs` is produced by `tools/gen_profiles.py` and already
+# matches rustfmt, so `cargo fmt --check` stays meaningful: every hand-written
+# file must be formatted, and a generator that drifts from the formatter shows
+# up as a failing check rather than as noise in review.
+#
+# Two choices matter for the coverage gate in `scripts/coverage.sh`:
+#
+#   * `max_width = 140` (rather than rustfmt's default 100). The gate runs on
+#     llvm-cov, which reports the region of an error-handling closure
+#     (`.map_err(|_| ...)?`) separately from the success path. A line that
+#     rustfmt breaks across `.map_err(...)` and `?` puts the `?` on its own
+#     line, and llvm-cov then counts that line as covered only when the error
+#     arm runs. Keeping the chain on one line keeps the success path and its
+#     error path on the same covered line.
+#   * `use_field_init_shorthand`, so struct literals stay one form.
+#
+# Only stable options are used, so `cargo fmt` works on the same toolchain the
+# crate builds with (`rust-version = 1.85`).
+edition = "2021"
+max_width = 140
+# `chain_width` defaults to 60% of `max_width`, which splits `.await`/`.map_err`
+# chains of ordinary length. Each split is a new llvm-cov region. Pin it to the
+# full width so a short chain stays one line, and one that does not fit is a
+# genuinely long expression worth seeing across lines.
+chain_width = 140
+use_field_init_shorthand = true

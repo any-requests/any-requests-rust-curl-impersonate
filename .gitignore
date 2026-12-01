@@ -31,3 +31,11 @@ server-url.txt
 /bindings/ffi/csharp/tests/obj/
 /bindings/ffi/dart/.dart_tool/
 /bindings/ffi/dart/pubspec.lock
+
+# React dev leftovers accidentally installed at the crate root. The site lives
+# in website/; nothing at the repository root builds these.
+/node_modules/
+/package.json
+/package-lock.json
+/src/App.tsx
+/src/main.tsx
