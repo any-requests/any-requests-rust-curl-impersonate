@@ -196,3 +196,29 @@ CI 的 `test` job 与 release 的 `test` job 都接入 2/3/4；1 随 `cargo test
 PHP/Ruby/C#/Dart 声明补齐（PHP 此前连 ABI 3 都没声明，一并补上并按 ABI 4 装载通过）；
 Python 增加 `Client.request_options`/`Client.cookies`，`smoke.py` 覆盖新路径；
 PHP 增加 `cookies()`/`requestWithOptions()` 并实测。
+
+## 2026-12-03 ABI 4 完整化：curl_cffi 全表面接进 Native 层
+
+对照 curl_cffi 0.15.0 的 `Session`/`RequestParams`/`ExtraFingerprints`/`Response`，
+把此前留作"下一批"的项全部补齐（状态表见 `goal-evidence/cffi-api-gap-analysis.md`）：
+
+- **指纹旋钮**：`options_json` 新增 `base_headers`、`ciphers`、`curves`、`sigalgs`、
+  `target_name`、`http2_settings`/`window_update`/`initial_window_size`/`streams`/
+  `no_priority`/`pseudo_order`、`extension_order`、`grease`、`alps`、
+  `cert_compression`、`session_ticket`、`pre_shared_key`、`signed_cert_timestamps`、
+  `status_request`、`trust_anchors`、`record_size_limit`、`delegated_credentials`、
+  `key_shares_limit`、`form_boundary`、`header_order`、`http3_*`、`quic_*`、`ws_*`、
+  `proxy_credential_no_reuse`。
+- **自定义指纹**：`ja3`/`akamai` 字符串（handle 与逐请求都支持），新增
+  `src/fingerprint/ja3.rs` 解析两张表；未知 cipher/group 在建句柄时就报错。
+- **文件上传**：`files` 生成 multipart，boundary 用预设的 WebKit/Firefox 风格。
+- **逐请求 TLS 覆盖**：`ciphers`/`curves`/`extension_order`/`ja3` 走
+  `RequestBuilder::emulation` + 客户的 `Group`，不重建连接池。
+- **重试与证书**：`retry`、`retry_statuses`、`ca_pem`；`ClientBuilder` 加
+  `retry`/`tls_cert_store`，crate 重导出 `RetryPolicy`/`CertStore`。
+- **新函数**：`rci_client_options`（ABI 4，第 25 个）回读句柄的 options，
+  ja3/akamai 已展开。
+
+验证：`cargo test --workspace` 全绿（304 + 50 等）；19 条 ABI 集成测试覆盖
+ja3/akamai、multipart、逐请求 ja3、retry、ca_pem、options 回读；
+Python 实测 options 展开正确、multipart 与逐请求 ja3 返回 200。
