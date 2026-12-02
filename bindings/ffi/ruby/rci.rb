@@ -196,7 +196,7 @@ end
 
 # The library: version, profile queries, client construction, registration.
 class Rci
-  # The 17 functions, with the argument count each declaration in rci.h has.
+  # The 22 functions, with the argument count each declaration in rci.h has.
   # Fiddle has no typed declarations: every argument travels as a pointer-sized
   # Integer and a String argument is converted to its address for the call, so
   # the count is all a caller supplies. tests/test_rci.rb asserts both names and

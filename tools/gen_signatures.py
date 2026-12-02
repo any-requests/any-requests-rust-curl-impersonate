@@ -18,6 +18,13 @@ import os
 import re
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+# One parser for every tool that reads rci.h, so the header's prototype shape
+# and its `@since` markers are understood the same way here and in
+# tools/check_abi.py.
+import abi_contract  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HEADER = os.path.join(ROOT, "bindings", "ffi", "rci.h")
 JAVA = os.path.join(
@@ -25,36 +32,10 @@ JAVA = os.path.join(
     "io", "github", "crawlerrequests", "impersonate", "RciLibrary.java",
 )
 
-# The same prototype pattern rci_bindings.py uses: a return type (maybe a
-# pointer), the name, and a parameter list.
-PROTOTYPE = re.compile(
-    r"^\s*(?P<ret>(?:const\s+)?\w+(?:\s+\w+)*\s*\*?)(?:\s*)"
-    r"(?P<name>rci_[a-z0-9_]+)"
-    r"\s*\((?P<params>[^;{}]*)\)\s*;",
-    re.MULTILINE,
-)
-
-PARAM_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\s*$")
-
 
 def parse_header(text):
     """Return [(return type, name, [(type, param name)]), ...] in header order."""
-    functions = []
-    for match in PROTOTYPE.finditer(text):
-        params = match.group("params").strip()
-        if not params or params == "void":
-            arguments = []
-        else:
-            arguments = []
-            for part in params.split(","):
-                spelling = " ".join(part.split())
-                name_match = PARAM_NAME.search(spelling)
-                if name_match is None:
-                    raise SystemExit(f"cannot read parameter {part!r}")
-                type_text = spelling[: name_match.start()].strip()
-                arguments.append((type_text, name_match.group(0)))
-        functions.append((" ".join(match.group("ret").split()), match.group("name"), arguments))
-    return functions
+    return [(function.returns, function.name, function.params) for function in abi_contract.parse_header(text)]
 
 
 # -- Java -----------------------------------------------------------------
@@ -75,6 +56,10 @@ def java_type(spelling, is_result):
     spelling = " ".join(spelling.split())
     if spelling in JAVA_SCALARS:
         return JAVA_SCALARS[spelling]
+    # A typedef'd callback is a nullable function pointer; JNA takes it as a
+    # raw address, which is also what a JNA Callback marshals to.
+    if spelling in ("RciHeadCallback", "RciChunkCallback"):
+        return "Pointer"
     if spelling.startswith("const ") and spelling.endswith("*"):
         inner = spelling[len("const "): -1].strip()
         if inner == "char":

@@ -99,6 +99,8 @@ def _argument_type(spelling: str) -> Any:
     spelling = " ".join(spelling.split())
     if spelling in _CTYPES:
         return _CTYPES[spelling]
+    if spelling in ("RciHeadCallback", "RciChunkCallback"):
+        return ctypes.c_void_p  # a nullable function pointer
     if spelling.startswith("const ") and spelling.endswith(" *"):
         inner = spelling[len("const "): -2].strip()
         if inner == "char":
@@ -181,6 +183,17 @@ _BUILTIN_SIGNATURES = {
     "rci_load_fingerprints": (ctypes.c_void_p, [ctypes.c_char_p], True),
     "rci_last_error": (ctypes.c_char_p, [], False),
     "rci_string_free": (None, [ctypes.c_void_p], False),
+    # ABI 3
+    "rci_request_stream": (
+        ctypes.c_void_p,
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p],
+        True,
+    ),
+    "rci_websocket_open": (ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p], True),
+    "rci_websocket_send": (ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int], True),
+    "rci_websocket_recv": (ctypes.c_void_p, [ctypes.c_void_p], True),
+    "rci_websocket_close": (ctypes.c_void_p, [ctypes.c_void_p], True),
 }
 
 

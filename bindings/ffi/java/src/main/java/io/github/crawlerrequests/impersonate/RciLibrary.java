@@ -62,6 +62,24 @@ public interface RciLibrary extends Library {
 
     Pointer rci_http3_get(String profile, String addr, String host, String path);
 
+    // -- ABI 3: streaming and WebSocket ---------------------------------------
+
+    /**
+     * Streamed request. The two callbacks are raw function pointers a caller
+     * hands in as {@code Pointer}; a JNA caller marshals them with
+     * {@code Callback#getFunctionPointer}. {@code userdata} comes back to both.
+     */
+    Pointer rci_request_stream(Pointer handle, String method, String url, String headers_json,
+                               String body, Pointer head, Pointer chunk, Pointer userdata);
+
+    Pointer rci_websocket_open(Pointer handle, String url, String headers_json);
+
+    Pointer rci_websocket_send(Pointer handle, Pointer payload, long length, int binary);
+
+    Pointer rci_websocket_recv(Pointer handle);
+
+    Pointer rci_websocket_close(Pointer handle);
+
     // -- handle introspection -------------------------------------------------
 
     Pointer rci_client_last_headers(Pointer handle);

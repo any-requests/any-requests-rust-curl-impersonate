@@ -161,15 +161,24 @@ const REQUIRED_EXTENSIONS: &[(&str, u16)] = &[
     ("utls_chrome62", 30032),
     ("utls_chrome70", 30032),
     ("utls_360_11_0", 30032),
-    // The draft trust-anchor extension, from Chrome 152's records on.
-    ("chromium156", 51764),
-    ("chromium157", 51764),
+    // The draft trust-anchor extension. Chrome 142 and later CFT captures
+    // carry it, so every record that declares it must send it.
+    ("chrome142_cft", 51764),
+    ("chrome143", 51764),
+    ("chrome145_cft", 51764),
+    ("chrome147", 51764),
+    ("chrome148", 51764),
+    ("chrome149", 51764),
+    ("chrome151_cft", 51764),
     ("chrome153", 51764),
     ("chrome154", 51764),
     ("chrome155", 51764),
     ("chrome158", 51764),
     ("chrome159", 51764),
     ("chrome160", 51764),
+    ("chromium156", 51764),
+    ("chromium157", 51764),
+    ("tlsclient_chrome146", 51764),
     ("tlsclient_chrome152", 51764),
 ];
 
@@ -278,9 +287,37 @@ fn explained_by_deviation(record: &fingerprint::Fingerprint, id: u16) -> bool {
             Some(at) => at,
             None => return clause.contains(&format!("extension {id} (")) || clause.ends_with(&format!("extension {id}")),
         };
-        clause[at..]
-            .split(|c: char| !c.is_ascii_digit())
-            .filter_map(|part| part.parse::<u16>().ok())
-            .any(|parsed| parsed == id)
+        clause[at..].split(|c: char| !c.is_ascii_digit()).filter_map(|part| part.parse::<u16>().ok()).any(|parsed| parsed == id)
     })
+}
+
+/// `REQUIRED_EXTENSIONS` must name exactly the records that declare those ids.
+/// A new Chrome record that carries 4832/30032/51764 but is not listed here
+/// would let the patch fall out of the build unnoticed for that record.
+#[test]
+fn required_extension_list_covers_every_declaring_record() {
+    let mut listed: Vec<(String, u16)> = Vec::new();
+    for (name, id) in REQUIRED_EXTENSIONS {
+        listed.push((name.to_string(), *id));
+    }
+    let mut declared: Vec<(String, u16)> = Vec::new();
+    for name in fingerprint::names() {
+        let Some(record) = Profile::find(name).and_then(|profile| profile.fingerprint()) else {
+            continue;
+        };
+        if record.extends.is_some() {
+            continue;
+        }
+        for id in [4832u16, 30032, 51764] {
+            if declares(record, id) {
+                declared.push((name.to_string(), id));
+            }
+        }
+    }
+    listed.sort();
+    declared.sort();
+    assert_eq!(
+        listed, declared,
+        "REQUIRED_EXTENSIONS drifted from the records: a record declaring 4832/30032/51764 is not listed"
+    );
 }
