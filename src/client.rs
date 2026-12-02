@@ -733,6 +733,20 @@ mod more_tests {
     }
 
     #[test]
+    fn the_insecure_builder_builds_and_keeps_the_profile() {
+        let client = Client::builder(Profile::find("chrome150").unwrap()).insecure(true).build().unwrap();
+        assert_eq!(client.profile().target(), "chrome150");
+        // The flag only reaches the connector; the prepared emulation is the
+        // preset's, so no fingerprint field changes.
+        assert_eq!(
+            client.prepared().emulation().tls_options.as_ref().unwrap().alpn_protocols.as_deref().map(<[wreq::tls::AlpnProtocol]>::len),
+            Some(2)
+        );
+        let verifying = Client::builder(Profile::find("chrome150").unwrap()).insecure(false).build().unwrap();
+        assert_eq!(verifying.profile().target(), "chrome150");
+    }
+
+    #[test]
     fn a_websocket_upgrade_is_built_from_either_tls_client() {
         let client = client("chrome150");
         let plain = client.websocket("wss://example.com");
@@ -744,6 +758,10 @@ mod more_tests {
         assert!(not_built.err().is_some_and(|error| error.is_not_built()));
 
         // With a WebSocket TLS override, the upgrade uses the second client.
+        // A WebSocket TLS override with `insecure` also rebuilds that client
+        // without the checks.
+        let loose = Client::builder(Profile::find("chrome150").unwrap()).ws_header("x-ws", "1").insecure(true).build().unwrap();
+        let _ = loose.websocket("wss://example.com");
         let overridden = Client::builder(Profile::find("chrome150").unwrap()).ws_header("x-ws", "1").build().unwrap();
         let upgrade = overridden.websocket_deflate("wss://example.com");
         assert_eq!(upgrade.headers(), &[("x-ws".to_string(), "1".to_string())]);

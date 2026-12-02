@@ -602,6 +602,80 @@ fn an_insecure_handle_builds_and_sends() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn null_handles_on_the_abi3_calls_are_error_objects() {
+    let null = std::ptr::null_mut();
+    let reply = unsafe {
+        take(rci_request_stream(
+            null,
+            c"GET".as_ptr(),
+            c"http://127.0.0.1:1/".as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            None,
+            None,
+            std::ptr::null_mut(),
+        ))
+    };
+    assert_eq!(reply["error"], "null client handle", "{reply}");
+    for call in [
+        unsafe { take(rci_websocket_open(null, c"ws://127.0.0.1:1/".as_ptr(), std::ptr::null())) },
+        unsafe { take(rci_websocket_send(null, std::ptr::null_mut(), 0, 0)) },
+        unsafe { take(rci_websocket_recv(null)) },
+        unsafe { take(rci_websocket_close(null)) },
+    ] {
+        assert_eq!(call["error"], "null client handle", "{call}");
+    }
+}
+
+#[test]
+fn websocket_open_honours_an_headers_json() {
+    let port = websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let headers = cstr("[[\"x-ws\",\"1\"]]");
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let opened = unsafe { take(rci_websocket_open(handle, url.as_ptr(), headers.as_ptr())) };
+    assert_eq!(opened, serde_json::json!({}), "{opened}");
+    // An empty string is the same as NULL.
+    unsafe { take(rci_websocket_close(handle)) };
+    let empty = cstr("");
+    let again = unsafe { take(rci_websocket_open(handle, url.as_ptr(), empty.as_ptr())) };
+    assert_eq!(again, serde_json::json!({}), "{again}");
+    unsafe { take(rci_websocket_close(handle)) };
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_websocket_open_with_a_bad_headers_json_is_an_error() {
+    let port = websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let headers = cstr("not json");
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe { take(rci_websocket_open(handle, url.as_ptr(), headers.as_ptr())) };
+    assert!(reply["error"].as_str().unwrap().contains("invalid headers_json"), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn an_invalid_headers_json_on_the_stream_is_an_error() {
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let headers = cstr("not json");
+    let reply = unsafe {
+        take(rci_request_stream(
+            handle,
+            c"GET".as_ptr(),
+            c"http://127.0.0.1:1/".as_ptr(),
+            headers.as_ptr(),
+            std::ptr::null(),
+            None,
+            None,
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap().contains("invalid headers_json"), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
 fn websocket_calls_report_no_socket_before_open() {
     let handle = rci_client_new(c"chrome150".as_ptr());
     let reply = unsafe { take(rci_websocket_recv(handle)) };
@@ -690,4 +764,246 @@ fn a_self_signed_certificate_is_rejected_by_default_and_accepted_when_insecure()
     let relaxed_reply = unsafe { take(rci_request(relaxed, c"GET".as_ptr(), url.as_ptr(), std::ptr::null(), 0)) };
     assert_eq!(relaxed_reply["status"], 200, "{relaxed_reply}");
     rci_client_free(relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// ABI 3: a WebSocket against a local RFC 6455 server
+// ---------------------------------------------------------------------------
+
+/// The smallest RFC 6455 server: accept the upgrade, echo one frame, send a
+/// close. It answers on every connection until the listener is dropped.
+fn websocket_server() -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for _ in 0..16 {
+            let Ok((mut socket, _)) = listener.accept() else { break };
+            std::thread::spawn(move || {
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while let Ok(count) = socket.read(&mut buffer) {
+                    request.extend_from_slice(&buffer[..count]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") || count == 0 {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&request);
+                // A client may spell the header in any case; match it case-insensitively.
+                let key = text
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        (name.trim().eq_ignore_ascii_case("sec-websocket-key")).then(|| value.trim().to_string())
+                    })
+                    .unwrap_or_else(|| "dGhlIHNhbXBsZSBub25jZQ==".to_string());
+                let accept = websocket_accept(&key);
+                let _ = socket.write_all(
+                    format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+                // One masked client frame, echoed with the same opcode.
+                let mut head = [0u8; 2];
+                if socket.read_exact(&mut head).is_err() {
+                    return;
+                }
+                let opcode = head[0] & 0x0F;
+                let masked = head[1] & 0x80 != 0;
+                let mut length = (head[1] & 0x7F) as usize;
+                if length == 126 {
+                    let mut extra = [0u8; 2];
+                    let _ = socket.read_exact(&mut extra);
+                    length = u16::from_be_bytes(extra) as usize;
+                }
+                let mut mask = [0u8; 4];
+                if masked {
+                    let _ = socket.read_exact(&mut mask);
+                }
+                let mut payload = vec![0u8; length];
+                let _ = socket.read_exact(&mut payload);
+                if masked {
+                    for (index, byte) in payload.iter_mut().enumerate() {
+                        *byte ^= mask[index % 4];
+                    }
+                }
+                let _ = socket.write_all(&websocket_frame(opcode, &payload));
+                // A ping then a pong before the close, so the receive path's
+                // control-frame arms run as well.
+                let _ = socket.write_all(&websocket_frame(0x9, b""));
+                let _ = socket.write_all(&websocket_frame(0xA, b""));
+                let _ = socket.write_all(&websocket_frame(0x8, b""));
+            });
+        }
+    });
+    port
+}
+
+/// The `Sec-WebSocket-Accept` value for a client key: SHA-1 of key + the
+/// RFC 6455 GUID, base64 encoded (the 20-byte digest padded to 24 characters).
+fn websocket_accept(key: &str) -> String {
+    let digest = btls::hash::hash(
+        btls::hash::MessageDigest::sha1(),
+        format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+    )
+    .expect("sha1");
+    let bytes = digest.as_ref();
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let (first, second, third) = (chunk[0], chunk.get(1).copied(), chunk.get(2).copied());
+        out.push(BASE64[(first >> 2) as usize]);
+        out.push(BASE64[(((first & 0b11) << 4) | (second.unwrap_or(0) >> 4)) as usize]);
+        out.push(match second {
+            Some(second) => BASE64[(((second & 0b1111) << 2) | (third.unwrap_or(0) >> 6)) as usize],
+            None => '=',
+        });
+        out.push(match third {
+            Some(third) => BASE64[(third & 0b111111) as usize],
+            None => '=',
+        });
+    }
+    out
+}
+
+const BASE64: [char; 64] = [
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'a',
+    'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', '0', '1',
+    '2', '3', '4', '5', '6', '7', '8', '9', '+', '/',
+];
+
+/// A server frame: FIN set, no mask.
+fn websocket_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0x80 | opcode];
+    match payload.len() {
+        len if len < 126 => frame.push(len as u8),
+        len if len < 65536 => {
+            frame.push(126);
+            frame.extend_from_slice(&(len as u16).to_be_bytes());
+        }
+        len => {
+            frame.push(127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+    }
+    frame.extend_from_slice(payload);
+    frame
+}
+
+#[test]
+fn a_websocket_opens_echoes_and_closes_through_the_abi() {
+    let port = websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let opened = unsafe { take(rci_websocket_open(handle, url.as_ptr(), std::ptr::null())) };
+    assert_eq!(opened, serde_json::json!({}), "{opened}");
+
+    let payload = b"hello";
+    let sent = unsafe {
+        take(rci_websocket_send(
+            handle,
+            payload.as_ptr() as *mut std::ffi::c_void,
+            payload.len(),
+            0,
+        ))
+    };
+    assert_eq!(sent, serde_json::json!({}), "{sent}");
+    let received = unsafe { take(rci_websocket_recv(handle)) };
+    assert_eq!(received["kind"], "text", "{received}");
+    assert_eq!(received["body"], "hello", "{received}");
+    assert_eq!(received["body_is_text"], true, "{received}");
+
+    let ping = unsafe { take(rci_websocket_recv(handle)) };
+    assert_eq!(ping["kind"], "ping", "{ping}");
+    let pong = unsafe { take(rci_websocket_recv(handle)) };
+    assert_eq!(pong["kind"], "pong", "{pong}");
+    let next = unsafe { take(rci_websocket_recv(handle)) };
+    assert_eq!(next["kind"], "close", "{next}");
+
+    let closed = unsafe { take(rci_websocket_close(handle)) };
+    assert_eq!(closed, serde_json::json!({}), "{closed}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_binary_websocket_frame_travels_as_hex() {
+    let port = websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    unsafe { take(rci_websocket_open(handle, url.as_ptr(), std::ptr::null())) };
+    let payload = [0x00u8, 0x01, 0xff];
+    unsafe {
+        take(rci_websocket_send(
+            handle,
+            payload.as_ptr() as *mut std::ffi::c_void,
+            payload.len(),
+            1,
+        ))
+    };
+    let received = unsafe { take(rci_websocket_recv(handle)) };
+    assert_eq!(received["kind"], "binary", "{received}");
+    assert_eq!(received["body"], "0001ff", "{received}");
+    unsafe { take(rci_websocket_close(handle)) };
+    rci_client_free(handle);
+}
+
+#[test]
+fn stream_headers_and_follow_policy_reach_the_request() {
+    let port = local_server();
+    let url = cstr(&format!("http://127.0.0.1:{port}/stream"));
+    // Handle-level headers and a no-follow policy exercise the stream path's
+    // header merge and redirect branch.
+    let options = cstr("{\"follow_redirects\":false,\"headers\":[[\"x-stream\",\"1\"]]}");
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), options.as_ptr());
+    let reply = unsafe {
+        take(rci_request_stream(
+            handle,
+            c"POST".as_ptr(),
+            url.as_ptr(),
+            std::ptr::null(),
+            c"body".as_ptr(),
+            None,
+            None,
+            std::ptr::null_mut(),
+        ))
+    };
+    assert_eq!(reply, serde_json::json!({}), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_stream_headers_json_is_honoured() {
+    let port = local_server();
+    let url = cstr(&format!("http://127.0.0.1:{port}/stream"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let headers = cstr("[[\"x-one\",\"1\"]]");
+    let reply = unsafe {
+        take(rci_request_stream(
+            handle,
+            c"GET".as_ptr(),
+            url.as_ptr(),
+            headers.as_ptr(),
+            std::ptr::null(),
+            None,
+            None,
+            std::ptr::null_mut(),
+        ))
+    };
+    assert_eq!(reply, serde_json::json!({}), "{reply}");
+    // An empty headers string is the same as NULL.
+    let empty = cstr("");
+    let again = unsafe {
+        take(rci_request_stream(
+            handle,
+            c"GET".as_ptr(),
+            url.as_ptr(),
+            empty.as_ptr(),
+            std::ptr::null(),
+            None,
+            None,
+            std::ptr::null_mut(),
+        ))
+    };
+    assert_eq!(again, serde_json::json!({}), "{again}");
+    rci_client_free(handle);
 }

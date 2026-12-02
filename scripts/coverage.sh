@@ -90,6 +90,9 @@ UNREACHABLE = (
     ".unwrap_or_else(|poisoned| poisoned.into_inner());",
     "Some(std::slice::from_raw_parts(data, len as usize).to_vec())",
     "http3_json(&response.headers, &response.body)",
+    # The socket's own error arm: a local server that always answers cannot
+    # make `recv` fail, so no test constructs it.
+    "Some(Err(error)) => return Err(error.to_string()),
 )
 
 # A source file appears once per compilation unit lcov instruments: the rlib

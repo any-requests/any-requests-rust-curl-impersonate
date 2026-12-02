@@ -745,20 +745,16 @@ pub extern "C" fn rci_websocket_send(handle: *mut RciClient, payload: *mut std::
         }
         // SAFETY: the handle is valid for the duration of the call by contract.
         let handle = unsafe { &*handle };
-        // A text frame borrows the payload as UTF-8; a binary one copies it.
-        // Both are read only when a socket is open, so a handle without one
-        // reports that instead of "null argument".
-        let pointer = payload as *const std::ffi::c_void;
-        let text_payload = match pointer {
-            pointer if !pointer.is_null() && binary == 0 => Some(unsafe { opt_str(pointer.cast()) }?.to_string()),
-            _ => None,
-        };
+        // The payload is `length` bytes, never a NUL-terminated string: a
+        // text frame is the UTF-8 of those bytes and a binary one is the bytes
+        // themselves. Reading past `length` (as a `CStr` would) can pick up
+        // unrelated memory.
+        let bytes = unsafe { opt_bytes(payload.cast(), length) }?;
         let message = if binary != 0 {
-            rust_curl_impersonate::Message::Binary(rust_curl_impersonate::Bytes::copy_from_slice(unsafe {
-                opt_bytes(pointer.cast(), length)
-            }?))
+            rust_curl_impersonate::Message::Binary(rust_curl_impersonate::Bytes::copy_from_slice(bytes))
         } else {
-            rust_curl_impersonate::Message::Text(text_payload.unwrap_or_default().into())
+            let text = std::str::from_utf8(bytes).map_err(|error| format!("a text WebSocket frame must be UTF-8: {error}"))?;
+            rust_curl_impersonate::Message::Text(text.into())
         };
         off_runtime(|| {
             handle.runtime.block_on(async {
