@@ -2,7 +2,10 @@
 members = ["bindings/ffi"]
 # Path dependencies inside the repository are not workspace members: their
 # tests/benches need upstream-only dev-dependencies and must not run here.
-exclude = ["vendor/wreq", "vendor/quinn", "vendor/quinn-proto"]
+# `vendor/btls*` and `vendor/tokio-btls` are excluded for the same reason; the
+# `btls-sys` test target trips `unnecessary_transmute`/`malloc` lints that the
+# upstream crate has not fixed.
+exclude = ["vendor/wreq", "vendor/quinn", "vendor/quinn-proto", "vendor/btls", "vendor/btls-sys", "vendor/tokio-btls", "vendor/tiny-hex"]
 resolver = "2"
 
 [package]

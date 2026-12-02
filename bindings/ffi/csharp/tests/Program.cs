@@ -74,7 +74,7 @@ namespace RciTests
                 Check("every function rci.h declares is imported",
                       declared.Except(bound).Any() == false,
                       string.Join(", ", declared.Except(bound)));
-                Check("rci.h exposes 17 functions", declared.Count == 17, declared.Count.ToString());
+                Check("rci.h exposes 22 functions", declared.Count == 22, declared.Count.ToString());
             }
             else
             {

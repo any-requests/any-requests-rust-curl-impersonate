@@ -304,6 +304,26 @@ class RciLibrary {
       dynamicLibrary.lookupFunction<_CStringNative, _CStringDart>('rci_load_fingerprints');
   late final _FreeStringDart _stringFree =
       dynamicLibrary.lookupFunction<_FreeStringNative, _FreeStringDart>('rci_string_free');
+  // ABI 3: the callback types are opaque pointers here; a Dart caller that
+  // wants the chunked body uses the raw function pointer form.
+  late final Pointer Function(Pointer, Pointer, Pointer, Pointer, Pointer, Pointer,
+              Pointer, Pointer) _requestStream = dynamicLibrary.lookupFunction<
+      Pointer Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
+          Pointer<Utf8>, Pointer, Pointer, Pointer),
+      Pointer Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
+          Pointer<Utf8>, Pointer, Pointer, Pointer)>('rci_request_stream');
+  late final Pointer Function(Pointer, Pointer, Pointer) _websocketOpen =
+      dynamicLibrary.lookupFunction<Pointer Function(IntPtr, Pointer<Utf8>, Pointer<Utf8>),
+          Pointer Function(IntPtr, Pointer<Utf8>, Pointer<Utf8>)>('rci_websocket_open');
+  late final Pointer Function(Pointer, Pointer, IntPtr, int) _websocketSend =
+      dynamicLibrary.lookupFunction<Pointer Function(IntPtr, Pointer<Void>, IntPtr, Int),
+          Pointer Function(IntPtr, Pointer<Void>, IntPtr, Int)>('rci_websocket_send');
+  late final Pointer Function(Pointer) _websocketRecv =
+      dynamicLibrary.lookupFunction<Pointer Function(IntPtr), Pointer Function(IntPtr)>(
+          'rci_websocket_recv');
+  late final Pointer Function(Pointer) _websocketClose =
+      dynamicLibrary.lookupFunction<Pointer Function(IntPtr), Pointer Function(IntPtr)>(
+          'rci_websocket_close');
 
   static String libraryName() {
     if (Platform.isMacOS) return 'librust_curl_impersonate_ffi.dylib';

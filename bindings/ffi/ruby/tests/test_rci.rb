@@ -46,7 +46,7 @@ if File.exist?(HEADER)
   bound = Rci::DECLARATIONS.keys.map(&:to_s).uniq
   check('the binding declares every function rci.h declares', (declared - bound).empty?,
         (declared - bound).join(', '))
-  check('rci.h exposes 17 functions', declared.size == 17, declared.size.to_s)
+  check('rci.h exposes 22 functions', declared.size == 22, declared.size.to_s)
 else
   check('rci.h is available to compare against', false, HEADER)
 end

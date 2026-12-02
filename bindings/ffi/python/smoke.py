@@ -131,7 +131,7 @@ def expect(label, value):
 
 
 print("abi version:", lib.rci_version())
-check("abi version is 2", lib.rci_version() == 2)
+check("abi version is 3", lib.rci_version() == 3)
 
 targets = take(lib.rci_targets())
 expect("48 targets", len(targets) == 48)
@@ -210,8 +210,10 @@ reply = take(lib.rci_get(b"chrome150", BASE.encode() + b"/index.html"))
 check("rci_get status 200", reply.get("status") == 200)
 
 # HTTP/3 against a QUIC server when RCI_H3_ADDR is provided.
-# RCI_H3_PROFILE defaults to chrome152: chrome160 is captured but its ML-DSA
-# signature algorithms are a recorded deviation, so some servers reject it.
+# RCI_H3_PROFILE defaults to chrome152. chrome160 reproduces its capture
+# exactly now that the vendored BoringSSL patch (ML-DSA, extension 4832) is in
+# the default build; a peer that rejects the draft ML-DSA code points is why
+# chrome152 stays the default.
 h3_addr = os.environ.get("RCI_H3_ADDR")
 if h3_addr:
     profile = os.environ.get("RCI_H3_PROFILE", "chrome152")

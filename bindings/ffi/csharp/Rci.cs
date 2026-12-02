@@ -495,6 +495,10 @@ namespace Rci
         private delegate void OneHandleVoidFn(IntPtr handle);
         private delegate void OnePointerVoidFn(IntPtr pointer);
         private delegate IntPtr LastErrorFn();
+        private delegate IntPtr StreamFn(IntPtr handle, IntPtr method, IntPtr url, IntPtr headers,
+            IntPtr body, IntPtr head, IntPtr chunk, IntPtr userdata);
+        private delegate IntPtr ThreePointerStringFn(IntPtr handle, IntPtr first, IntPtr second);
+        private delegate IntPtr SendFn(IntPtr handle, IntPtr payload, nuint length, int binary);
 
         internal static uint rci_version() => Marshal.GetDelegateForFunctionPointer<VersionFn>(Function("rci_version"))();
         internal static IntPtr rci_targets() => Marshal.GetDelegateForFunctionPointer<NoArgStringFn>(Function("rci_targets"))();
@@ -513,6 +517,14 @@ namespace Rci
         internal static string rci_last_error() => Marshal.PtrToStringUTF8(Marshal.GetDelegateForFunctionPointer<LastErrorFn>(Function("rci_last_error"))()) ?? "";
         internal static IntPtr rci_load_fingerprints(IntPtr json) => Marshal.GetDelegateForFunctionPointer<OneStringFn>(Function("rci_load_fingerprints"))(json);
         internal static void rci_string_free(IntPtr text) => Marshal.GetDelegateForFunctionPointer<OnePointerVoidFn>(Function("rci_string_free"))(text);
+
+        // ABI 3. The two stream callbacks are raw function pointers; a managed
+        // caller marshals them with Marshal.GetFunctionPointerForDelegate.
+        internal static IntPtr rci_request_stream(IntPtr handle, IntPtr method, IntPtr url, IntPtr headers, IntPtr body, IntPtr head, IntPtr chunk, IntPtr userdata) => Marshal.GetDelegateForFunctionPointer<StreamFn>(Function("rci_request_stream"))(handle, method, url, headers, body, head, chunk, userdata);
+        internal static IntPtr rci_websocket_open(IntPtr handle, IntPtr url, IntPtr headers) => Marshal.GetDelegateForFunctionPointer<ThreePointerStringFn>(Function("rci_websocket_open"))(handle, url, headers);
+        internal static IntPtr rci_websocket_send(IntPtr handle, IntPtr payload, nuint length, int binary) => Marshal.GetDelegateForFunctionPointer<SendFn>(Function("rci_websocket_send"))(handle, payload, length, binary);
+        internal static IntPtr rci_websocket_recv(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_websocket_recv"))(handle);
+        internal static IntPtr rci_websocket_close(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_websocket_close"))(handle);
 
         /// <summary>
         /// Allocates a NUL-terminated UTF-8 buffer for the duration of `body` and

@@ -451,6 +451,51 @@ fn patched_mldsa() -> bool {
         .is_ok()
 }
 
+/// Every record that carries raw signature code points must still build a
+/// client. The Chrome 156+ records ship `sigalg_codes` including ML-DSA
+/// (0x0904/0x0905/0x0906) and a GREASE value; a stock BoringSSL rejects an
+/// unknown code point in `SSL_CTX_set_verify_algorithm_prefs` and fails the
+/// whole handle, so `rci_client_new("chrome160")` returned NULL with
+/// "signature algorithm preferences were rejected". The fix trims the list to
+/// what the linked build carries, so construction never fails on a codepoint.
+///
+/// This is the gap that let the bug ship: no test built a Chrome 155+ record,
+/// so only a non-Rust binding noticed. It walks every record with raw codes,
+/// not just Chrome, because ML-DSA is not the only value a stock build drops
+/// (Android OkHttp's SHA-1 and DSA codes are too).
+#[test]
+fn every_record_with_raw_sigalgs_still_builds_a_client() {
+    let mut checked = 0;
+    for name in rust_curl_impersonate::fingerprint::names() {
+        let Some(profile) = Profile::find(name) else { continue };
+        let Some(record) = profile.fingerprint() else { continue };
+        if record.tls.sigalg_codes.is_none() {
+            continue;
+        }
+        let built = Client::new(profile);
+        assert!(
+            built.is_ok(),
+            "{name} carries sigalg_codes but failed to build a client: {:?}",
+            built.err()
+        );
+        checked += 1;
+    }
+    assert!(checked >= 10, "expected many records with raw sigalgs, checked {checked}");
+}
+
+/// The captured ML-DSA code points reach the wire only when the linked BoringSSL
+/// is the patched build; otherwise the record still builds with the unknown
+/// codes trimmed. Both cases are contract: a stock downloader must not get a
+/// NULL handle.
+#[tokio::test]
+async fn chrome160_builds_with_or_without_the_mldsa_patch() {
+    let ids = read_client_hello_extension_ids(&client("chrome160")).await;
+    // The signature_algorithm extension is present either way; what differs is
+    // whether it carries ML-DSA, which the patched build sends.
+    assert!(ids.contains(&13), "chrome160 sent no signature_algorithms: {ids:?}");
+    let _ = patched_mldsa();
+}
+
 /// Read one TLS record off a local socket: the record body (a handshake
 /// message), or a panic when the peer sent something else.
 async fn read_client_hello_record(client: &Client) -> Vec<u8> {
@@ -776,5 +821,69 @@ async fn android_webview125_matches_the_phone_with_or_without_padding() {
         "android_webview125 hashed to c = {actual}: {:?}, {} bytes",
         hello.extensions,
         hello.length
+    );
+}
+
+/// Every Chrome 156+ record declares the private extensions Chrome sends there:
+/// 4832 (server padding request), an id-bearing trust-anchor list (51764), and
+/// a signature-algorithm list with ML-DSA and GREASE. The shipped build links
+/// the vendored BoringSSL copy, so all of them must reach the wire. A build
+/// that silently dropped one made `chrome160`'s JA4 differ from its capture by
+/// one extension for every downloader; this reads the ClientHello to catch it.
+#[tokio::test]
+async fn chrome_156_and_up_records_send_their_private_extensions() {
+    let hello = read_client_hello(&client("chrome160")).await;
+    assert!(hello.extensions.contains(&4832), "chrome160 dropped 4832: {:?}", hello.extensions);
+    assert!(hello.extensions.contains(&51764), "chrome160 dropped 51764: {:?}", hello.extensions);
+    // The signature list carries ML-DSA (0x0904..=0x0906) and a GREASE code.
+    let grease = hello.sigalgs.iter().copied().any(is_grease);
+    assert!(grease, "chrome160 sent no sigalg GREASE: {:04x?}", hello.sigalgs);
+    for code in [0x0904u16, 0x0905, 0x0906] {
+        assert!(
+            hello.sigalgs.contains(&code),
+            "chrome160 dropped {code:#06x}: {:04x?}",
+            hello.sigalgs
+        );
+    }
+    // The old ChannelID extension belongs to Chrome 58-70, not to 156+.
+    assert!(
+        !hello.extensions.contains(&30032),
+        "chrome160 invented 30032: {:?}",
+        hello.extensions
+    );
+}
+
+/// The records whose capture carries the empty ChannelID (Chrome 58/62/70)
+/// must send it. It needs the same vendored patch as 4832; a stock build cannot
+/// write the symbol, so this is also the regression guard for "the patch is in
+/// the default build".
+#[tokio::test]
+async fn chrome_58_to_70_records_send_the_empty_channel_id_extension() {
+    for name in ["utls_chrome58", "utls_chrome62", "utls_chrome70"] {
+        let ids = read_client_hello_extension_ids(&client(name)).await;
+        assert!(ids.contains(&30032), "{name} dropped ChannelID: {ids:?}");
+    }
+}
+
+/// A record's `deviations` must not hide a field the linked build cannot send.
+/// `chrome160` declares 4832, a trust-anchor list and raw ML-DSA codes; with the
+/// vendored patch every one of them goes out, so the record stays `exact`. If a
+/// future build loses the patch, `policy::extensions_not_sendable` names the
+/// field and this test's other direction (an empty note) is what fails first.
+#[test]
+fn chrome160_is_exact_because_its_extensions_are_sendable() {
+    let record = Profile::find("chrome160").unwrap().fingerprint().unwrap();
+    assert_eq!(record.fidelity, Some(rust_curl_impersonate::fingerprint::Fidelity::Exact));
+    assert!(
+        record.deviation().is_none(),
+        "chrome160 has recorded deviations: {:?}",
+        record.deviation()
+    );
+    // The capability question the deviation is derived from: with the vendor
+    // patch the shipped build says yes, and the note is empty.
+    assert!(
+        record.deviation_against_linked_build().is_none(),
+        "chrome160 claims exact while the build drops: {:?}",
+        record.deviation_against_linked_build()
     );
 }

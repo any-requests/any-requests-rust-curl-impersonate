@@ -206,7 +206,10 @@ class Rci
     rci_client_new: 1, rci_client_new_with_options: 2, rci_client_free: 1,
     rci_client_profile: 1, rci_request: 5, rci_request_with: 5, rci_get: 2,
     rci_http3_get: 4, rci_client_last_headers: 1, rci_client_activity: 1,
-    rci_last_error: 0, rci_load_fingerprints: 1, rci_string_free: 1
+    rci_last_error: 0, rci_load_fingerprints: 1, rci_string_free: 1,
+    # ABI 3
+    rci_request_stream: 8, rci_websocket_open: 3, rci_websocket_send: 4,
+    rci_websocket_recv: 1, rci_websocket_close: 1
   }.freeze
 
   OPTION_KEYS = %w[
