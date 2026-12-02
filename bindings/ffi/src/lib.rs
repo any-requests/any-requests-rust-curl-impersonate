@@ -947,6 +947,9 @@ struct RequestOptions {
     /// Override the advertised `Accept-Encoding` for this one request.
     #[serde(default)]
     accept_encoding: Option<String>,
+    /// Cap on redirects for this request; unset keeps the handle's policy.
+    #[serde(default)]
+    max_redirects: Option<usize>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -1227,12 +1230,21 @@ pub extern "C" fn rci_request_with_options(
                 }
 
                 let mut request = handle.client.request(method, request_url);
-                if let Some(allow) = options.allow_redirects {
+                // The per-request redirect policy: `max_redirects` wins over
+                // the boolean when both are set.
+                if let Some(limit) = options.max_redirects {
+                    request = request.redirect(redirect::Policy::limited(limit));
+                } else if let Some(allow) = options.allow_redirects {
                     if allow {
                         request = request.redirect(redirect::Policy::limited(10));
                     } else {
                         request = request.redirect(redirect::Policy::none());
                     }
+                }
+                if options.http1_only == Some(true) {
+                    // Per-request HTTP/1.1: the transport honours the version
+                    // on the request, so this does not rebuild the client.
+                    request = request.set_version(rust_curl_impersonate::Version::HTTP_11);
                 }
                 for (name, value) in options.headers.iter().flatten() {
                     request = request.header(name, value);
