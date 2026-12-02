@@ -145,6 +145,25 @@ class RciClient
         return $this->rci->json($this->rci->ffi->rci_client_last_headers($this->handle), 'last_headers');
     }
 
+    /** The cookie jar: name/value/domain/path/secure/http_only/expires. */
+    public function cookies(): array
+    {
+        $this->check();
+        return $this->rci->json($this->rci->ffi->rci_client_cookies($this->handle), 'cookies')['cookies'] ?? [];
+    }
+
+    /** One request with per-request options (query, JSON/form body, auth, timeout, redirect, HTTP/3). */
+    public function requestWithOptions(string $method, string $url, array $options = []): RciResponse
+    {
+        $this->check();
+        return new RciResponse(
+            $this->rci->json(
+                $this->rci->ffi->rci_request_with_options($this->handle, $method, $url, json_encode($options)),
+                'response'
+            )
+        );
+    }
+
     public function activity(): array
     {
         $this->check();
