@@ -1,0 +1,311 @@
+diff --git a/include/openssl/ssl.h b/include/openssl/ssl.h
+index dd81949..e2574c4 100644
+--- a/include/openssl/ssl.h
++++ b/include/openssl/ssl.h
+@@ -5267,6 +5267,27 @@ OPENSSL_EXPORT void SSL_CTX_set_retain_only_sha256_of_client_certs(SSL_CTX *ctx,
+ // GREASE. See RFC 8701.
+ OPENSSL_EXPORT void SSL_CTX_set_grease_enabled(SSL_CTX *ctx, int enabled);
+ 
++// SSL_CTX_set_grease_skip_ciphers keeps GREASE out of the cipher list while
++// leaving it in the other lists. Some clients grease only the key share.
++OPENSSL_EXPORT void SSL_CTX_set_grease_skip_ciphers(SSL_CTX *ctx, int skip);
++
++// SSL_CTX_set_offer_npn makes ClientHellos carry the deprecated NPN extension
++// (13172) at TLS 1.2, the way iOS 11/12 Safari did. No protocol is negotiated.
++OPENSSL_EXPORT void SSL_CTX_set_offer_npn(SSL_CTX *ctx, int enabled);
++
++// SSL_CTX_set_server_padding_request configures the value sent in Chromium's
++// server padding request extension (4832). A negative |value| disables the
++// extension; 0..65535 is sent verbatim as the extension's u16 payload.
++OPENSSL_EXPORT void SSL_CTX_set_server_padding_request(SSL_CTX *ctx, int value);
++
++// SSL_CTX_set_channel_id_offer makes ClientHellos carry the deprecated
++// ChannelID extension (30032) with an empty payload.
++OPENSSL_EXPORT void SSL_CTX_set_channel_id_offer(SSL_CTX *ctx, int enabled);
++
++// SSL_CTX_set_force_padding_len sends the padding extension (21) with exactly
++// |len| bytes, whatever the ClientHello size. Pass SIZE_MAX to disable.
++OPENSSL_EXPORT void SSL_CTX_set_force_padding_len(SSL_CTX *ctx, size_t len);
++
+ // SSL_CTX_set_permute_extensions configures whether sockets on |ctx| should
+ // permute extensions. For now, this is only implemented for the ClientHello.
+ OPENSSL_EXPORT void SSL_CTX_set_permute_extensions(SSL_CTX *ctx, int enabled);
+diff --git a/ssl/extensions.cc b/ssl/extensions.cc
+index 1240cc6..af466d3 100644
+--- a/ssl/extensions.cc
++++ b/ssl/extensions.cc
+@@ -1113,12 +1113,12 @@ static bool ext_npn_add_clienthello(const SSL_HANDSHAKE *hs, CBB *out,
+                                     CBB *out_compressible,
+                                     ssl_client_hello_type_t type) {
+   const SSL *const ssl = hs->ssl;
+-  if (ssl->ctx->next_proto_select_cb == nullptr ||
++  if (!ssl->config->offer_npn && (ssl->ctx->next_proto_select_cb == nullptr ||
+       // Do not allow NPN to change on renegotiation.
+       ssl->s3->initial_handshake_complete ||
+       // NPN is not defined in DTLS or TLS 1.3.
+       SSL_is_dtls(ssl) || hs->min_version >= TLS1_3_VERSION ||
+-      type == ssl_client_hello_inner) {
++      type == ssl_client_hello_inner)) {
+     return true;
+   }
+ 
+@@ -1558,6 +1558,13 @@ static bool ext_channel_id_add_clienthello(const SSL_HANDSHAKE *hs, CBB *out,
+                                            CBB *out_compressible,
+                                            ssl_client_hello_type_t type) {
+   const SSL *const ssl = hs->ssl;
++  if (hs->config->channel_id_offer && !SSL_is_dtls(ssl) &&
++      type != ssl_client_hello_outer) {
++    // Legacy emulation: advertise ChannelID with an empty payload, without
++    // needing a key the server could verify.
++    return CBB_add_u16(out, TLSEXT_TYPE_channel_id) &&
++           CBB_add_u16(out, 0 /* length */);
++  }
+   if (!hs->config->channel_id_private || SSL_is_dtls(ssl) ||
+       // Don't offer Channel ID in ClientHelloOuter. ClientHelloOuter handshakes
+       // are not authenticated for the name that can learn the Channel ID.
+@@ -3584,6 +3591,25 @@ static bool record_size_limit_add_serverhello(SSL_HANDSHAKE* hs, CBB* out) {
+ }
+ 
+ // kExtensions contains all the supported extensions.
++// Chromium's server padding request extension (4832). Chrome sends it with
++// payload 0 to ask the server to pad its response. It is not a standard TLS
++// extension and upstream BoringSSL does not implement it.
++static bool ext_server_padding_add_clienthello(const SSL_HANDSHAKE *hs,
++                                               CBB *out, CBB *out_compressible,
++                                               ssl_client_hello_type_t type) {
++  if (type == ssl_client_hello_inner) {
++    return true;
++  }
++  const int16_t value = hs->ssl->ctx->server_padding_request;
++  if (value < 0) {
++    return true;
++  }
++  CBB contents;
++  return CBB_add_u16(out, 4832) &&
++         CBB_add_u16_length_prefixed(out, &contents) &&
++         CBB_add_u16(&contents, (uint16_t)value) && CBB_flush(out);
++}
++
+ static const struct tls_extension kExtensions[] = {
+     {
+         TLSEXT_TYPE_server_name,
+@@ -3794,6 +3820,14 @@ static const struct tls_extension kExtensions[] = {
+       record_size_limit_parse_clienthello,
+       record_size_limit_add_serverhello,
+     },
++    {
++        // Chromium's server padding request, extension 4832.
++        4832,
++        ext_server_padding_add_clienthello,
++        forbid_parse_serverhello,
++        ignore_parse_clienthello,
++        dont_add_serverhello,
++    },
+ };
+ 
+ #define kNumExtensions (sizeof(kExtensions) / sizeof(struct tls_extension))
+@@ -4104,7 +4138,10 @@ bool ssl_add_clienthello_tlsext(SSL_HANDSHAKE *hs, CBB *out, CBB *out_encoded,
+     // The final extension must be non-empty. WebSphere Application
+     // Server 7.0 is intolerant to the last extension being zero-length. See
+     // https://crbug.com/363583.
+-    if (last_was_empty && psk_extension_len == 0) {
++    if (last_was_empty && psk_extension_len == 0 &&
++        hs->config->force_padding_len == SIZE_MAX) {
++      // Only when BoringSSL decides padding itself; a preset that states its
++      // own padding must get exactly that.
+       padding_len = 1;
+       // The addition of the padding extension may push us into the F5 bug.
+       header_len += 4 + padding_len;
+@@ -4114,7 +4151,21 @@ bool ssl_add_clienthello_tlsext(SSL_HANDSHAKE *hs, CBB *out, CBB *out_encoded,
+     //
+     // NB: because this code works out the length of all existing extensions
+     // it MUST always appear last (save for any PSK extension).
+-    if (header_len > 0xff && header_len < 0x200) {
++    bool emit_padding = false;
++    if (hs->config->force_padding_len != SIZE_MAX - 1) {
++      // Legacy emulation. |force_padding_len| holds the captured payload
++      // length; SIZE_MAX - 1 means the capture had no padding extension at
++      // all. Zero is a legal length (an empty padding extension).
++      if (hs->config->force_padding_len == SIZE_MAX) {
++        // Not overridden: fall through to BoringSSL's own rule below.
++        ;
++      } else {
++        padding_len = hs->config->force_padding_len;
++        emit_padding = true;
++      }
++    }
++    if (!emit_padding && hs->config->force_padding_len == SIZE_MAX &&
++        header_len > 0xff && header_len < 0x200) {
+       // If our calculations already included a padding extension, remove that
+       // factor because we're about to change its length.
+       if (padding_len != 0) {
+@@ -4132,7 +4183,11 @@ bool ssl_add_clienthello_tlsext(SSL_HANDSHAKE *hs, CBB *out, CBB *out_encoded,
+       }
+     }
+ 
+-    if (padding_len != 0 &&
++    // Emit when the preset asked for it (|emit_padding|, where zero is a
++    // legal payload length), or when BoringSSL's own rule above produced a
++    // length.
++    if ((emit_padding || (hs->config->force_padding_len == SIZE_MAX &&
++                          padding_len != 0)) &&
+         !add_padding_extension(&extensions, TLSEXT_TYPE_padding, padding_len)) {
+       return false;
+     }
+diff --git a/ssl/handshake_client.cc b/ssl/handshake_client.cc
+index 1380bea..98ae7ba 100644
+--- a/ssl/handshake_client.cc
++++ b/ssl/handshake_client.cc
+@@ -104,7 +104,7 @@ static bool ssl_write_client_cipher_list(const SSL_HANDSHAKE *hs, CBB *out,
+   }
+ 
+   // Add a fake cipher suite. See RFC 8701.
+-  if (ssl->ctx->grease_enabled &&
++  if (ssl->ctx->grease_enabled && !ssl->config->grease_skip_ciphers &&
+       !CBB_add_u16(&child, ssl_get_grease_value(hs, ssl_grease_cipher))) {
+     return false;
+   }
+diff --git a/ssl/internal.h b/ssl/internal.h
+index c80e565..534733c 100644
+--- a/ssl/internal.h
++++ b/ssl/internal.h
+@@ -3374,6 +3374,21 @@ struct SSL_CONFIG {
+   // that we'll accept Channel IDs from clients. It is ignored on the client.
+   bool channel_id_enabled : 1;
+ 
++  // channel_id_offer sends the deprecated ChannelID extension (30032) with an
++  // empty payload, which is what Chrome 58-70 did.
++  bool channel_id_offer : 1;
++
++  // force_padding_len mirrors SSL_CTX's value; SIZE_MAX disables it.
++  size_t force_padding_len;
++
++  // grease_skip_ciphers mirrors SSL_CTX's value: keep GREASE out of the
++  // cipher list while the other lists still carry it.
++  bool grease_skip_ciphers : 1;
++
++  // offer_npn sends the deprecated NPN extension (13172) the way iOS 11/12
++  // Safari did, even though no protocol can be negotiated through it.
++  bool offer_npn : 1;
++
+   // If enforce_rsa_key_usage is true, the handshake will fail if the
+   // keyUsage extension is present and incompatible with the TLS usage.
+   // This field is not read until after certificate verification.
+@@ -4043,9 +4058,31 @@ struct ssl_ctx_st : public bssl::RefCounted<ssl_ctx_st> {
+   // advertise support.
+   bool channel_id_enabled : 1;
+ 
++  // channel_id_offer asks ClientHellos for the empty ChannelID extension used
++  // by Chrome 58-70.
++  bool channel_id_offer : 1;
++
+   // grease_enabled is whether GREASE (RFC 8701) is enabled.
+   bool grease_enabled : 1;
+ 
++  // grease_suppress_lists names lists GREASE must skip even when
++  // `grease_enabled` is on. A capture may grease one list and not another
++  // (Nike's Android app greases only the key share), which the single switch
++  // cannot express.
++  bool grease_skip_ciphers : 1;
++
++  // offer_npn sends the deprecated NPN extension (13172) at TLS 1.2, the way
++  // iOS 11/12 Safari did.
++  bool offer_npn : 1;
++
++  // force_padding_len sends the RFC 7685 padding extension with exactly this
++  // payload length, regardless of the ClientHello size. `SIZE_MAX` disables it.
++  size_t force_padding_len;
++
++  // server_padding_request is the value sent in Chromium's server padding
++  // request extension (4832). A negative value disables the extension.
++  int16_t server_padding_request;
++
+   // permute_extensions is whether to permute extensions when sending messages.
+   bool permute_extensions : 1;
+ 
+diff --git a/ssl/ssl_lib.cc b/ssl/ssl_lib.cc
+index 117b9c9..98e6a3b 100644
+--- a/ssl/ssl_lib.cc
++++ b/ssl/ssl_lib.cc
+@@ -395,7 +395,13 @@ ssl_ctx_st::ssl_ctx_st(const SSL_METHOD *ssl_method)
+       ocsp_stapling_enabled(false),
+       signed_cert_timestamps_enabled(false),
+       channel_id_enabled(false),
++      channel_id_offer(false),
+       grease_enabled(false),
++      grease_skip_ciphers(false),
++      offer_npn(false),
++      force_padding_len(SIZE_MAX),
++      server_padding_request(-1),
++
+       permute_extensions(false),
+       disable_second_keyshare(false),
+       allow_unknown_alpn_protos(false),
+@@ -561,6 +567,10 @@ SSL *SSL_new(SSL_CTX *ctx) {
+   ssl->config->psk_server_callback = ctx->psk_server_callback;
+ 
+   ssl->config->channel_id_enabled = ctx->channel_id_enabled;
++  ssl->config->channel_id_offer = ctx->channel_id_offer;
++  ssl->config->force_padding_len = ctx->force_padding_len;
++  ssl->config->grease_skip_ciphers = ctx->grease_skip_ciphers;
++  ssl->config->offer_npn = ctx->offer_npn;
+   ssl->config->channel_id_private = UpRef(ctx->channel_id_private);
+ 
+   ssl->config->signed_cert_timestamps_enabled =
+@@ -585,6 +595,9 @@ SSL_CONFIG::SSL_CONFIG(SSL *ssl_arg)
+       signed_cert_timestamps_enabled(false),
+       ocsp_stapling_enabled(false),
+       channel_id_enabled(false),
++      channel_id_offer(false),
++      force_padding_len(SIZE_MAX),
++      grease_skip_ciphers(false),
+       enforce_rsa_key_usage(true),
+       retain_only_sha256_of_client_certs(false),
+       handoff(false),
+@@ -3152,6 +3165,26 @@ void SSL_CTX_set_grease_enabled(SSL_CTX *ctx, int enabled) {
+   ctx->grease_enabled = !!enabled;
+ }
+ 
++void SSL_CTX_set_grease_skip_ciphers(SSL_CTX *ctx, int skip) {
++  ctx->grease_skip_ciphers = !!skip;
++}
++
++void SSL_CTX_set_offer_npn(SSL_CTX *ctx, int enabled) {
++  ctx->offer_npn = !!enabled;
++}
++
++void SSL_CTX_set_server_padding_request(SSL_CTX *ctx, int value) {
++  ctx->server_padding_request = value < 0 ? -1 : (int16_t)value;
++}
++
++void SSL_CTX_set_channel_id_offer(SSL_CTX *ctx, int enabled) {
++  ctx->channel_id_offer = !!enabled;
++}
++
++void SSL_CTX_set_force_padding_len(SSL_CTX *ctx, size_t len) {
++  ctx->force_padding_len = len;
++}
++
+ void SSL_CTX_set_permute_extensions(SSL_CTX *ctx, int enabled) {
+   ctx->permute_extensions = !!enabled;
+ }
+diff --git a/ssl/ssl_privkey.cc b/ssl/ssl_privkey.cc
+index 926d2c0..f2ebbec 100644
+--- a/ssl/ssl_privkey.cc
++++ b/ssl/ssl_privkey.cc
+@@ -575,10 +575,11 @@ static bool set_sigalg_prefs(Array<uint16_t> *out, Span<const uint16_t> prefs) {
+       // abstraction.
+       continue;
+     }
+-    if (get_signature_algorithm(pref) == nullptr) {
+-      OPENSSL_PUT_ERROR(SSL, SSL_R_INVALID_SIGNATURE_ALGORITHM);
+-      return false;
+-    }
++    // Chromium sends signature algorithm codepoints BoringSSL does not
++    // implement (ML-DSA 0x0904/0x0905/0x0906) and a GREASE value. They are
++    // never used to sign here - the server selects from what it supports -
++    // but the peer must observe them in the extension, so keep any value
++    // other than the internal MD5_SHA1 marker.
+     filtered[added] = pref;
+     added++;
+   }

@@ -1,0 +1,19 @@
+# A stand-in for the `hex` crate the vendored btls tests use.
+#
+# The vendored crates exist so `cargo build` links this crate's BoringSSL
+# patch; the library code does not need `hex`. The only place it is named is
+# `#[cfg(test)]` inside btls (an `extern crate hex` and test-only imports),
+# and adding the real crate to the dependency graph would make an offline
+# build (and a shared registry cache) fetch it for nothing. This crate provides
+# the two calls those tests make (`encode` and `decode`), so `cargo test`
+# against the vendored crates compiles without touching the registry.
+[package]
+name = "hex"
+version = "0.4.3"
+edition = "2021"
+license = "MIT"
+description = "Minimal hex encode/decode for the vendored btls test build"
+
+[lib]
+name = "hex"
+path = "src/lib.rs"
