@@ -222,3 +222,19 @@ PHP 增加 `cookies()`/`requestWithOptions()` 并实测。
 验证：`cargo test --workspace` 全绿（304 + 50 等）；19 条 ABI 集成测试覆盖
 ja3/akamai、multipart、逐请求 ja3、retry、ca_pem、options 回读；
 Python 实测 options 展开正确、multipart 与逐请求 ja3 返回 200。
+
+## 2026-12-03 ABI 4 收尾：逐请求旋钮、terminate、base_url、字节数
+
+- `rci_request_with_options` 新增逐请求的**连接器级**键（`base_headers`、
+  `header_order`、`http2_*`、`grease`、`alps`、`cert_compression`、
+  `session_ticket`、`signed_cert_timestamps`、`status_request`、
+  `record_size_limit`、`proxy`），走与建句柄同一份 `Overrides`
+  （`prepare::apply_overrides`），请求级 emulation 带客户端的 Group，
+  不重建客户端、不丢连接池与 cookie。
+- `rci_client_terminate` / `rci_client_reset_terminate`（ABI 4，第 26/27 个函
+  数）：`Notify` latch；在飞请求返回 `{"error":"terminated"}`，后续请求立即失败。
+- `base_url`：相对 URL（`/path`、`path`）在发送前解析到 base；
+  `rci_request`/`rci_request_with`/`rci_request_stream`/`rci_websocket_open` 都生效。
+- 响应新增 `upload_size`、`header_size`。
+- 全部 8 套绑定现在声明全部 27 个函数（Go/Node 补齐了此前缺的 ABI 3
+  stream/WebSocket 五个）。
