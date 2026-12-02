@@ -318,7 +318,7 @@ def render():
         ]
         # Parameter notes: which are nullable, which are inputs.
         lines.append("- **Parameters**: " + (", ".join(
-            f"`{name}` ({_param_role(function.returns, type_text, name)})"
+            f"`{name}` ({_param_role(function.returns, type_text, name, function.name)})"
             for type_text, name in function.params
         ) or "none"))
         if doc:
@@ -341,8 +341,10 @@ def render():
     return "\n".join(lines).rstrip() + "\n", missing
 
 
-def _param_role(returns, type_text, name):
+def _param_role(returns, type_text, name, function=""):
     """One phrase per parameter, so a binding knows what to pass."""
+    if function == "rci_websocket_send" and type_text == "void *":
+        return "the frame bytes; `length` says how many to send"
     if type_text.startswith("const char"):
         return "NUL-terminated UTF-8 input; NULL only where the header says optional"
     if type_text == "RciClient *":
@@ -350,7 +352,7 @@ def _param_role(returns, type_text, name):
     if type_text == "const uint8_t *":
         return "raw bytes; may be NULL when the length is 0"
     if type_text == "void *":
-        return "opaque pointer passed back to the callbacks"
+        return "the callback's userdata, passed back unchanged"
     if type_text in ("RciHeadCallback", "RciChunkCallback"):
         return "callback; NULL to skip it"
     if type_text in ("size_t", "uint16_t", "uint32_t", "int"):

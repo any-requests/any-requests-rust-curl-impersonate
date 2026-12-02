@@ -302,7 +302,7 @@ Like rci_request, with extra headers for this one request.
 - **Since**: ABI 3 (2026-12-03)
 - **Prototype**: `char * rci_request_stream(RciClient * handle, const char * method, const char * url, const char * headers_json, const char * body, RciHeadCallback head, RciChunkCallback chunk, void * userdata)`
 - **Return**: `char *` — owned by the library; the caller must call `rci_string_free`.
-- **Parameters**: `handle` (the handle; NULL is reported as an error by most calls), `method` (NUL-terminated UTF-8 input; NULL only where the header says optional), `url` (NUL-terminated UTF-8 input; NULL only where the header says optional), `headers_json` (NUL-terminated UTF-8 input; NULL only where the header says optional), `body` (NUL-terminated UTF-8 input; NULL only where the header says optional), `head` (callback; NULL to skip it), `chunk` (callback; NULL to skip it), `userdata` (opaque pointer passed back to the callbacks)
+- **Parameters**: `handle` (the handle; NULL is reported as an error by most calls), `method` (NUL-terminated UTF-8 input; NULL only where the header says optional), `url` (NUL-terminated UTF-8 input; NULL only where the header says optional), `headers_json` (NUL-terminated UTF-8 input; NULL only where the header says optional), `body` (NUL-terminated UTF-8 input; NULL only where the header says optional), `head` (callback; NULL to skip it), `chunk` (callback; NULL to skip it), `userdata` (the callback's userdata, passed back unchanged)
 
 ```text
 Send a request and hand the response back incrementally instead of as one
@@ -388,10 +388,12 @@ Returns "{}" on success or {"error":"..."}.
 - **Since**: ABI 3 (2026-12-03)
 - **Prototype**: `char * rci_websocket_send(RciClient * handle, void * payload, size_t length, int binary)`
 - **Return**: `char *` — owned by the library; the caller must call `rci_string_free`.
-- **Parameters**: `handle` (the handle; NULL is reported as an error by most calls), `payload` (opaque pointer passed back to the callbacks), `length` (a plain value), `binary` (a plain value)
+- **Parameters**: `handle` (the handle; NULL is reported as an error by most calls), `payload` (the frame bytes; `length` says how many to send), `length` (a plain value), `binary` (a plain value)
 
 ```text
-Send one frame. `binary` non-zero sends a binary message, 0 a text one.
+Send one frame. `payload` is `length` bytes: a text frame must be valid
+UTF-8, a binary frame is sent verbatim. `binary` non-zero sends a binary
+message, 0 a text one (an empty text frame is allowed).
 Returns "{}" on success or {"error":"..."}.
 ```
 

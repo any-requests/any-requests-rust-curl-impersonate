@@ -184,7 +184,9 @@ char *rci_http3_get(const char *profile,
 /* @since ABI 3 (2026-12-03) */
 char *rci_websocket_open(RciClient *handle, const char *url, const char *headers_json);
 
-/* Send one frame. `binary` non-zero sends a binary message, 0 a text one.
+/* Send one frame. `payload` is `length` bytes: a text frame must be valid
+ * UTF-8, a binary frame is sent verbatim. `binary` non-zero sends a binary
+ * message, 0 a text one (an empty text frame is allowed).
  * Returns "{}" on success or {"error":"..."}. */
 /* @since ABI 3 (2026-12-03) */
 char *rci_websocket_send(RciClient *handle, void *payload, size_t length, int binary);
