@@ -30,7 +30,9 @@ ABI has no path for it.
 | `verify=<path>` / `retry=` / `discard_cookies=` | `ca_pem` / `retry`+`retry_statuses` / `discard_cookies` |
 | `Response.cookies` as a dict/jar | `rci_client_cookies` with the full attributes |
 | `Response.elapsed/download_size` | `elapsed_ms`, `download_size` in the options response |
-| `Session.terminate` / `raise_for_status` | no equivalent (bindings implement `ok` themselves) |
+| `Session.terminate` | `rci_client_terminate` / `rci_client_reset_terminate` |
+| `base_url=` | `base_url` option, resolved before every send |
+| `upload_size` / `header_size` | in the options response |
 
 ## Status after ABI 4
 
