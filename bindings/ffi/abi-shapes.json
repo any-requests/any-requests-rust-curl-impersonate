@@ -1,0 +1,45 @@
+{
+ "_comment": "The JSON shape every function with a structured return hands back. keys are frozen: a binding may rely on each one, so a key is added, never renamed, retyped or removed. `null` means any JSON type that is consistent with the description in rci.h. tools/check_abi.py compares a sample the Rust definitions actually produce; a rename or a removal fails there.",
+ "responses": {
+  "rci_profile_info": {
+   "name": "string",
+   "wire": "string",
+   "family": "string",
+   "platform": "string",
+   "fidelity": "string|null",
+   "deviation": "string|null",
+   "http1_only": "boolean",
+   "has_http3": "boolean",
+   "source": "string"
+  },
+  "rci_request": {
+   "status": "number",
+   "version": "string",
+   "url": "string",
+   "headers": "array",
+   "body": "string",
+   "body_is_text": "boolean"
+  },
+  "rci_http3_get": {
+   "status": "number",
+   "headers": "array",
+   "body": "string",
+   "body_is_text": "boolean"
+  },
+  "rci_client_activity": {
+   "cookies": "array",
+   "redirects": "array"
+  },
+  "rci_request_stream": {
+   "aborted": "boolean"
+  },
+  "rci_websocket_recv": {
+   "kind": "string",
+   "body": "string",
+   "body_is_text": "boolean"
+  }
+ },
+ "error": {
+  "error": "string"
+ }
+}

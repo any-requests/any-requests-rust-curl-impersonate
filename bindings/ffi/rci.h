@@ -5,9 +5,13 @@
  * response arrives. Strings returned by this library are owned by it and must
  * be released with rci_string_free.
  *
- * ABI version 2. `rci_version()` returns it. Every function present in
- * version 1 keeps its signature and its JSON shape, so a version-1 caller
- * keeps working.
+ * ABI version 3. `rci_version()` returns it. Every function present in
+ * versions 1 and 2 keeps its signature and its JSON shape, so an older caller
+ * keeps working; ABI 3 only appends functions.
+ *
+ * The ABI is append-only: once a function ships in a release (a `v*` tag) its
+ * prototype and its JSON shape are frozen, and a new capability arrives as a
+ * new function rather than a changed signature.
  */
 #ifndef RUST_CURL_IMPERSONATE_FFI_H
 #define RUST_CURL_IMPERSONATE_FFI_H
@@ -21,19 +25,32 @@ extern "C" {
 
 typedef struct RciClient RciClient;
 
+/* Receives one response chunk. `length` is 0 for an empty body. Return 0 to
+ * keep reading, 1 to abort the transfer. */
+typedef int (RciChunkCallback)(void *userdata, const uint8_t *bytes, size_t length);
+
+/* Receives the response head once, before any chunk. All strings are owned by
+ * the library and valid only for the duration of the call. */
+typedef void (RciHeadCallback)(void *userdata, uint16_t status,
+                               const char *version, const char *url,
+                               const char *headers_json);
+
 /* ====================================================================== */
 /* Version and library                                                     */
 /* ====================================================================== */
 
 /* ABI version. */
+/* @since ABI 1 (2026-11-12) */
 uint32_t rci_version(void);
 
 /* Names of the 48 curl-impersonate presets, as a JSON array of strings.
  * Release with rci_string_free. */
+/* @since ABI 2 (2026-11-25) */
 char *rci_targets(void);
 
 /* Names selectable with rci_client_new: the 48 presets plus every record in
  * the built-in fingerprint library. JSON array of strings. */
+/* @since ABI 2 (2026-11-25) */
 char *rci_profiles(void);
 
 /* Metadata for one profile as a JSON object:
@@ -42,6 +59,7 @@ char *rci_profiles(void);
  *    "deviation":null|"...","http1_only":true|false,
  *    "has_http3":true|false,"source":"..."}
  * Unknown profile: {"error":"unknown profile <name>"}. */
+/* @since ABI 2 (2026-11-25) */
 char *rci_profile_info(const char *profile);
 
 /* ====================================================================== */
@@ -50,6 +68,7 @@ char *rci_profile_info(const char *profile);
 
 /* Create a client for a profile name with default settings (30 s timeout).
  * Returns NULL and sets rci_last_error() when the name is unknown. */
+/* @since ABI 1 (2026-11-12) */
 RciClient *rci_client_new(const char *profile);
 
 /* Create a client with settings read from a JSON object. Unknown keys are
@@ -62,17 +81,23 @@ RciClient *rci_client_new(const char *profile);
  *     "pool_max_idle_per_host": 4,
  *     "headers": [["name","value"], ...],   added to every request,
  *     "split_cookies": false,
- *     "http1_only": false
+ *     "http1_only": false,
+ *     "insecure": false            skip TLS certificate and hostname checks
  *   }
+ * `insecure` is curl's `-k` / requests' `verify=False`: only the chain and
+ * hostname checks are skipped, the ClientHello is unchanged. Default false.
  * Pass NULL or "{}" for defaults. Returns NULL and sets rci_last_error() on
  * an unknown profile or invalid settings. */
+/* @since ABI 2 (2026-11-25) */
 RciClient *rci_client_new_with_options(const char *profile, const char *options_json);
 
 /* Free a handle; NULL is a no-op. */
+/* @since ABI 1 (2026-11-12) */
 void rci_client_free(RciClient *handle);
 
 /* The preset whose bytes this handle sends. Stable for the handle's life.
  * Free with rci_string_free. */
+/* @since ABI 2 (2026-11-25) */
 char *rci_client_profile(RciClient *handle);
 
 /* ====================================================================== */
@@ -89,6 +114,7 @@ char *rci_client_profile(RciClient *handle);
  * A body that is not valid UTF-8 is returned as lowercase hex with
  * "body_is_text":false. On failure the object is {"error":"..."}.
  * Free the returned string with rci_string_free. */
+/* @since ABI 1 (2026-11-12) */
 char *rci_request(RciClient *handle,
                   const char *method,
                   const char *url,
@@ -98,13 +124,32 @@ char *rci_request(RciClient *handle,
 /* Like rci_request, with extra headers for this one request.
  * `headers_json` is a JSON array of [name, value] pairs, NULL or "" for none.
  * `body` is a NUL-terminated UTF-8 string, NULL for no body. */
+/* @since ABI 2 (2026-11-25) */
 char *rci_request_with(RciClient *handle,
                        const char *method,
                        const char *url,
                        const char *headers_json,
                        const char *body);
 
+/* Send a request and hand the response back incrementally instead of as one
+ * JSON document. `headers_json` and `body` follow rci_request_with; the body
+ * may be NULL for no body. `head` runs once before the first chunk with the
+ * status, version, final URL and headers; `chunk` runs per 64 KiB of body as
+ * it arrives. Passing NULL for either callback skips it. `userdata` is
+ * passed back to both callbacks unchanged.
+ *
+ * Returns "{}" when the response completed, {"aborted":true} when the chunk
+ * callback asked to stop, or {"error":"..."}. Redirects are followed before
+ * `head` runs, so the reported status and URL are those of the final
+ * response. Free the returned string with rci_string_free. */
+/* @since ABI 3 (2026-12-03) */
+char *rci_request_stream(RciClient *handle, const char *method, const char *url,
+                         const char *headers_json, const char *body,
+                         RciHeadCallback head, RciChunkCallback chunk,
+                         void *userdata);
+
 /* One-shot GET: creates a client, sends the request, and frees the client. */
+/* @since ABI 1 (2026-11-12) */
 char *rci_get(const char *profile, const char *url);
 
 /* Send the same GET over HTTP/3. The profile must carry an HTTP/3 record;
@@ -118,10 +163,40 @@ char *rci_get(const char *profile, const char *url);
  * "body":"...","body_is_text":true|false}. The body follows the same rule as
  * rci_request: UTF-8 text inline, anything else as lowercase hex.
  * Failure: {"error":"..."}. */
+/* @since ABI 2 (2026-11-25) */
 char *rci_http3_get(const char *profile,
                     const char *addr,
                     const char *host,
                     const char *path);
+
+/* ====================================================================== */
+/* WebSocket                                                              */
+/* ====================================================================== */
+
+/* Open a WebSocket handshake on `url` (ws:// or wss://) through the handle's
+ * emulated client, so the upgrade carries the profile's ClientHello. The
+ * socket is kept on the handle for the send/recv calls. `headers_json` is an
+ * optional JSON array of [name, value] pairs; NULL for none.
+ * Returns "{}" on success or {"error":"..."}. */
+/* @since ABI 3 (2026-12-03) */
+char *rci_websocket_open(RciClient *handle, const char *url, const char *headers_json);
+
+/* Send one frame. `binary` non-zero sends a binary message, 0 a text one.
+ * Returns "{}" on success or {"error":"..."}. */
+/* @since ABI 3 (2026-12-03) */
+char *rci_websocket_send(RciClient *handle, void *payload, size_t length, int binary);
+
+/* Receive the next frame, blocking until one arrives.
+ * Returns {"kind":"text"|"binary"|"ping"|"pong"|"close","body":"...",
+ * "body_is_text":true|false}; the body follows rci_request's rule (UTF-8 text
+ * inline, anything else as lowercase hex). A closed stream is reported as
+ * {"kind":"close","body":"","body_is_text":true}. Failure: {"error":"..."}. */
+/* @since ABI 3 (2026-12-03) */
+char *rci_websocket_recv(RciClient *handle);
+
+/* Close the socket, if any, and drop it. Returns "{}" or {"error":"..."}. */
+/* @since ABI 3 (2026-12-03) */
+char *rci_websocket_close(RciClient *handle);
 
 /* ====================================================================== */
 /* Handle introspection                                                    */
@@ -129,10 +204,12 @@ char *rci_http3_get(const char *profile,
 
 /* Headers of the most recent request on this handle, as a JSON array of
  * [name, value] pairs, or "[]" before any request. */
+/* @since ABI 2 (2026-11-25) */
 char *rci_client_last_headers(RciClient *handle);
 
 /* Cookie changes and redirect history recorded by the handle:
  * {"cookies":["SET\t..."], "redirects":["302\t..."]}. */
+/* @since ABI 2 (2026-11-25) */
 char *rci_client_activity(RciClient *handle);
 
 /* ====================================================================== */
@@ -141,6 +218,7 @@ char *rci_client_activity(RciClient *handle);
 
 /* Last client-construction error on this thread. The pointer stays valid
  * until the next call on the same thread. */
+/* @since ABI 1 (2026-11-12) */
 const char *rci_last_error(void);
 
 /* Append a JSON document to the process's fingerprint library. `json` is a
@@ -150,9 +228,11 @@ const char *rci_last_error(void);
  * resolves to the document's version for this process. The document is
  * validated before anything is kept.
  * Returns "{}" on success or {"error":"..."}. */
+/* @since ABI 2 (2026-11-25) */
 char *rci_load_fingerprints(const char *json);
 
 /* Release a string returned by this library; NULL is a no-op. */
+/* @since ABI 1 (2026-11-12) */
 void rci_string_free(char *text);
 
 #ifdef __cplusplus

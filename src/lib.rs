@@ -122,14 +122,17 @@
 //! but not sent. Embedded fingerprint records carry their own `deviations` list,
 //! because BoringSSL drops different fields for each captured client (cipher
 //! suites it does not implement, X448/ffdhe groups, `signature_algorithms_cert`,
-//! `status_request_v2`, and the automatic padding extension). The browser
-//! presets have one remaining gap, ML-DSA:
+//! `status_request_v2`). The vendored `btls-sys` carries a BoringSSL patch
+//! (applied by every build) for Chromium's private extensions 4832 and 30032,
+//! exact-length padding, ML-DSA code points and signature-algorithm GREASE, so
+//! those reach the wire instead of being gaps. One gap remains:
 //!
-//! - **ML-DSA signature algorithms.** curl-impersonate's Chrome 150 and later
-//!   presets lead `sig_hash_algs` with `mldsa44`, `mldsa65` and `mldsa87`.
-//!   BoringSSL rejects those three names, so the installed signature list omits
-//!   them. No other signature algorithm is dropped. The code points are still
-//!   draft and are not hardcoded.
+//! - **ML-DSA for the curl-impersonate preset table.** The vendored patch keeps
+//!   the ML-DSA code points a *record* supplies (`chrome150` above still names
+//!   the drop because its preset list is a name list). A preset that names
+//!   `mldsa44`/`mldsa65`/`mldsa87` in `sig_hash_algs` is resolved through
+//!   BoringSSL's name table, which has no entry for them, so the installed
+//!   signature list omits them. No other signature algorithm is dropped.
 
 mod client;
 mod cookies;
@@ -144,11 +147,15 @@ mod session;
 mod socks;
 mod ws;
 
+/// Byte buffers handed to `Message::Binary` and returned by `Message::Binary`.
+pub use bytes::Bytes;
 pub use client::{Client, ClientBuilder};
 pub use form::FormBoundary;
 pub use policy::CookieProtocol;
 pub use prepare::Prepared;
 pub use profile::{Profile, ProfileSpec};
+/// The WebSocket client `Client::websocket`/`websocket_deflate` hand back.
+pub use wreq::ws::{message::Message, WebSocket};
 pub use wreq::{header, redirect, Method, Proxy, StatusCode, Version};
 // The transport's own types a caller would otherwise have to name through a
 // direct dependency on the vendored `wreq`: a wrapper that stores a response

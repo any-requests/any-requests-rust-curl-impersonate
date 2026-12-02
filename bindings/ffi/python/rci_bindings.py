@@ -1,4 +1,4 @@
-"""ctypes binding for the rust-curl-impersonate C ABI (ABI version 2).
+"""ctypes binding for the rust-curl-impersonate C ABI (ABI version 3).
 
 Copy this file into your project next to the library archive, or install it
 from the archive's ``python/`` directory. It has no third-party dependencies.
@@ -29,7 +29,7 @@ import re
 import sys
 from typing import Any, Iterable, Mapping, Sequence, Optional
 
-ABI_VERSION = 2
+ABI_VERSION = 3
 
 # File name of the shared library per platform.
 LIB_NAMES = {
@@ -628,3 +628,28 @@ def load_fingerprints(document: Any) -> None:
 def get(profile: str, url: str) -> Response:
     """One-shot GET: builds a client, sends, frees."""
     return default_library().get(profile, url)
+
+
+# ---------------------------------------------------------------------------
+# ABI 3: streaming and WebSocket
+# ---------------------------------------------------------------------------
+
+# (userdata, bytes, length) -> int; 0 keeps reading.
+_CHUNK_CALLBACK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+# (userdata, status, version, url, headers_json) -> None.
+_HEAD_CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint16, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p)
+
+
+def _install_stream_types(library: Any) -> None:
+    library.rci_request_stream.restype = ctypes.c_void_p
+    library.rci_request_stream.argtypes = [
+        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    library.rci_websocket_open.restype = ctypes.c_void_p
+    library.rci_websocket_open.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    library.rci_websocket_send.restype = ctypes.c_void_p
+    library.rci_websocket_send.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    library.rci_websocket_recv.restype = ctypes.c_void_p
+    library.rci_websocket_recv.argtypes = [ctypes.c_void_p]
+    library.rci_websocket_close.restype = ctypes.c_void_p
+    library.rci_websocket_close.argtypes = [ctypes.c_void_p]

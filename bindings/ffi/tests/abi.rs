@@ -5,6 +5,7 @@
 //! ABI that still compiles but returns the wrong shape.
 
 use std::ffi::{CStr, CString};
+use std::io::{Read, Write};
 
 use rust_curl_impersonate_ffi::*;
 
@@ -29,8 +30,8 @@ unsafe fn take_raw(pointer: *mut i8) -> String {
 }
 
 #[test]
-fn abi_version_is_two() {
-    assert_eq!(rci_version(), 2);
+fn abi_version_is_three() {
+    assert_eq!(rci_version(), 3);
 }
 
 #[test]
@@ -476,4 +477,217 @@ fn a_nul_bearing_body_is_json_escaped() {
     let reply = unsafe { take(rci_get(c"chrome150".as_ptr(), url.as_ptr())) };
     assert_eq!(reply["status"], 200, "{reply}");
     assert_eq!(reply["body"], "\u{0}\u{1}", "{reply}");
+}
+
+// ---------------------------------------------------------------------------
+// ABI 3: streaming
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stream_reports_the_head_then_every_chunk() {
+    let port = local_server();
+    let url = cstr(&format!("http://127.0.0.1:{port}/stream"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let head_events: Vec<(u16, String, String, String)> = Vec::new();
+    let chunks: Vec<u8> = Vec::new();
+
+    extern "C" fn on_head(userdata: *mut std::ffi::c_void, status: u16, version: *const i8, url: *const i8, headers: *const i8) {
+        // SAFETY: the test passes its own record as userdata and the library
+        // keeps the strings valid for the call.
+        let events = unsafe { &mut (*(userdata as *mut Capture)).heads };
+        let read = |pointer: *const i8| unsafe { CStr::from_ptr(pointer) }.to_string_lossy().into_owned();
+        events.push((status, read(version), read(url), read(headers)));
+    }
+    extern "C" fn on_chunk(userdata: *mut std::ffi::c_void, bytes: *const u8, length: usize) -> i32 {
+        // SAFETY: the buffer is valid for `length` bytes during the call.
+        let slice = unsafe { std::slice::from_raw_parts(bytes, length) };
+        let collected = unsafe { &mut (*(userdata as *mut Capture)).chunks };
+        collected.extend_from_slice(slice);
+        0
+    }
+    struct Capture {
+        heads: Vec<(u16, String, String, String)>,
+        chunks: Vec<u8>,
+    }
+    let mut capture = Capture {
+        heads: head_events,
+        chunks,
+    };
+    let result = unsafe {
+        take(rci_request_stream(
+            handle,
+            c"GET".as_ptr(),
+            url.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            Some(on_head),
+            Some(on_chunk),
+            &mut capture as *mut Capture as *mut std::ffi::c_void,
+        ))
+    };
+    assert_eq!(result.as_object().map(|object| object.is_empty()), Some(true), "{result}");
+    // The head arrives once, before the chunks.
+    assert!(!capture.heads.is_empty(), "the head callback ran");
+    assert_eq!(capture.heads[0].0, 200);
+    assert!(capture.heads[0].3.contains("content-type"), "{}", capture.heads[0].3);
+    assert!(!capture.chunks.is_empty(), "the chunk callback ran");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_chunk_callback_can_abort_the_transfer() {
+    extern "C" fn stop(_userdata: *mut std::ffi::c_void, _bytes: *const u8, _length: usize) -> i32 {
+        1
+    }
+    let port = local_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let url = cstr(&format!("http://127.0.0.1:{port}/stream"));
+    let reply = unsafe {
+        take(rci_request_stream(
+            handle,
+            c"GET".as_ptr(),
+            url.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            None,
+            Some(stop),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert_eq!(reply["aborted"], true, "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn stream_without_callbacks_consumes_the_body() {
+    let port = local_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let url = cstr(&format!("http://127.0.0.1:{port}/stream"));
+    let reply = unsafe {
+        take(rci_request_stream(
+            handle,
+            c"GET".as_ptr(),
+            url.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            None,
+            None,
+            std::ptr::null_mut(),
+        ))
+    };
+    assert_eq!(reply, serde_json::json!({}), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn an_insecure_handle_builds_and_sends() {
+    // `insecure` only reaches the connector: the request path, the JSON shape
+    // and the ClientHello are the ones a verifying handle sends.
+    let options = cstr("{\"insecure\":true}");
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), options.as_ptr());
+    assert!(
+        !handle.is_null(),
+        "handle built with insecure: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    let port = local_server();
+    let url = cstr(&format!("http://127.0.0.1:{port}/insecure"));
+    let reply = unsafe { take(rci_request(handle, c"GET".as_ptr(), url.as_ptr(), std::ptr::null(), 0)) };
+    assert_eq!(reply["status"], 200, "{reply}");
+    rci_client_free(handle);
+}
+
+// ---------------------------------------------------------------------------
+// ABI 3: WebSocket
+// ---------------------------------------------------------------------------
+
+#[test]
+fn websocket_calls_report_no_socket_before_open() {
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe { take(rci_websocket_recv(handle)) };
+    assert_eq!(reply["error"], "no open WebSocket; call rci_websocket_open first", "{reply}");
+    let closed = unsafe { take(rci_websocket_close(handle)) };
+    assert_eq!(closed, serde_json::json!({}), "closing with no socket is a no-op: {closed}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn websocket_send_without_a_socket_is_refused() {
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe { take(rci_websocket_send(handle, std::ptr::null_mut(), 0, 0)) };
+    assert!(reply["error"].as_str().unwrap_or("").contains("no open WebSocket"), "{reply}");
+    rci_client_free(handle);
+}
+
+// ---------------------------------------------------------------------------
+// ABI 3: verify=False on a self-signed certificate
+// ---------------------------------------------------------------------------
+
+/// A self-signed certificate no system trust store accepts: an RSA key with
+/// the loopback name the test connects to.
+fn self_signed_certificate() -> (btls::x509::X509, btls::pkey::PKey<btls::pkey::Private>) {
+    use btls::asn1::Asn1Time;
+    use btls::hash::MessageDigest;
+    use btls::pkey::PKey;
+    use btls::rsa::Rsa;
+    use btls::x509::{X509Builder, X509NameBuilder};
+    let rsa = Rsa::generate(2048).expect("rsa key");
+    let key = PKey::from_rsa(rsa).expect("pkey");
+    let mut name = X509NameBuilder::new().expect("name");
+    name.append_entry_by_text("CN", "127.0.0.1").expect("cn");
+    let name = name.build();
+    let mut builder = X509Builder::new().expect("x509");
+    builder.set_version(2).expect("version");
+    builder.set_subject_name(&name).expect("subject");
+    builder.set_issuer_name(&name).expect("issuer");
+    builder.set_pubkey(&key).expect("pubkey");
+    builder.set_not_before(&Asn1Time::days_from_now(0).expect("not before")).expect("not before");
+    builder.set_not_after(&Asn1Time::days_from_now(1).expect("not after")).expect("not after");
+    builder.sign(&key, MessageDigest::sha256()).expect("sign");
+    (builder.build(), key)
+}
+
+/// A TLS server that answers every connection with a handshake and a fixed
+/// response, using the engine's own test certificate (self-signed, so no
+/// system trust store accepts it).
+fn self_signed_tls_server() -> u16 {
+    let (cert, key) = self_signed_certificate();
+    let mut acceptor = btls::ssl::SslAcceptor::mozilla_intermediate(btls::ssl::SslMethod::tls()).expect("acceptor");
+    acceptor.set_certificate(&cert).expect("certificate");
+    acceptor.set_private_key(&key).expect("key");
+    acceptor.check_private_key().expect("key pair");
+    let acceptor = std::sync::Arc::new(acceptor.build());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((socket, _)) = listener.accept() else { break };
+            let acceptor = std::sync::Arc::clone(&acceptor);
+            std::thread::spawn(move || {
+                let Ok(ssl) = btls::ssl::Ssl::new(acceptor.context()) else { return };
+                let Ok(mut stream) = ssl.accept(socket) else { return };
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn a_self_signed_certificate_is_rejected_by_default_and_accepted_when_insecure() {
+    let port = self_signed_tls_server();
+    let url = cstr(&format!("https://127.0.0.1:{port}/"));
+    // Default: the handshake fails, so the request reports an error.
+    let strict = rci_client_new(c"chrome150".as_ptr());
+    let strict_reply = unsafe { take(rci_request(strict, c"GET".as_ptr(), url.as_ptr(), std::ptr::null(), 0)) };
+    assert!(strict_reply.get("error").is_some(), "{strict_reply}");
+    rci_client_free(strict);
+    // `insecure`: the same request completes with 200.
+    let options = cstr("{\"insecure\":true}");
+    let relaxed = rci_client_new_with_options(c"chrome150".as_ptr(), options.as_ptr());
+    let relaxed_reply = unsafe { take(rci_request(relaxed, c"GET".as_ptr(), url.as_ptr(), std::ptr::null(), 0)) };
+    assert_eq!(relaxed_reply["status"], 200, "{relaxed_reply}");
+    rci_client_free(relaxed);
 }

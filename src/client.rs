@@ -80,6 +80,7 @@ impl Client {
             proxy: None,
             pool_max_idle_per_host: None,
             overrides: Overrides::default(),
+            insecure: false,
         }
     }
 
@@ -304,6 +305,7 @@ pub struct ClientBuilder {
     proxy: Option<Proxy>,
     pool_max_idle_per_host: Option<usize>,
     overrides: Overrides,
+    insecure: bool,
 }
 
 impl ClientBuilder {
@@ -555,6 +557,13 @@ impl ClientBuilder {
     /// Follow redirects. `true` also rejects a redirected connection whose
     /// address is loopback, private, or link-local. The initial URL is not
     /// filtered.
+    /// Skip certificate-chain and hostname verification (curl's `-k`,
+    /// requests' `verify=False`). The ClientHello is unchanged.
+    pub fn insecure(mut self, enabled: bool) -> Self {
+        self.insecure = enabled;
+        self
+    }
+
     pub fn follow_safe(mut self, safe: bool) -> Self {
         self.overrides.follow_safe = Some(safe);
         self
@@ -575,6 +584,15 @@ impl ClientBuilder {
     }
 
     pub fn build(self) -> crate::Result<Client> {
+        let insecure = self.insecure;
+        self.build_with(insecure)
+    }
+
+    /// [`Self::build`] with the verification switch supplied, so the same
+    /// emulation and connection pools are built once either way. `insecure`
+    /// only reaches the connector: the ClientHello is the one a verifying
+    /// client sends, so skipping the checks changes no fingerprint.
+    fn build_with(self, insecure: bool) -> crate::Result<Client> {
         let prepared = Prepared::prepare(self.profile, &self.overrides).map_err(arg_error)?;
         let resolver = Arc::new(PolicyResolver::new(
             policy::delegates_origin_dns(prepared.proxy_url()),
@@ -591,6 +609,9 @@ impl ClientBuilder {
         let advertises_encoding = emulation.headers.contains_key(wreq::header::ACCEPT_ENCODING);
         let mut builder =
             WreqClient::builder().emulation(emulation).dns_resolver(Arc::clone(&resolver)).cookie_provider(Arc::clone(&cookies));
+        if insecure {
+            builder = builder.tls_cert_verification(false).tls_verify_hostname(false);
+        }
         if !advertises_encoding {
             builder = builder.no_gzip().no_brotli().no_zstd().no_deflate();
         }
@@ -635,7 +656,13 @@ impl ClientBuilder {
         }
 
         let ws_inner = match prepared.websocket_emulation() {
-            Some(emulation) => Some(WreqClient::builder().emulation(emulation.clone()).build()?),
+            Some(emulation) => {
+                let mut ws = WreqClient::builder().emulation(emulation.clone());
+                if insecure {
+                    ws = ws.tls_cert_verification(false).tls_verify_hostname(false);
+                }
+                Some(ws.build()?)
+            }
             None => None,
         };
 

@@ -64,3 +64,61 @@ curl-impersonate 里会改变线上字节的伪装字段，已经接到公开的
 - README 双语化与仓库元数据（2026-11-30）：`README.md` 改为**英文默认**（全文重写，10 节与中文版一一对应），原中文稿移到 `docs/README.zh-CN.md` 并加上 `[English](../README.md)` 语言切换；两份顶部都有指向站点与另一语言的链接。同步更新四处依赖 README 的清单：`scripts/sync_agent_mirror.py`（DOCS 加中文 README）、`scripts/check_agent_entry.py`、CI 的 agent 入口门禁、以及站点 `website/public/` 副本。移到 `docs/` 后中文稿的相对链接会全断（原稿按仓库根写 `docs/embedding.md`、`bindings/ffi/README.md`），已按新基准批量改为 `embedding.md` / `../bindings/ffi/README.md` 并逐条验证 0 断链。站点 `LimitsPage.tsx` 里指向 README 的锚点原本是中文标题 `#boringssl-补丁…`，现改为英文标题锚点并附中文 README 链接；`npx tsc --noEmit` 与 `vite build` 均通过，`dist/` 里两份 README 都在。GitHub 仓库元数据一并更新：description 改为英文（48 个浏览器指纹 + 162 条抓包记录 + 9 种语言 C ABI 绑定），homepage 指向站点，topics 从 0 补到 12 个（rust / curl-impersonate / tls-fingerprint / http2 / http3 / quic / boringssl / ja3 / ja4 / scraping / ffi / browser-fingerprinting）。验证：`cargo test --workspace` 426 项全绿、格式/结构/入口门禁全绿。
 - README 重写与仓库元数据（2026-12-01）：`README.md`（English，默认）与新增的 `README.zh-CN.md`（简体中文）改为同一套章节、同一套数字重写，两者都在仓库根；数字按 `src/fingerprint/builtin.json` 与 CI 产物重新核对（48 预置、242 条基础记录 + 49 别名、28 家族、185 条 exact、17 个 C ABI 函数、18 个发布平台、9 套语言封装、最新 release v0.3.0），旧的「162 条记录」表述全部替换。中文稿从 `docs/README.zh-CN.md` 移到根目录，站点副本改发 `/README.zh-CN.md`，`scripts/sync_agent_mirror.py`、`scripts/check_agent_entry.py`、CI 门禁与 `website/src/pages/LimitsPage.tsx` 的链接同步更新；`bindings/ffi/README.md` 额外发布一份到 `/bindings/ffi/README.md`，使两份 README 的仓库路径链接在站点上原样可用。GitHub 仓库 description 改为英文并补上 242/48/9 的数字，topics 补至 20 个（新增 tls、browser-emulation、http-client、anti-bot、web-scraping、cloudflare、cross-platform、python-bindings），homepage 保持指向站点。验证：`python3 scripts/check_agent_entry.py` 与 `sync_agent_mirror.py --check` 全绿、两份 README 的相对链接与页内锚点 0 断链、`npx tsc -b` 与 `vite build` 通过。
 
+
+## 2026-12-02 高版本 Chrome 扩展字段核验（已修复）
+
+用户反馈"Chrome 高版本扩展字段支持不完整"。实测复现：
+
+1. **默认构建（stock BoringSSL）**：`echo chrome160` 出 17 个非 GREASE 扩展，
+   JA4 `t13d1517h2_..._dcad5a053991`；抓包是 18 个、`t13d1518h2_..._4980c97edce0`。
+   缺 4832（server padding request）、ML-DSA 三个 sigalg、sigalg 的 GREASE。
+2. **打补丁构建**：三者全部发出，chrome160 / chrome159 / chrome153 的 JA4
+   与抓包完全一致（`goal-evidence/echo-patched`）。
+3. **根因不是 BoringSSL 能力，而是能力没进默认构建**：
+   - `scripts/boringssl/chrome4832.patch` 需要 `BORING_BSSL_SOURCE_PATH` 才会被应用；
+   - `.github/workflows/release.yml` 与 `ci.yml` 都直接 `cargo build`，从不设置它，
+     所以发布出来的库（含 C ABI）没有 4832，`cfg(chrome_4832)` 恒为关闭；
+   - 另外 `scripts/boringssl/build.sh --env` 把 `--env` 当输出目录，导出的
+     `BORING_BSSL_SOURCE_PATH=--env`，README 里那条命令根本不工作。
+4. **默认构建的 `deviations` 仍为空**：`chrome153/154/155/158/159/160`、
+   `chromium157`、`tlsclient_chrome152` 在 stock 构建上静默少发 4832 + ML-DSA +
+   sigalg GREASE，记录却标 `exact`、`deviations: []`，fidelity 撒谎。
+5. `pre_shared_key`（chrome158/159 抓包）按设计不算缺口：fresh session 无 ticket。
+
+修复（2026-12-03）：
+- 把 btls-sys / btls / tokio-btls 收进 `vendor/`，btls-sys 无条件应用
+  `patches/boringssl-chrome-extensions.patch`。默认 `cargo build`、CI、
+  发布压缩包、下游 path/git 依赖从此都能发 4832 / 30032 / 精确 padding /
+  ML-DSA / sigalg GREASE。新建 `CARGO_TARGET_DIR=target/fresh-build` 验证：
+  chrome160 JA4 = `t13d1518h2_8daaf6152771_4980c97edce0`，4832 在线上。
+- 本 crate 新增 `build.rs`：从 btls-sys 的 bindings 探测
+  `SSL_CTX_set_server_padding_request`，设置 `cfg(chrome_extensions)`；
+  找不到时 `Fingerprint::deviation_against_linked_build` 会把 4832/30032/21
+  写进 deviations，记录不再谎称 exact。（同时修好 cargo-llvm-cov 的
+  `build/<pkg>/<hash>/out` 布局探测，以及 `wreq` 的 `cfg(chrome_4832)`。）
+- `scripts/boringssl/build.sh --env` 的 bug：`--env` 被当作输出目录，导出
+  `BORING_BSSL_SOURCE_PATH=--env`，README 里那条命令实际不可用；已修，并改为
+  优先使用 `vendor/btls-sys` 作为补丁来源。
+- 新增 3 条 wire 测试读真实 ClientHello 断言 4832/51764/ML-DSA/GREASE/30032，
+  防止补丁从默认构建里悄悄掉出去。
+
+## 2026-12-03 C ABI 3：流式、WebSocket、verify=False
+
+- **`rci_request_stream`**：一次请求，`RciHeadCallback` 先给状态/版本/最终 URL/头，
+  `RciChunkCallback` 每 64 KiB 给一块 body；回调返回非 0 中止（返回
+  `{"aborted":true}`），正常完成返回 `{}`。uerdata 以 `usize` 承载，避免
+  `*mut c_void` 让 future 失去 `Send`。
+- **WebSocket 四个函数**：`rci_websocket_open`（走 handle 自己的 emulated client，
+  升级请求带该 profile 的 ClientHello 与 ws 头）、`send`、`recv`（`{"kind","body",
+  "body_is_text"}`）、`close`。socket 存在 handle 内，await 期间从 Mutex 取出再放回，
+  不持锁跨 await。
+- **`insecure` 选项键**：`ClientBuilder::insecure(bool)` 只把连接器的
+  `tls_cert_verification(false)`/`tls_verify_hostname(false)` 打开，emulation 与
+  连接池不变，所以 `verify=False` 不改任何指纹字段。
+- **ABI 3 门禁**：`abi-lock.json` 22 个函数、`abi-guard-generated.rs` 由
+  `tools/check_abi.py --add` 重生成（回调参数在 Rust 侧是 `Option<fn>`），
+  `docs/abi-timeline.md` 重生成；`tools/check_abi.py`、`test_check_abi.py`、
+  `tests/shapes.rs`、`cargo clippy -D warnings`、`rustfmt --check` 全绿。
+- **测试**：`bindings/ffi/tests/abi.rs` 新增 4 个（head+chunk 顺序、回调中止、
+  无回调消费、自签证书默认拒绝/insecure 通过）；`tests/shapes.rs` 新增两个返回形状。
+  `cargo test -p rust-curl-impersonate-ffi` 32+9 项全绿。

@@ -1,0 +1,199 @@
+{
+  "schema": 1,
+  "abi": 3,
+  "functions": {
+    "rci_client_activity": {
+      "returns": "char *",
+      "params": [
+        "RciClient *"
+      ],
+      "since": 2,
+      "added": "2026-11-25"
+    },
+    "rci_client_free": {
+      "returns": "void",
+      "params": [
+        "RciClient *"
+      ],
+      "since": 1,
+      "added": "2026-11-12"
+    },
+    "rci_client_last_headers": {
+      "returns": "char *",
+      "params": [
+        "RciClient *"
+      ],
+      "since": 2,
+      "added": "2026-11-25"
+    },
+    "rci_client_new": {
+      "returns": "RciClient *",
+      "params": [
+        "const char *"
+      ],
+      "since": 1,
+      "added": "2026-11-12"
+    },
+    "rci_client_new_with_options": {
+      "returns": "RciClient *",
+      "params": [
+        "const char *",
+        "const char *"
+      ],
+      "since": 2,
+      "added": "2026-11-25"
+    },
+    "rci_client_profile": {
+      "returns": "char *",
+      "params": [
+        "RciClient *"
+      ],
+      "since": 2,
+      "added": "2026-11-25"
+    },
+    "rci_get": {
+      "returns": "char *",
+      "params": [
+        "const char *",
+        "const char *"
+      ],
+      "since": 1,
+      "added": "2026-11-12"
+    },
+    "rci_http3_get": {
+      "returns": "char *",
+      "params": [
+        "const char *",
+        "const char *",
+        "const char *",
+        "const char *"
+      ],
+      "since": 2,
+      "added": "2026-11-25"
+    },
+    "rci_last_error": {
+      "returns": "const char *",
+      "params": [],
+      "since": 1,
+      "added": "2026-11-12"
+    },
+    "rci_load_fingerprints": {
+      "returns": "char *",
+      "params": [
+        "const char *"
+      ],
+      "since": 2,
+      "added": "2026-11-25"
+    },
+    "rci_profile_info": {
+      "returns": "char *",
+      "params": [
+        "const char *"
+      ],
+      "since": 2,
+      "added": "2026-11-25"
+    },
+    "rci_profiles": {
+      "returns": "char *",
+      "params": [],
+      "since": 2,
+      "added": "2026-11-25"
+    },
+    "rci_request": {
+      "returns": "char *",
+      "params": [
+        "RciClient *",
+        "const char *",
+        "const char *",
+        "const uint8_t *",
+        "size_t"
+      ],
+      "since": 1,
+      "added": "2026-11-12"
+    },
+    "rci_request_stream": {
+      "returns": "char *",
+      "params": [
+        "RciClient *",
+        "const char *",
+        "const char *",
+        "const char *",
+        "const char *",
+        "RciHeadCallback",
+        "RciChunkCallback",
+        "void *"
+      ],
+      "since": 3,
+      "added": "2026-12-03"
+    },
+    "rci_request_with": {
+      "returns": "char *",
+      "params": [
+        "RciClient *",
+        "const char *",
+        "const char *",
+        "const char *",
+        "const char *"
+      ],
+      "since": 2,
+      "added": "2026-11-25"
+    },
+    "rci_string_free": {
+      "returns": "void",
+      "params": [
+        "char *"
+      ],
+      "since": 1,
+      "added": "2026-11-12"
+    },
+    "rci_targets": {
+      "returns": "char *",
+      "params": [],
+      "since": 2,
+      "added": "2026-11-25"
+    },
+    "rci_version": {
+      "returns": "uint32_t",
+      "params": [],
+      "since": 1,
+      "added": "2026-11-12"
+    },
+    "rci_websocket_close": {
+      "returns": "char *",
+      "params": [
+        "RciClient *"
+      ],
+      "since": 3,
+      "added": "2026-12-03"
+    },
+    "rci_websocket_open": {
+      "returns": "char *",
+      "params": [
+        "RciClient *",
+        "const char *",
+        "const char *"
+      ],
+      "since": 3,
+      "added": "2026-12-03"
+    },
+    "rci_websocket_recv": {
+      "returns": "char *",
+      "params": [
+        "RciClient *"
+      ],
+      "since": 3,
+      "added": "2026-12-03"
+    },
+    "rci_websocket_send": {
+      "returns": "char *",
+      "params": [
+        "RciClient *",
+        "void *",
+        "size_t",
+        "int"
+      ],
+      "since": 3,
+      "added": "2026-12-03"
+    }
+  }
+}
