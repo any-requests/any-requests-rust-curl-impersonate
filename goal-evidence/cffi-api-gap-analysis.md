@@ -13,12 +13,12 @@ ABI has no path for it.
 | `impersonate=` / `Session(impersonate=)` | `rci_client_new(profile)` / `profiles()` / `profile_info()` |
 | `proxies=` / `proxy=` / `proxy_auth=` | `options_json.proxy` (URL with userinfo); SOCKS5 incl. HTTP/3 |
 | `verify=` | `options_json.insecure` |
-| `allow_redirects=` / `max_redirects=` | `options_json.follow_safe` (a redirect policy) |
+| `allow_redirects=` / `max_redirects=` | `options_json.follow_safe` (handle policy); per request `allow_redirects` / `max_redirects` on `rci_request_with_options` |
 | `timeout=` | `options_json.timeout_ms` |
 | `headers=` (session + per request) | `options_json.headers`, `rci_request_with` |
 | `cookies=` (session) / response cookies | state kept on the handle; `rci_client_activity` lists `SET`/`DELETE` |
 | `stream=True` / `content_callback=` | `rci_request_stream` (head + 64 KiB chunks) |
-| `http_version=` (h1/h2/h3) | `rci_http3_get` for h3; `http1_only`; h3 needs a QUIC profile |
+| `http_version=` (h1/h2/h3) | `rci_http3_get` for h3; `http1_only` on the handle and per request; an explicit version via `rci_request_with_options` `http1_only` |
 | `WebSocket` (open/send/recv/close) | `rci_websocket_*` |
 | `data=` (bytes / str body) | `rci_request` (byte buffer), `rci_request_with` (string) |
 | `response.status_code/headers/url/content/text/http_version/redirect_as url` | the response JSON (`status`, `headers`, `url`, `body`, `version`) |
@@ -39,7 +39,7 @@ ABI has no path for it.
 | 2 | Cookie jar fidelity | **closed** — `rci_client_cookies` returns `name/value/domain/path/secure/http_only/expires`; the store parses Secure, HttpOnly, Domain, Path, Max-Age and Expires. |
 | 3 | Response metadata | **closed** — the options response adds `ok`, `reason`, `elapsed_ms`, `download_size`, `redirect_count`, `primary_ip`, `primary_port`. `upload_size` and `header_size` remain absent (the transport does not report them). |
 | 4 | Query params, JSON and form bodies | **closed** for the wire behaviour (encoded in-process, `+`/`%XX`); client-side conveniences like `files=`/`multipart=` remain binding-side because a `multipart` builder does not translate through JSON. |
-| 5 | Default-headers toggle and build knobs | **partial** — `base_headers` is not yet an option; the large `ClientBuilder` fingerprint family (TLS overrides, h2/h3 params, `target_name`) still has no C path. The high-value subset (`http2_settings`, `extension_order`, `sigalgs`, `grease`, `http3_*`) is the next batch. |
+| 5 | Default-headers toggle and build knobs | **partial** — per-request `http1_only` and `max_redirects` are in ABI 4; `base_headers` is not yet an option; the large `ClientBuilder` fingerprint family (TLS overrides, h2/h3 params, `target_name`) still has no C path. The high-value subset (`http2_settings`, `extension_order`, `sigalgs`, `grease`, `http3_*`) is the next batch. |
 | 6 | Custom `ja3`/`akamai` | **open by design** — records are validated against captures; a raw list would need its own validation path. |
 | 7 | `ok`/`reason` | **closed** — both are in the options response. |
 
