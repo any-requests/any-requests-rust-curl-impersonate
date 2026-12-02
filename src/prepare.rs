@@ -113,6 +113,10 @@ pub struct Overrides {
     pub quic_transport_parameters: Option<String>,
     pub form_boundary: Option<String>,
     pub split_cookies: Option<bool>,
+    /// A TLS cipher list to install in place of the preset's (JA3-style).
+    pub cipher_list: Option<String>,
+    /// Key-exchange groups to install in place of the preset's.
+    pub curves: Option<String>,
     pub websocket_headers: Option<Vec<(String, String)>>,
     pub websocket_header_order: Option<String>,
     pub websocket_disable_ticket: Option<bool>,
@@ -556,6 +560,28 @@ fn apply_exclusive(http2: &mut wreq::http2::Http2Options, exclusive: bool) {
     http2.headers_stream_dependency = Some(StreamDependency::new(id, weight, exclusive));
 }
 
+/// Replace an emulation's cipher list, curves and extension order, keeping
+/// everything else. Shared by a record that extends a preset and a client
+/// builder that applies a per-request override.
+pub fn apply_tls_lists(emulation: &mut wreq::Emulation, ciphers: Option<&str>, curves: Option<&str>, extension_order: Option<&str>) {
+    let Some(tls) = emulation.tls_options.as_mut() else { return };
+    if let Some(list) = ciphers {
+        tls.cipher_list = Some(Cow::Owned(list.to_string()));
+    }
+    if let Some(list) = curves {
+        tls.curves_list = Some(Cow::Owned(list.to_string()));
+    }
+    if let Some(spec) = extension_order {
+        if let (Ok(types), Some(existing)) = (policy::extension_types(spec), tls.extension_permutation.as_ref()) {
+            let reordered: Vec<wreq::tls::ExtensionType> =
+                types.into_iter().filter(|kind| existing.iter().any(|have| have == kind)).collect();
+            if !reordered.is_empty() {
+                tls.extension_permutation = Some(Cow::Owned(reordered));
+            }
+        }
+    }
+}
+
 fn apply_tls(tls: Option<&mut wreq::tls::TlsOptions>, overrides: &Overrides) -> Result<(), String> {
     let Some(tls) = tls else {
         return no_tls_options();
@@ -601,6 +627,12 @@ fn apply_tls(tls: Option<&mut wreq::tls::TlsOptions>, overrides: &Overrides) -> 
     }
     if let Some(enabled) = overrides.grease {
         tls.grease_enabled = Some(enabled);
+    }
+    if let Some(list) = overrides.cipher_list.as_deref() {
+        tls.cipher_list = Some(Cow::Owned(list.to_string()));
+    }
+    if let Some(list) = overrides.curves.as_deref() {
+        tls.curves_list = Some(Cow::Owned(list.to_string()));
     }
     if let Some(spec) = overrides.extension_order.as_deref() {
         tls.extension_permutation = Some(Cow::Owned(policy::extension_types(spec)?));

@@ -150,16 +150,16 @@ mod ws;
 
 /// Byte buffers handed to `Message::Binary` and returned by `Message::Binary`.
 pub use bytes::Bytes;
-pub use client::{Client, ClientBuilder};
+pub use client::{emulation_with_lists, Client, ClientBuilder};
 pub use form::FormBoundary;
 pub use policy::CookieProtocol;
-pub use prepare::Prepared;
+pub use prepare::{apply_tls_lists, Prepared};
 pub use profile::{Profile, ProfileSpec};
 /// A client certificate for mTLS (`ClientBuilder::identity`).
 pub use wreq::tls::trust::Identity;
 /// The WebSocket client `Client::websocket`/`websocket_deflate` hand back.
 pub use wreq::ws::{message::Message, WebSocket};
-pub use wreq::{header, redirect, Method, Proxy, StatusCode, Version};
+pub use wreq::{header, redirect, Emulation, Method, Proxy, StatusCode, Version};
 // The transport's own types a caller would otherwise have to name through a
 // direct dependency on the vendored `wreq`: a wrapper that stores a response
 // or builds a request needs these to write its own signatures.

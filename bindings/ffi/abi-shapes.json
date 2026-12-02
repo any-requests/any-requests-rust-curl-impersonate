@@ -55,6 +55,9 @@
   },
   "rci_client_cookies": {
    "cookies": "array"
+  },
+  "rci_client_options": {
+   "options": "object"
   }
  },
  "error": {

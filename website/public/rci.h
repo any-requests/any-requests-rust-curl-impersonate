@@ -86,7 +86,47 @@ RciClient *rci_client_new(const char *profile);
  *     "connect_timeout_ms": 5000,  bound connection establishment alone,
  *     "interface": "eth0",         bind outbound sockets to this interface,
  *     "pkcs12_base64": "...",      client certificate (mTLS), PKCS#12 bytes
- *     "pkcs12_password": "..."     as standard base64, with this passphrase
+ *     "pkcs12_password": "...",    as standard base64, with this passphrase
+ *
+ *     // fingerprint knobs, the ClientBuilder setters curl_cffi's extra_fp tunes:
+ *     "base_headers": false,       drop the preset's own headers,
+ *     "ciphers": "TLS_AES_128_GCM_SHA256:...",   replace the cipher list,
+ *     "curves": "X25519:P-256",                  replace the groups,
+ *     "sigalgs": "ecdsa_secp256r1_sha256:...",   replace the sigalgs,
+ *     "target_name": "custom",                   rename the handle,
+ *     "http2_settings": "1:65536;2:0;4:6291456",
+ *     "http2_window_update": 15663105,
+ *     "http2_initial_window_size": 6291456,
+ *     "http2_streams": 100,
+ *     "http2_no_priority": true,
+ *     "http2_pseudo_order": "masp",
+ *     "extension_order": "0-5-10-...",           extension permutation,
+ *     "permute_extensions": true,
+ *     "grease": false,
+ *     "alps": true,
+ *     "new_alps_codepoint": true,
+ *     "cert_compression": "brotli:zstd",
+ *     "session_ticket": false,
+ *     "pre_shared_key": false,
+ *     "signed_cert_timestamps": true,
+ *     "status_request": true,
+ *     "trust_anchors": "2.16.840.1.101.3.4.1.1,...",
+ *     "record_size_limit": 16385,
+ *     "delegated_credentials": "...",
+ *     "key_shares_limit": 1,
+ *     "form_boundary": "webkit"|"firefox",
+ *     "header_order": "x-a,x-b",
+ *     "http3_settings": "...", "http3_curves": "...", "http3_sigalgs": "...",
+ *     "http3_pseudo_order": "masp", "http3_header_order": "x-a,x-b",
+ *     "quic_cid": "webkit"|"firefox", "initial_packet_number": 1,
+ *     "quic_transport_parameters": "...",
+ *     "ws_header_order": "...", "ws_disable_ticket": true,
+ *     "ws_cert_compression": "...",
+ *     "proxy_credential_no_reuse": true,
+ *
+ *     // raw fingerprint strings (curl_cffi's ja3= / akamai=):
+ *     "ja3": "771,4865-4866-...,0-23-...,29-23,0",
+ *     "akamai": "1:65536;2:0;4:6291456|15663105|m,a,s,p"
  *   }
  * Redirects are followed only when `follow_safe` is set (true also refuses a
  * target that resolves to a private/loopback address); unset returns the 3xx
@@ -224,6 +264,10 @@ char *rci_websocket_close(RciClient *handle);
  *    "max_redirects":10,                 a redirect cap (wins over the boolean)
  *    "http1_only":true,                  force HTTP/1.1 for this request
  *    "accept_encoding":"gzip, br",
+ *    "files":[["name","v",null], ["f","<base64>",["a.txt","text/plain"]]],
+ *                                        multipart form (curl_cffi's files=)
+ *    "ciphers":"...", "curves":"...", "extension_order":"...",  TLS lists
+ *    "ja3":"771,...",                    a JA3 string for this request
  *    "http3":{"addr":"ip:port","host":null,"path":null}}
  * HTTP/3 takes a GET: `headers`, `body`, `json` and `form` are rejected with
  * it. over HTTP/3.
@@ -253,6 +297,13 @@ char *rci_client_last_headers(RciClient *handle);
  * {"cookies":["SET\t..."], "redirects":["302\t..."]}. */
 /* @since ABI 2 (2026-11-25) */
 char *rci_client_activity(RciClient *handle);
+
+/* The options a handle was built from, wrapped as {"options": {...}} where
+ * the object is what rci_client_new_with_options accepted (the binary body is
+ * not recorded, so a rebuilt handle re-supplies it per request). Keys left at
+ * their default are omitted. Never null: defaults give {"options":{}}. */
+/* @since ABI 4 (2026-12-03) */
+char *rci_client_options(RciClient *handle);
 
 /* The cookies the handle holds, with their attributes:
  * {"cookies":[{"name":"...","value":"...","domain":"...","path":"/",

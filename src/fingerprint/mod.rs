@@ -37,6 +37,8 @@
 //! library keeps the captured value in the record so the gap is visible instead
 //! of silently changing the profile.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use wreq::header::{HeaderMap, HeaderName, HeaderValue, OrigHeaderMap};
 use wreq::http2::{Http2Options, Priorities, Priority, StreamDependency};
@@ -50,6 +52,7 @@ pub mod catalog;
 pub mod codec;
 pub mod emulation;
 pub mod install;
+pub mod ja3;
 pub mod json;
 pub mod parse;
 pub mod provider;
@@ -63,6 +66,7 @@ pub use catalog::{
     names, newest, preset_family, preset_platform, records, versions, LibraryEntry, PoolRule, VersionPool,
 };
 pub use codec::Http3Fingerprint;
+pub use ja3::{akamai, apply_ja3, ja3, Akamai, Ja3};
 pub use json::{load_json, load_json_file, parse_json, to_json};
 
 pub use provider::{
@@ -394,6 +398,35 @@ impl Fingerprint {
         self.deviation_text.as_deref()
     }
 
+    /// The record's own `deviations` plus what the linked build drops.
+    ///
+    /// The recorded list names gaps the capture describes. This adds the gap a
+    /// particular binary creates: a build against a stock BoringSSL cannot send
+    /// extension 4832, an empty ChannelID, or suppress BoringSSL's size-rule
+    /// padding, so a record that declares those would otherwise claim `exact`
+    /// while sending less than its capture. The vendored `btls-sys` carries the
+    /// patch, so the shipped build adds nothing.
+    ///
+    /// Borrowed when the linked build adds nothing, so the common path hands
+    /// back the record's own text without allocating; `None` when there is
+    /// nothing to say.
+    pub fn deviation_against_linked_build(&self) -> Option<Cow<'_, str>> {
+        self.deviation_against_linked_build_for(policy::linked_boringssl_sends_chromium_extensions())
+    }
+
+    /// [`Self::deviation_against_linked_build`] with the link-time answer
+    /// supplied by the caller, so a test can exercise the stock-build text
+    /// without a second BoringSSL.
+    pub fn deviation_against_linked_build_for(&self, chrome_extensions: bool) -> Option<Cow<'_, str>> {
+        let missing = policy::extensions_not_sendable_for(&self.tls, chrome_extensions);
+        match (self.deviation(), missing) {
+            (Some(recorded), Some(missing)) => Some(Cow::Owned(format!("{recorded}; {missing}"))),
+            (Some(recorded), None) => Some(Cow::Borrowed(recorded)),
+            (None, Some(missing)) => Some(Cow::Owned(missing)),
+            (None, None) => None,
+        }
+    }
+
     /// The ALPN list, or `None` to keep the transport default.
     pub fn alpn(&self) -> Option<&[String]> {
         self.tls.alpn.as_deref()
@@ -566,7 +599,11 @@ impl Fingerprint {
             builder = builder.curves_list(list.clone());
         }
         if let Some(codes) = &tls.sigalg_codes {
-            builder = builder.sigalgs_raw(codes.clone());
+            // Stock BoringSSL rejects a codepoint it has no table entry for and
+            // fails the whole handle; the patched build keeps ML-DSA and GREASE
+            // so the capture reaches the wire. Trimming here keeps a stock
+            // build working instead of returning an error.
+            builder = builder.sigalgs_raw(policy::installable_sigalg_codes(codes));
         } else if let Some(list) = &tls.sigalgs {
             let installed = policy::install_sigalgs(list);
             builder = match policy::sigalg_codes(&installed) {

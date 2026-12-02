@@ -115,7 +115,7 @@ export const zh = {
         ["PHP", "FFI"],
         ["Swift / Dart", "FFI 或 Rust 直接依赖"],
       ],
-      tail: "24 个导出函数覆盖：列出与查询 profile、带选项建客户端（超时/代理/默认头/重定向/insecure）、逐请求加头、流式响应、WebSocket、二进制安全的响应、HTTP/3、请求活动记录、运行时注册指纹。",
+      tail: "25 个导出函数覆盖：列出与查询 profile、带选项建客户端（超时/代理/默认头/重定向/insecure）、逐请求加头、流式响应、WebSocket、二进制安全的响应、HTTP/3、请求活动记录、运行时注册指纹。",
       usageLink: "用法页",
       fullTable: "完整表见{link}。",
     },
@@ -488,13 +488,13 @@ export const zh = {
     },
     ffi: {
       kicker: "非 Rust 调用",
-      title: "C ABI：24 个函数，够写一个可用封装",
+      title: "C ABI：25 个函数，够写一个可用封装",
       lede: "{ffi}导出一份 C ABI 共享库，任何能调 C 的语言都能用。除了发请求，它还能列出可选 profile、读元数据、带选项建客户端、逐请求加头、回传二进制 body、发 HTTP/3、以及在运行时注册指纹记录。下载页面上的每个归档都带 rci.h 和一个现成的 python/demo.py。",
       comments: {
         python: "# Python：解压归档后，把 RCI_LIB 指向 lib/ 里的共享库\n",
         others: "# 其它语言：include rci.h，链接同一个库\n",
       },
-      owned: "逐函数完整参考是归档里的 {nativeApi}，摘要在 {readme}；封装注意事项（阻塞调用、字符串所有权、错误 JSON）也写在那里。归档另外自带两套现成封装——{python}（读 rci.h 自动套用 24 条签名）和可 mvn package 的 {java}（JNA）；逐语言接法与实测记录见归档里的 {embedding}。",
+      owned: "逐函数完整参考是归档里的 {nativeApi}，摘要在 {readme}；封装注意事项（阻塞调用、字符串所有权、错误 JSON）也写在那里。归档另外自带两套现成封装——{python}（读 rci.h 自动套用 25 条签名）和可 mvn package 的 {java}（JNA）；逐语言接法与实测记录见归档里的 {embedding}。",
     },
     next: {
       kicker: "下一步",

@@ -67,6 +67,10 @@ pub struct RciClient {
     last_headers: Mutex<Vec<(String, String)>>,
     /// The socket [`rci_websocket_open`] negotiated, if any.
     socket: Mutex<Option<rust_curl_impersonate::WebSocket>>,
+    /// The profile name and options the handle was built from, so a per-request
+    /// TLS-list override can rebuild the client with everything else intact.
+    profile: String,
+    options: Mutex<Options>,
 }
 
 /// The error returned when a WebSocket call runs on a handle with no socket.
@@ -170,42 +174,139 @@ fn collect_headers(headers: &rust_curl_impersonate::header::HeaderMap) -> Vec<(S
 /// Settings read from the `options_json` argument of
 /// [`rci_client_new_with_options`]. Unknown keys are rejected so a typo is an
 /// error rather than a silently ignored setting.
-#[derive(Debug, Default, serde::Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Options {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     timeout_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     proxy: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     follow_redirects: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     follow_safe: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pool_max_idle_per_host: Option<usize>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     headers: Option<Vec<(String, String)>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     split_cookies: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     http1_only: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     insecure: Option<bool>,
     /// Bound the connection-establishment phase alone, in milliseconds.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     connect_timeout_ms: Option<u64>,
     /// Bind outbound sockets to this interface (`eth0`, `lo`, ...).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     interface: Option<String>,
     /// A client certificate for mTLS: PKCS#12 bytes, base64, with its passphrase.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pkcs12_base64: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pkcs12_password: Option<String>,
+    // -- fingerprint knobs (the `ClientBuilder` setters curl_cffi tunes) ------
+    /// `false` drops the preset's own headers before the caller's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_headers: Option<bool>,
+    /// Replace the preset's TLS cipher list (BoringSSL names, `:` separated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ciphers: Option<String>,
+    /// Replace the preset's key-exchange groups (`:` separated names).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    curves: Option<String>,
+    /// Replace the signature algorithm list (`:` separated names).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sigalgs: Option<String>,
+    /// Change the name the handle records itself under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_name: Option<String>,
+    /// `1:65536;2:0;...` HTTP/2 SETTINGS for this client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http2_settings: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http2_window_update: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http2_initial_window_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http2_streams: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http2_no_priority: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http2_pseudo_order: Option<String>,
+    /// `m`, `a`, `s`, `p`: the extension permutation, `-` separated ids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extension_order: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    permute_extensions: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grease: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alps: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    new_alps_codepoint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cert_compression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_ticket: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pre_shared_key: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signed_cert_timestamps: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status_request: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trust_anchors: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    record_size_limit: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delegated_credentials: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_shares_limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    form_boundary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    header_order: Option<String>,
+    /// HTTP/3-only overrides (`rci_http3_get` / the options request's `http3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http3_settings: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http3_curves: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http3_sigalgs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http3_pseudo_order: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http3_header_order: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quic_cid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_packet_number: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quic_transport_parameters: Option<String>,
+    /// WebSocket handshake overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ws_header_order: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ws_disable_ticket: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ws_cert_compression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy_credential_no_reuse: Option<bool>,
+    /// A JA3 string (`version,ciphers,extensions,groups,point_formats`).
+    /// Sets `ciphers`, `curves`, `extension_order` and the version bounds, so
+    /// a caller can install a fingerprint that no capture describes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ja3: Option<String>,
+    /// An Akamai h2 string (`settings|window_update|pseudo_order`). Sets
+    /// `http2_settings`, `http2_window_update` and `http2_pseudo_order`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    akamai: Option<String>,
 }
 
 /// Build a handle from a profile name and parsed options.
-fn build_handle(name: &str, options: Options) -> Result<Box<RciClient>, String> {
+fn build_handle(name: &str, mut options: Options) -> Result<Box<RciClient>, String> {
     let profile = Profile::find(name).ok_or_else(|| format!("unknown profile {name}"))?;
     let mut builder =
         rust_curl_impersonate::Client::builder(profile).timeout(options.timeout_ms.map_or(DEFAULT_TIMEOUT, Duration::from_millis));
@@ -224,7 +325,7 @@ fn build_handle(name: &str, options: Options) -> Result<Box<RciClient>, String> 
     if let Some(max) = options.pool_max_idle_per_host {
         builder = builder.pool_max_idle_per_host(max);
     }
-    for (name, value) in options.headers.unwrap_or_default() {
+    for (name, value) in options.headers.clone().unwrap_or_default() {
         builder = builder.header(name, value);
     }
     if let Some(insecure) = options.insecure {
@@ -235,6 +336,175 @@ fn build_handle(name: &str, options: Options) -> Result<Box<RciClient>, String> 
     }
     if let Some(interface) = options.interface.as_deref() {
         builder = builder.interface(interface.to_string());
+    }
+    // The fingerprint knobs curl_cffi's `extra_fp`/`curl_options` tune. Each is
+    // a `ClientBuilder` setter the Rust API already has; without these keys a
+    // binding cannot express a custom fingerprint from C.
+    // A raw fingerprint string is expanded into the structured keys it stands
+    // for, before the explicit keys below; naming a key explicitly overrides
+    // the part of the string that touches it.
+    if let Some(spec) = options.ja3.as_deref() {
+        let parsed = fingerprint::ja3::ja3(spec)?;
+        let mut tls = fingerprint::TlsFingerprint::default();
+        fingerprint::ja3::apply_ja3(&mut tls, &parsed);
+        // The expansion is what the request sends, so it is recorded on the
+        // handle too; an explicit key still wins over it.
+        if options.ciphers.is_none() {
+            options.ciphers = tls.ciphers.clone();
+        }
+        if options.curves.is_none() {
+            options.curves = tls.curves.clone();
+        }
+        if options.extension_order.is_none() {
+            options.extension_order = tls.extension_order.clone();
+        }
+        if let Some(list) = tls.ciphers.as_deref() {
+            builder = builder.cipher_list(list);
+        }
+        if let Some(list) = tls.curves.as_deref() {
+            builder = builder.curves(list);
+        }
+        if let Some(order) = tls.extension_order.as_deref() {
+            builder = builder.extension_order(order);
+        }
+    }
+    if let Some(spec) = options.akamai.as_deref() {
+        let parsed = fingerprint::ja3::akamai(spec)?;
+        if !parsed.settings.is_empty() {
+            let settings = parsed.settings.iter().map(|(id, value)| format!("{id}:{value}")).collect::<Vec<_>>().join(";");
+            if options.http2_settings.is_none() {
+                options.http2_settings = Some(settings.clone());
+            }
+            builder = builder.http2_settings(settings);
+        }
+        if options.http2_window_update.is_none() {
+            options.http2_window_update = Some(parsed.window_update);
+        }
+        builder = builder.http2_window_update(parsed.window_update);
+        if !parsed.pseudo_order.is_empty() {
+            let order = parsed.pseudo_order.replace(',', "");
+            if options.http2_pseudo_order.is_none() {
+                options.http2_pseudo_order = Some(order.clone());
+            }
+            builder = builder.http2_pseudo_order(order);
+        }
+    }
+    if let Some(install) = options.base_headers {
+        builder = builder.base_headers(install);
+    }
+    if let Some(list) = options.ciphers.as_deref() {
+        builder = builder.cipher_list(list);
+    }
+    if let Some(list) = options.curves.as_deref() {
+        builder = builder.curves(list);
+    }
+    if let Some(list) = options.sigalgs.as_deref() {
+        builder = builder.sigalgs(list);
+    }
+    if let Some(name) = options.target_name.as_deref() {
+        builder = builder.target_name(name);
+    }
+    if let Some(spec) = options.http2_settings.as_deref() {
+        builder = builder.http2_settings(spec);
+    }
+    if let Some(size) = options.http2_window_update {
+        builder = builder.http2_window_update(size);
+    }
+    if let Some(size) = options.http2_initial_window_size {
+        builder = builder.http2_initial_window_size(size);
+    }
+    if let Some(streams) = options.http2_streams {
+        builder = builder.http2_streams(streams);
+    }
+    if let Some(disabled) = options.http2_no_priority {
+        builder = builder.http2_no_priority(disabled);
+    }
+    if let Some(order) = options.http2_pseudo_order.as_deref() {
+        builder = builder.http2_pseudo_order(order);
+    }
+    if let Some(spec) = options.extension_order.as_deref() {
+        builder = builder.extension_order(spec);
+    }
+    if let Some(enabled) = options.permute_extensions {
+        builder = builder.permute_extensions(enabled);
+    }
+    if let Some(enabled) = options.grease {
+        builder = builder.grease(enabled);
+    }
+    if let Some(enabled) = options.alps {
+        builder = builder.enable_alps(enabled);
+    }
+    if let Some(enabled) = options.new_alps_codepoint {
+        builder = builder.new_alps_codepoint(enabled);
+    }
+    if let Some(spec) = options.cert_compression.as_deref() {
+        builder = builder.cert_compression(spec);
+    }
+    if let Some(enabled) = options.session_ticket {
+        builder = builder.session_ticket(enabled);
+    }
+    if let Some(enabled) = options.pre_shared_key {
+        builder = builder.pre_shared_key(enabled);
+    }
+    if let Some(enabled) = options.signed_cert_timestamps {
+        builder = builder.signed_cert_timestamps(enabled);
+    }
+    if let Some(enabled) = options.status_request {
+        builder = builder.status_request(enabled);
+    }
+    if let Some(spec) = options.trust_anchors.as_deref() {
+        builder = builder.trust_anchors(spec);
+    }
+    if let Some(limit) = options.record_size_limit {
+        builder = builder.record_size_limit(limit);
+    }
+    if let Some(spec) = options.delegated_credentials.as_deref() {
+        builder = builder.delegated_credentials(spec);
+    }
+    if let Some(limit) = options.key_shares_limit {
+        builder = builder.key_shares_limit(limit);
+    }
+    if let Some(style) = options.form_boundary.as_deref() {
+        builder = builder.form_boundary(style);
+    }
+    if let Some(order) = options.header_order.as_deref() {
+        builder = builder.header_order(order);
+    }
+    if let Some(spec) = options.http3_settings.as_deref() {
+        builder = builder.http3_settings(spec);
+    }
+    if let Some(spec) = options.http3_curves.as_deref() {
+        builder = builder.http3_curves(spec);
+    }
+    if let Some(spec) = options.http3_sigalgs.as_deref() {
+        builder = builder.http3_sigalgs(spec);
+    }
+    if let Some(order) = options.http3_pseudo_order.as_deref() {
+        builder = builder.http3_pseudo_order(order);
+    }
+    if let Some(order) = options.http3_header_order.as_deref() {
+        builder = builder.http3_header_order(order);
+    }
+    if let Some(profile) = options.quic_cid.as_deref() {
+        builder = builder.quic_cid(profile);
+    }
+    if let Some(number) = options.initial_packet_number {
+        builder = builder.initial_packet_number(number);
+    }
+    if let Some(spec) = options.quic_transport_parameters.as_deref() {
+        builder = builder.quic_transport_parameters(spec);
+    }
+    if let Some(order) = options.ws_header_order.as_deref() {
+        builder = builder.ws_header_order(order);
+    }
+    if let Some(disabled) = options.ws_disable_ticket {
+        builder = builder.ws_disable_ticket(disabled);
+    }
+    if let Some(spec) = options.ws_cert_compression.as_deref() {
+        builder = builder.ws_cert_compression(spec);
+    }
+    if let Some(enabled) = options.proxy_credential_no_reuse {
+        builder = builder.proxy_credential_no_reuse(enabled);
     }
     if let Some(encoded) = options.pkcs12_base64.as_deref() {
         let bytes = decode_base64(encoded)?;
@@ -254,6 +524,8 @@ fn build_handle(name: &str, options: Options) -> Result<Box<RciClient>, String> 
         follow_redirects: options.follow_redirects.unwrap_or(true),
         last_headers: Mutex::new(Vec::new()),
         socket: Mutex::new(None),
+        profile: name.to_string(),
+        options: Mutex::new(options),
     }))
 }
 
@@ -467,7 +739,7 @@ pub extern "C" fn rci_client_profile(handle: *mut RciClient) -> *mut c_char {
     }
     // SAFETY: the handle is valid for the duration of the call by contract.
     let handle = unsafe { &*handle };
-    into_c_string(handle.client.profile().target().to_string())
+    into_c_string(handle.profile.clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -908,6 +1180,10 @@ pub extern "C" fn rci_websocket_close(handle: *mut RciClient) -> *mut c_char {
 // Per-request options (ABI 4)
 // ---------------------------------------------------------------------------
 
+/// One multipart field: `(name, value, Some((file_name, content_type)))` is a
+/// file part whose value is base64; `(name, value, None)` is a text field.
+type MultipartField = (String, String, Option<(String, String)>);
+
 /// Settings read from the `options_json` argument of
 /// [`rci_request_with_options`]. Every key is optional and unknown keys are
 /// rejected, so a typo is an error.
@@ -927,6 +1203,11 @@ struct RequestOptions {
     /// A JSON value serialised into the body with `Content-Type: application/json`.
     #[serde(default)]
     json: Option<serde_json::Value>,
+    /// Multipart fields: `[["name","value",null], ["upload","base64",["filename","mime"]]]`.
+    /// The third element is `null` for a plain text field, or a
+    /// `[file_name, content_type]` pair for a file part whose value is base64.
+    #[serde(default)]
+    files: Option<Vec<MultipartField>>,
     /// Form fields serialised into the body with
     /// `Content-Type: application/x-www-form-urlencoded`.
     #[serde(default)]
@@ -955,6 +1236,18 @@ struct RequestOptions {
     /// is not rebuilt.
     #[serde(default)]
     http1_only: Option<bool>,
+    /// Per-request TLS list overrides, applied on top of the handle's
+    /// emulation: the request keeps the handle's pools and cookies.
+    #[serde(default)]
+    ciphers: Option<String>,
+    #[serde(default)]
+    curves: Option<String>,
+    #[serde(default)]
+    extension_order: Option<String>,
+    /// A JA3 string for this request alone (sets ciphers, curves, extension
+    /// order on top of the handle).
+    #[serde(default)]
+    ja3: Option<String>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -973,6 +1266,30 @@ fn parse_request_options(text: &str) -> Result<RequestOptions, String> {
         return Ok(RequestOptions::default());
     }
     serde_json::from_str(text).map_err(|error| format!("invalid request options: {error}"))
+}
+
+/// A multipart form from `files`: a `null` third element is a text field, a
+/// `[file_name, content_type]` pair is a base64 file part. The boundary is the
+/// handle's preset one when the profile names it, so the multipart body keeps
+/// the browser's boundary style.
+fn multipart_form(handle: &RciClient, files: &[MultipartField]) -> Result<rust_curl_impersonate::MultipartForm, String> {
+    let mut form = handle.client.multipart().unwrap_or_default();
+    for (name, value, file) in files {
+        match file {
+            None => {
+                form = form.text(name.clone(), value.clone());
+            }
+            Some((file_name, content_type)) => {
+                let bytes = decode_base64(value)?;
+                let mut part = rust_curl_impersonate::MultipartPart::bytes(bytes).file_name(file_name.clone());
+                if !content_type.is_empty() {
+                    part = part.mime_str(content_type).map_err(|error| format!("file {name}: {error}"))?;
+                }
+                form = form.part(name.clone(), part);
+            }
+        }
+    }
+    Ok(form)
 }
 
 /// The body a [`RequestOptions`] describes, as bytes plus the content type
@@ -1177,6 +1494,13 @@ pub extern "C" fn rci_request_with_options(
             pointer => parse_request_options(unsafe { opt_str(pointer) }?)?,
         };
         let (body, content_type) = request_body(&options)?;
+        // A multipart form owns its boundary and parts, so it is built once
+        // here and a `request_body` body and a `files` list are mutually
+        // exclusive (the files list wins and the plain body is ignored).
+        let form = match &options.files {
+            Some(files) if !files.is_empty() => Some(multipart_form(handle, files)?),
+            _ => None,
+        };
         if let Some(params) = &options.params {
             url = append_query(&url, params);
         }
@@ -1234,7 +1558,25 @@ pub extern "C" fn rci_request_with_options(
                     return Ok(object.to_string());
                 }
 
+                // A per-request TLS list is a different emulation on the same
+                // client: the request keeps the handle's pools and cookies. A
+                // JA3 string is expanded into the three lists it stands for.
                 let mut request = handle.client.request(method, request_url);
+                let ja3 = match options.ja3.as_deref() {
+                    Some(spec) => {
+                        let parsed = fingerprint::ja3::ja3(spec)?;
+                        let mut tls = fingerprint::TlsFingerprint::default();
+                        fingerprint::ja3::apply_ja3(&mut tls, &parsed);
+                        Some(tls)
+                    }
+                    None => None,
+                };
+                let ciphers = options.ciphers.as_deref().or(ja3.as_ref().and_then(|tls| tls.ciphers.as_deref()));
+                let curves = options.curves.as_deref().or(ja3.as_ref().and_then(|tls| tls.curves.as_deref()));
+                let extension_order = options.extension_order.as_deref().or(ja3.as_ref().and_then(|tls| tls.extension_order.as_deref()));
+                if ciphers.is_some() || curves.is_some() || extension_order.is_some() {
+                    request = request.emulation(handle.client.request_emulation(ciphers, curves, extension_order));
+                }
                 // The per-request redirect policy: `max_redirects` wins over
                 // the boolean when both are set.
                 if let Some(limit) = options.max_redirects {
@@ -1263,7 +1605,9 @@ pub extern "C" fn rci_request_with_options(
                 if let Some(encoding) = &options.accept_encoding {
                     request = request.header(rust_curl_impersonate::header::ACCEPT_ENCODING, encoding);
                 }
-                if !body.is_empty() {
+                if let Some(form) = form {
+                    request = request.multipart(form);
+                } else if !body.is_empty() {
                     request = request.body(body);
                 }
                 if let Some(ms) = options.timeout_ms {
@@ -1392,6 +1736,27 @@ pub extern "C" fn rci_client_activity(handle: *mut RciClient) -> *mut c_char {
     // SAFETY: the handle is valid for the duration of the call by contract.
     let handle = unsafe { &*handle };
     into_c_string(activity_json(&handle.client))
+}
+
+/// ABI 4, added 2026-12-03.
+/// The options a handle was built from, as the JSON object accepted by
+/// [`rci_client_new_with_options`]. A binding can rebuild the identical handle
+/// after a restart. Never null: a handle built with defaults returns `{}`.
+#[no_mangle]
+pub extern "C" fn rci_client_options(handle: *mut RciClient) -> *mut c_char {
+    if handle.is_null() {
+        return into_c_string(json_error("null client handle"));
+    }
+    // SAFETY: the handle is valid for the duration of the call by contract.
+    let handle = unsafe { &*handle };
+    let text = match handle.options.lock() {
+        Ok(options) => serde_json::json!({ "options": &*options }).to_string(),
+        Err(poisoned) => {
+            let guard = poisoned.into_inner();
+            serde_json::json!({ "options": &*guard }).to_string()
+        }
+    };
+    into_c_string(text)
 }
 
 /// The object [`rci_client_activity`] returns for one client.

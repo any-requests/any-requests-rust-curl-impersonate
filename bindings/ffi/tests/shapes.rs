@@ -149,6 +149,7 @@ fn the_compile_time_guard_pins_every_exported_function() {
         // ABI 4
         "rci_request_with_options",
         "rci_client_cookies",
+        "rci_client_options",
     ];
     for name in exports {
         assert!(pinned.contains(&name), "build.rs did not pin `{name}`; the guard is incomplete");
@@ -167,6 +168,19 @@ fn the_detailed_response_shape_is_held() {
     let expected = &abi_shapes()["responses"]["rci_request_with_options"];
     for (key, kind) in expected.as_object().expect("a shape") {
         assert!(fits(kind.as_str().unwrap(), &sample[key]), "rci_request_with_options.{key}");
+    }
+    assert_eq!(sample.as_object().unwrap().len(), expected.as_object().unwrap().len());
+}
+
+#[test]
+fn the_recorded_options_shape_is_held() {
+    // `rci_client_options` returns `{"options": <the object it was built from>}`;
+    // the object's own keys are the ones `rci_client_new_with_options` accepts,
+    // which the ABI gate compares against the header.
+    let sample = serde_json::json!({"options": {"timeout_ms": 5000, "insecure": true}});
+    let expected = &abi_shapes()["responses"]["rci_client_options"];
+    for (key, kind) in expected.as_object().expect("a shape") {
+        assert!(fits(kind.as_str().unwrap(), &sample[key]), "rci_client_options.{key}");
     }
     assert_eq!(sample.as_object().unwrap().len(), expected.as_object().unwrap().len());
 }

@@ -51,6 +51,14 @@
       "since": 2,
       "added": "2026-11-25"
     },
+    "rci_client_options": {
+      "returns": "char *",
+      "params": [
+        "RciClient *"
+      ],
+      "since": 4,
+      "added": "2026-12-03"
+    },
     "rci_client_profile": {
       "returns": "char *",
       "params": [

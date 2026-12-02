@@ -583,7 +583,7 @@ JA4 and nothing else, so the gates now sweep the whole library:
 
 `bindings/ffi` exposes the crate as a C ABI shared library (`cdylib` + `rci.h`),
 which Python/Node/Go/Java/C++ and others link directly. The ABI is version 4,
-**24 functions** — the complete, per-function reference a wrapper implements
+**25 functions** — the complete, per-function reference a wrapper implements
 against is [docs/native-api.md](docs/native-api.md), generated from `rci.h`,
 `abi-lock.json`, `abi-shapes.json` and the Rust docs and kept current by CI.
 
@@ -593,7 +593,7 @@ against is [docs/native-api.md](docs/native-api.md), generated from `rci.h`,
 | handle | `rci_client_new(profile)`, `rci_client_new_with_options(profile, json)`, `rci_client_free(handle)`, `rci_client_profile(handle)`, `rci_last_error()` |
 | requests | `rci_request(handle, method, url, body, len)`, `rci_request_with(...)`, `rci_request_with_options(...)`, `rci_request_stream(...)`, `rci_get(profile, url)`, `rci_http3_get(profile, addr, host, path)` |
 | WebSocket | `rci_websocket_open(handle, url, headers_json)`, `rci_websocket_send(handle, payload, len, binary)`, `rci_websocket_recv(handle)`, `rci_websocket_close(handle)` |
-| introspection | `rci_client_last_headers(handle)`, `rci_client_activity(handle)`, `rci_client_cookies(handle)` |
+| introspection | `rci_client_last_headers(handle)`, `rci_client_activity(handle)`, `rci_client_cookies(handle)`, `rci_client_options(handle)` |
 | registration, memory | `rci_load_fingerprints(json)`, `rci_string_free(text)` |
 
 Responses are JSON objects (`status`, `version`, `url`, `headers`, `body`,
@@ -604,7 +604,7 @@ call `rci_get` in a hot loop. All returned strings are owned by the library and
 must be freed with `rci_string_free`; a handle with `rci_client_free`.
 
 Nine ready-made bindings ship in every release archive, each with its own tests:
-`python/rci_bindings.py` (ctypes, reads `rci.h` at load time and applies all 24
+`python/rci_bindings.py` (ctypes, reads `rci.h` at load time and applies all 25
 signatures), `java/` (standalone Maven project, JNA, 16 JUnit tests), `go/` (cgo,
 13 tests), `node/rci.js` (koffi, 13 checks), `php/rci.php` (PHP 7.4+ FFI, 30
 checks), `include/rci.hpp` (header-only C++17, 29 checks), `ruby/rci.rb` (Fiddle,

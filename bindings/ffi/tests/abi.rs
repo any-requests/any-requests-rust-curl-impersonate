@@ -222,14 +222,99 @@ fn request_options_cap_redirects_and_force_http11() {
     // attempted and its failure is reported as an error object.
     let url = format!("http://127.0.0.1:{port}/go");
     let capped = serde_json::json!({"max_redirects": 1, "timeout_ms": 3000}).to_string();
-    let reply = unsafe { take(rci_request_with_options(handle, c"GET".as_ptr(), cstr(&url).as_ptr(), cstr(&capped).as_ptr())) };
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&url).as_ptr(),
+            cstr(&capped).as_ptr(),
+        ))
+    };
     assert!(reply["error"].is_string(), "a capped redirect to a dead port fails: {reply}");
 
     // `http1_only` forces HTTP/1.1 against a plain HTTP/1.1 server.
     let plain = serde_json::json!({"http1_only": true}).to_string();
-    let reply = unsafe { take(rci_request_with_options(handle, c"GET".as_ptr(), cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(), cstr(&plain).as_ptr())) };
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            cstr(&plain).as_ptr(),
+        ))
+    };
     assert_eq!(reply["status"], 200, "{reply}");
     assert_eq!(reply["version"], "HTTP/1.1");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_handle_records_the_options_it_was_built_from() {
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"timeout_ms\":5000,\"insecure\":true}".as_ptr());
+    assert!(!handle.is_null());
+    let recorded = unsafe { take(rci_client_options(handle)) };
+    assert_eq!(recorded["options"]["timeout_ms"], 5000);
+    assert_eq!(recorded["options"]["insecure"], true);
+    // A handle with defaults records an empty object, not null.
+    let plain = rci_client_new(c"chrome150".as_ptr());
+    let defaults = unsafe { take(rci_client_options(plain)) };
+    assert_eq!(defaults["options"].as_object().map(|o| o.len()), Some(0));
+    rci_client_free(plain);
+    rci_client_free(handle);
+    let null = unsafe { take(rci_client_options(std::ptr::null_mut())) };
+    assert!(null["error"].as_str().unwrap().contains("null client handle"));
+}
+
+#[test]
+fn ja3_and_akamai_strings_set_the_fingerprint() {
+    // A JA3 string is expanded into the cipher list, curves and extension
+    // order; an Akamai string into HTTP/2 SETTINGS, window and pseudo order.
+    let options = serde_json::json!({
+        "ja3": "771,4865-49199,0-23-65281-10-11,29-23,0",
+        "akamai": "1:65536;2:0|15663105|m,a,s,p"
+    })
+    .to_string();
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), cstr(&options).as_ptr());
+    assert!(!handle.is_null(), "ja3/akamai build a handle");
+    let recorded = unsafe { take(rci_client_options(handle)) };
+    let recorded = &recorded["options"];
+    assert_eq!(recorded["ciphers"], "TLS_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256");
+    assert_eq!(recorded["curves"], "X25519:P-256");
+    assert_eq!(recorded["extension_order"], "0-23-65281-10-11");
+    assert_eq!(recorded["http2_settings"], "1:65536;2:0");
+    assert_eq!(recorded["http2_window_update"], 15663105);
+    assert_eq!(recorded["http2_pseudo_order"], "masp");
+    rci_client_free(handle);
+
+    // A bad cipher name in a JA3 is an error at construction, not at the first
+    // handshake.
+    let bad = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"ja3\":\"771,TLS_NOT_A_CIPHER,0-23,29,0\"}".as_ptr());
+    assert!(bad.is_null());
+    // SAFETY: the pointer is valid until the next call on this thread.
+    let error = unsafe { CStr::from_ptr(rci_last_error()) }.to_str().unwrap();
+    assert!(error.contains("unknown TLS cipher"), "{error}");
+}
+
+#[test]
+fn request_files_send_a_multipart_body() {
+    let port = local_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // `hello` is base64 of "hi"; the file part carries a name and a type.
+    let options = serde_json::json!({
+        "files": [["note", "text", null], ["upload", "aGk=", ["a.txt", "text/plain"]]]
+    })
+    .to_string();
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            cstr(&options).as_ptr(),
+        ))
+    };
+    // `local_server` answers POST with body "posted"; a multipart request still
+    // reaches the POST branch, which proves the form was the body.
+    assert_eq!(reply["status"], 200, "{reply}");
+    assert_eq!(reply["body"], "posted");
     rci_client_free(handle);
 }
 

@@ -63,7 +63,7 @@ python3 bindings/ffi/python/demo.py chrome150 https://tls.peet.ws/api/all
 `python/demo.py` uses `ctypes`; copy its wrapper into your project rather than
 shelling out. `python/smoke.py` exercises every function and is what CI runs.
 
-## API (ABI version 4, 24 functions)
+## API (ABI version 4, 25 functions)
 
 The complete per-function reference — prototype, ownership, `options_json`
 keys, callback typedefs, and the JSON keys each call returns — is
@@ -92,6 +92,7 @@ kept current by CI. This table is the one-line summary.
 | `rci_client_last_headers(handle)` | headers of the most recent response |
 | `rci_client_activity(handle)` | cookie changes and redirect history |
 | `rci_client_cookies(handle)` | the cookie jar with name/value/domain/path/secure/http_only/expires |
+| `rci_client_options(handle)` | the options a handle was built from (`{"options": {...}}`) |
 | `rci_load_fingerprints(json)` | add records to the library at runtime (a provider) |
 | `rci_client_free(handle)` | release a handle |
 | `rci_last_error()` | last handle-construction error on this thread |

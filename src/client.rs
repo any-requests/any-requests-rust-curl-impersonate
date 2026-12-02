@@ -38,6 +38,7 @@ pub struct Client {
     sessions: Option<Arc<IsolatingSessionCache>>,
     generation: Arc<AtomicU64>,
     last_credentials: Mutex<Option<String>>,
+    verifies: bool,
     cookies: Arc<ChangeLog>,
     redirects: Arc<Mutex<Vec<String>>>,
 }
@@ -87,7 +88,44 @@ impl Client {
         }
     }
 
-    /// The profile this client's connections impersonate.
+    /// The emulation settings this client was built with (the group name is
+    /// the profile's). Clone it to change a TLS list for one request.
+    pub fn emulation(&self) -> &wreq::Emulation {
+        self.prepared().emulation()
+    }
+
+    /// Apply a request-level TLS override that keeps this client's group, so
+    /// the override shares its connection pools.
+    pub fn request_emulation(&self, ciphers: Option<&str>, curves: Option<&str>, extension_order: Option<&str>) -> wreq::Emulation {
+        let mut emulation = self.emulation().clone();
+        crate::prepare::apply_tls_lists(&mut emulation, ciphers, curves, extension_order);
+        // `Client::emulation()` carries the group this client was built with,
+        // and `RequestBuilder::emulation` reuses it; a fresh Group would make
+        // the request look for a pool that does not exist.
+        emulation
+    }
+
+    /// Every option a request-level emulation must carry to reuse this
+    /// client's connector: the emulation plus its HTTP/1.1 and HTTP/2 settings.
+    pub fn request_emulation_triplet(
+        &self,
+        ciphers: Option<&str>,
+        curves: Option<&str>,
+        extension_order: Option<&str>,
+    ) -> (
+        wreq::Emulation,
+        Option<wreq::http1::Http1Options>,
+        Option<wreq::http2::Http2Options>,
+    ) {
+        let emulation = self.request_emulation(ciphers, curves, extension_order);
+        (emulation, None, None)
+    }
+
+    /// Whether certificate and hostname checks are on.
+    pub fn verifies(&self) -> bool {
+        self.verifies
+    }
+
     pub fn profile(&self) -> Profile {
         self.profile
     }
@@ -310,6 +348,18 @@ impl Client {
     }
 }
 
+/// `base` with the named TLS lists swapped in: a request-level override.
+pub fn emulation_with_lists(
+    base: &wreq::Emulation,
+    ciphers: Option<&str>,
+    curves: Option<&str>,
+    extension_order: Option<&str>,
+) -> wreq::Emulation {
+    let mut emulation = base.clone();
+    crate::prepare::apply_tls_lists(&mut emulation, ciphers, curves, extension_order);
+    emulation
+}
+
 /// Configuration for a [`Client`] that is fixed before the first connection.
 pub struct ClientBuilder {
     profile: Profile,
@@ -422,6 +472,31 @@ impl ClientBuilder {
     pub fn sigalgs(mut self, list: impl Into<String>) -> Self {
         self.overrides.sigalgs = Some(list.into());
         self
+    }
+
+    /// Replace the preset's TLS cipher list (BoringSSL names, `:` separated).
+    pub fn cipher_list(mut self, list: impl Into<String>) -> Self {
+        self.overrides.cipher_list = Some(list.into());
+        self
+    }
+
+    /// Replace the preset's key-exchange groups (`:` separated).
+    pub fn curves(mut self, list: impl Into<String>) -> Self {
+        self.overrides.curves = Some(list.into());
+        self
+    }
+
+    /// The emulation these overrides produce, applied on top of `base`, for a
+    /// caller that wants one request with a different TLS shape.
+    pub fn emulation_over(&self, base: &wreq::Emulation) -> Result<wreq::Emulation, String> {
+        let mut emulation = base.clone();
+        crate::prepare::apply_tls_lists(
+            &mut emulation,
+            self.overrides.cipher_list.as_deref(),
+            self.overrides.curves.as_deref(),
+            self.overrides.extension_order.as_deref(),
+        );
+        Ok(emulation)
     }
 
     pub fn enable_alps(mut self, enabled: bool) -> Self {
@@ -719,6 +794,7 @@ impl ClientBuilder {
             sessions,
             generation,
             last_credentials: Mutex::new(None),
+            verifies: !insecure,
             cookies,
             redirects,
         })

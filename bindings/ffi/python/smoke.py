@@ -224,6 +224,27 @@ jar = take(lib.rci_client_cookies(client))
 check("cookies is a list", isinstance(jar.get("cookies"), list))
 lib.rci_client_free(client)
 
+# ABI 4: the full option surface and the recorded options.
+lib.rci_client_options.argtypes = [P]
+lib.rci_client_options.restype = P
+full = json.dumps({
+    "ja3": "771,4865-49199,0-23-65281-10-11,29-23,0",
+    "akamai": "1:65536;2:0|15663105|m,a,s,p",
+    "base_headers": True,
+    "grease": True,
+})
+client = lib.rci_client_new_with_options(b"chrome150", full.encode())
+check("ja3/akamai plus knobs build a client", bool(client))
+recorded = take(lib.rci_client_options(client))
+check("the handle records its expanded options", recorded["options"]["ciphers"].startswith("TLS_AES_128_GCM"))
+check("the handle records the akamai expansion", recorded["options"]["http2_pseudo_order"] == "masp")
+files = json.dumps({"files": [["note", "text", None]]})
+resp = take(lib.rci_request_with_options(client, b"POST", (BASE + "/echo").encode(), files.encode()))
+check("files builds a multipart body", resp.get("status") == 200)
+lib.rci_client_free(client)
+bad = lib.rci_client_new_with_options(b"chrome150", b'{"ja3":"771,TLS_NOT_A_CIPHER,0-23,29,0"}')
+check("a bad ja3 cipher is rejected", not bad)
+
 # One-shot helper.
 reply = take(lib.rci_get(b"chrome150", BASE.encode() + b"/index.html"))
 check("rci_get status 200", reply.get("status") == 200)

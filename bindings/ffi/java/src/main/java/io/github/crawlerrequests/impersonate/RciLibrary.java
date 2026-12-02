@@ -97,6 +97,9 @@ public interface RciLibrary extends Library {
     /** The cookie jar: name/value/domain/path/secure/http_only/expires. */
     Pointer rci_client_cookies(Pointer handle);
 
+    /** The options the handle was built from. */
+    Pointer rci_client_options(Pointer handle);
+
     // -- errors and memory ----------------------------------------------------
 
     String rci_last_error();

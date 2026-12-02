@@ -201,6 +201,7 @@ _BUILTIN_SIGNATURES = {
         True,
     ),
     "rci_client_cookies": (ctypes.c_void_p, [ctypes.c_void_p], True),
+    "rci_client_options": (ctypes.c_void_p, [ctypes.c_void_p], True),
 }
 
 
@@ -509,6 +510,11 @@ class Client:
     def activity(self) -> dict[str, list[str]]:
         self._check()
         return self._lib._take(self._lib.dll.rci_client_activity(self._handle))
+
+    def options(self) -> dict[str, Any]:
+        """The options this handle was built from (`rci_client_options`)."""
+        self._check()
+        return self._lib._take(self._lib.dll.rci_client_options(self._handle))["options"]
 
     def cookies(self) -> list[dict[str, Any]]:
         """The cookie jar: name/value/domain/path/secure/http_only/expires."""

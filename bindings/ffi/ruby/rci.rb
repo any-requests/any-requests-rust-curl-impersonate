@@ -211,7 +211,7 @@ class Rci
     rci_request_stream: 8, rci_websocket_open: 3, rci_websocket_send: 4,
     rci_websocket_recv: 1, rci_websocket_close: 1,
     # ABI 4
-    rci_request_with_options: 4, rci_client_cookies: 1
+    rci_request_with_options: 4, rci_client_cookies: 1, rci_client_options: 1
   }.freeze
 
   OPTION_KEYS = %w[
