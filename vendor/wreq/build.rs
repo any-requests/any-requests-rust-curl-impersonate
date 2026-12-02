@@ -19,10 +19,10 @@ fn main() {
         Some(dir) => PathBuf::from(dir),
         None => return,
     };
-    // target/<profile>/build/<pkg>-<hash>/out
-    //   parent -> <pkg>-<hash>
-    //   parent -> build
-    let build_root = match out_dir.parent().and_then(|dir| dir.parent()) {
+    // See the comment in the crate's own `build.rs`: cargo and cargo-llvm-cov
+    // lay out `build/<pkg>-<hash>/out` and `build/<pkg>/<hash>/out`
+    // respectively, so the root is found by ascending to `build`.
+    let build_root = match out_dir.ancestors().find(|dir| dir.file_name().is_some_and(|name| name == "build")) {
         Some(dir) => dir.to_path_buf(),
         None => return,
     };
@@ -31,17 +31,30 @@ fn main() {
     let mut found = false;
     if let Ok(entries) = fs::read_dir(&target_dir) {
         for entry in entries.flatten() {
-            let name = entry.file_name();
-            if !name.to_string_lossy().starts_with("btls-sys-") {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Cargo writes `<pkg>-<hash>/out`; cargo-llvm-cov writes
+            // `<pkg>/<hash>/out` in its own target directory. Read both, or
+            // the coverage build loses cfg(chrome_4832) and extension 4832
+            // silently stops being sent there.
+            let roots: Vec<std::path::PathBuf> = if name.starts_with("btls-sys-") {
+                vec![entry.path()]
+            } else if name == "btls-sys" {
+                fs::read_dir(entry.path()).into_iter().flatten().flatten().map(|child| child.path()).collect()
+            } else {
                 continue;
-            }
-            let bindings = entry.path().join("out").join("bindings.rs");
-            println!("cargo:rerun-if-changed={}", bindings.display());
-            if let Ok(text) = fs::read_to_string(&bindings) {
-                if text.contains("SSL_CTX_set_server_padding_request") {
-                    found = true;
-                    break;
+            };
+            for root in roots {
+                let bindings = root.join("out").join("bindings.rs");
+                println!("cargo:rerun-if-changed={}", bindings.display());
+                if let Ok(text) = fs::read_to_string(&bindings) {
+                    if text.contains("SSL_CTX_set_server_padding_request") {
+                        found = true;
+                        break;
+                    }
                 }
+            }
+            if found {
+                break;
             }
         }
     }

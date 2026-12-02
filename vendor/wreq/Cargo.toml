@@ -135,12 +135,14 @@ path = "src/lib.rs"
 
 [dependencies.btls]
 version = "0.5.6"
+path = "../btls"
 
 [dependencies.foreign-types-shared]
 version = "0.3"
 
 [dependencies.btls-sys]
 version = "0.5.6"
+path = "../btls-sys"
 
 [dependencies.bytes]
 version = "1.11.1"
@@ -236,6 +238,7 @@ default-features = false
 
 [dependencies.tokio-btls]
 version = "0.5.6"
+path = "../tokio-btls"
 
 [dependencies.tokio-socks]
 version = "0.5.2"
