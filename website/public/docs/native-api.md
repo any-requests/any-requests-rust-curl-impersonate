@@ -208,14 +208,17 @@ rejected with an error. Every key is optional:
 {
 "timeout_ms": 30000,          total request timeout,
 "proxy": "http://h:8080",     http://, https://, socks5://, socks5h://,
-"follow_redirects": true,     false stops at the first response,
-"follow_safe": false,         reject redirects to private addresses,
+"follow_redirects": true,     kept for compatibility; the policy below decides,
+"follow_safe": false,         set it to follow: true refuses private targets,
 "pool_max_idle_per_host": 4,
 "headers": [["name","value"], ...],   added to every request,
 "split_cookies": false,
 "http1_only": false,
 "insecure": false            skip TLS certificate and hostname checks
 }
+Redirects are followed only when `follow_safe` is set (true also refuses a
+target that resolves to a private/loopback address); unset returns the 3xx
+response as-is, even with "follow_redirects": true.
 `insecure` is curl's `-k` / requests' `verify=False`: only the chain and
 hostname checks are skipped, the ClientHello is unchanged. Default false.
 Pass NULL or "{}" for defaults. Returns NULL and sets rci_last_error() on
