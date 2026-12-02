@@ -156,3 +156,22 @@ CI 的 `test` job 与 release 的 `test` job 都接入 2/3/4；1 随 `cargo test
 - 端到端完成：CFT Chrome 161.0.8196.0（Canary）已抓包入库为 `chrome161`
   （JA4 `t13d1519h2_8daaf6152771_3d1b1b7bef36`，21 扩展含 4832/51764/41），
   三道门禁各自触发并放行；证据 `goal-evidence/regression-gates/2026-12-03-e2e.txt`。
+
+## 2026-12-03 Native API 文档：逐函数完整参考 + 过期门禁
+
+- `docs/native-api.md`（发布副本 `website/public/docs/native-api.md`）由
+  `tools/render_api_reference.py --render` 生成：22 个函数的原型、`@since`、
+  返回所有权、每个参数"调用方传什么"、`options_json` 九个键的类型/默认/语义、
+  两个回调 typedef、每个返回 JSON 键的含义，全部从 `rci.h`、`abi-lock.json`、
+  `abi-shapes.json` 与 Rust 文档注释抽取，不手写。
+- 旧文档落后：README/embedding/website 写的是 ABI 2、17 个函数；已统一为 ABI 3、
+  22 个函数，并从头文件、CLI 与 FFI README、embedding、wrapper-guide、
+  agent.md 全部链到新参考。
+- 门禁：CI 与 release 的 `python3 -I tools/render_api_reference.py` 过期即红
+  （新增/删除/重排函数或 `@since` 变动都会触发）；`tools/test_check_extensions.py`
+  的第 4 项证明它确实会失败。`docs/native-api.md` 已登记进镜像清单与
+  agent 入口的文档存在性检查。
+- 顺带修正头文件两处与实测不符的说明：`follow_redirects`/`follow_safe` 的真实
+  重定向语义，以及 `rci_websocket_send` 的 `payload` 是 `length` 字节而非
+  NUL 结尾串。`abi-lock.json`/`abi-shapes.json`/`abi-timeline.md` 全绿不报错，
+  说明只有注释在改，契约未动。
