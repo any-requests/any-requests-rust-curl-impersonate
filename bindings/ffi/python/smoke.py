@@ -225,6 +225,21 @@ check("cookies is a list", isinstance(jar.get("cookies"), list))
 lib.rci_client_free(client)
 
 # ABI 4: the full option surface and the recorded options.
+lib.rci_client_terminate.argtypes = [P]
+lib.rci_client_terminate.restype = P
+lib.rci_client_reset_terminate.argtypes = [P]
+lib.rci_client_reset_terminate.restype = P
+base_client = lib.rci_client_new_with_options(b"chrome150", ('{"base_url":"%s"}' % BASE).encode())
+check("base_url client builds", bool(base_client))
+resp = take(lib.rci_request(base_client, b"GET", b"/index.html", None, 0))
+check("a relative url resolves against base_url", resp.get("status") == 200)
+take(lib.rci_client_terminate(base_client))
+resp = take(lib.rci_request(base_client, b"GET", b"/index.html", None, 0))
+check("terminate makes the next call fail at once", resp.get("error") == "terminated")
+take(lib.rci_client_reset_terminate(base_client))
+check("reset lets the handle send again", take(lib.rci_request(base_client, b"GET", b"/index.html", None, 0)).get("status") == 200)
+lib.rci_client_free(base_client)
+
 lib.rci_client_options.argtypes = [P]
 lib.rci_client_options.restype = P
 full = json.dumps({
@@ -241,6 +256,9 @@ check("the handle records the akamai expansion", recorded["options"]["http2_pseu
 files = json.dumps({"files": [["note", "text", None]]})
 resp = take(lib.rci_request_with_options(client, b"POST", (BASE + "/echo").encode(), files.encode()))
 check("files builds a multipart body", resp.get("status") == 200)
+sized = take(lib.rci_request_with_options(client, b"POST", (BASE + "/echo").encode(), b'{"body":"abc"}'))
+check("the response reports upload_size", sized.get("upload_size") == 3)
+check("the response reports header_size", isinstance(sized.get("header_size"), int) and sized["header_size"] > 0)
 lib.rci_client_free(client)
 bad = lib.rci_client_new_with_options(b"chrome150", b'{"ja3":"771,TLS_NOT_A_CIPHER,0-23,29,0"}')
 check("a bad ja3 cipher is rejected", not bad)

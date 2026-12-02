@@ -517,6 +517,16 @@ class Client:
         self._check()
         return self._lib._take(self._lib.dll.rci_client_activity(self._handle))
 
+    def terminate(self) -> None:
+        """Stop an in-flight request (curl_cffi's `Session.terminate`)."""
+        self._check()
+        self._lib._take(self._lib.dll.rci_client_terminate(self._handle))
+
+    def reset_terminate(self) -> None:
+        """Clear the terminate flag so the handle can send again."""
+        self._check()
+        self._lib._take(self._lib.dll.rci_client_reset_terminate(self._handle))
+
     def options(self) -> dict[str, Any]:
         """The options this handle was built from (`rci_client_options`)."""
         self._check()
