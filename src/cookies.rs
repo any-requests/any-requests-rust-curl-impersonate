@@ -26,13 +26,29 @@ pub fn cookie_headers(raw: &str, split: bool) -> Vec<String> {
     raw.split(';').map(str::trim).filter(|part| !part.is_empty()).map(str::to_string).collect()
 }
 
+/// One cookie the client holds, with the attributes a binding shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    pub secure: bool,
+    pub http_only: bool,
+    /// Unix time; `0` means a session cookie.
+    pub expires: i64,
+    /// Whether `Domain=` was sent, i.e. subdomain matching applies.
+    pub host_only: bool,
+}
+
 /// Cookie store the shipped client installs.
 ///
-/// `set_cookies` records `CURLINFO_COOKIECHANGES` lines. `cookies` applies the
-/// same HTTP-version split as [`cookie_headers`].
+/// `set_cookies` records `CURLINFO_COOKIECHANGES` lines and keeps the parsed
+/// attributes. `cookies` applies the same HTTP-version split as
+/// [`cookie_headers`].
 pub struct ChangeLog {
     changes: Mutex<Vec<String>>,
-    jar: Mutex<Vec<(String, String)>>,
+    jar: Mutex<Vec<StoredCookie>>,
     /// Preset or caller `split_cookies`. HTTP/2 and HTTP/3 split only when set.
     split_cookies: bool,
 }
@@ -49,6 +65,11 @@ impl ChangeLog {
     pub(crate) fn lines(&self) -> Vec<String> {
         self.changes.lock().expect("cookie changes").clone()
     }
+
+    /// The whole jar, newest first-set order preserved.
+    pub fn jar(&self) -> Vec<StoredCookie> {
+        self.jar.lock().expect("cookie jar").clone()
+    }
 }
 
 impl CookieStore for ChangeLog {
@@ -57,14 +78,14 @@ impl CookieStore for ChangeLog {
             let Ok(text) = header.to_str() else {
                 continue;
             };
-            let Some((action, line, name, value)) = netscape_change(uri, text) else {
+            let Some((action, line, cookie)) = netscape_change(uri, text) else {
                 continue;
             };
             self.changes.lock().expect("cookie changes").push(policy::cookie_change_line(&action, &line));
             let mut jar = self.jar.lock().expect("cookie jar");
-            jar.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
+            jar.retain(|existing| !same_cookie(existing, &cookie));
             if action == "SET" {
-                jar.push((name, value));
+                jar.push(cookie);
             }
         }
     }
@@ -78,7 +99,7 @@ impl CookieStore for ChangeLog {
             Version::HTTP_2 | Version::HTTP_3 => CookieProtocol::Http2,
             _ => CookieProtocol::Http1,
         };
-        let combined = jar.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join("; ");
+        let combined = jar.iter().map(|cookie| format!("{}={}", cookie.name, cookie.value)).collect::<Vec<_>>().join("; ");
         let split = policy::split_for(protocol, self.split_cookies);
         let values = cookie_headers(&combined, split);
         if split {
@@ -89,7 +110,7 @@ impl CookieStore for ChangeLog {
     }
 }
 
-fn netscape_change(uri: &Uri, set_cookie: &str) -> Option<(String, String, String, String)> {
+fn netscape_change(uri: &Uri, set_cookie: &str) -> Option<(String, String, StoredCookie)> {
     let (pair, rest) = match set_cookie.split_once(';') {
         Some((pair, rest)) => (pair.trim(), Some(rest)),
         None => (set_cookie.trim(), None),
@@ -101,14 +122,22 @@ fn netscape_change(uri: &Uri, set_cookie: &str) -> Option<(String, String, Strin
     }
     let mut value = value.trim().to_string();
     let mut path = "/".to_string();
-    let mut domain = uri.host().unwrap_or("").trim_start_matches('.').to_string();
+    let origin = uri.host().unwrap_or("").trim_start_matches('.').to_string();
+    let mut domain = origin.clone();
+    let mut host_only = true;
     let mut secure = false;
+    let mut http_only = false;
+    let mut expires = 0i64;
     let mut delete = value.is_empty();
     if let Some(rest) = rest {
         for attribute in rest.split(';') {
             let attribute = attribute.trim();
             if attribute.eq_ignore_ascii_case("secure") {
                 secure = true;
+                continue;
+            }
+            if attribute.eq_ignore_ascii_case("httponly") {
+                http_only = true;
                 continue;
             }
             let Some((key, raw)) = attribute.split_once('=') else {
@@ -120,17 +149,79 @@ fn netscape_change(uri: &Uri, set_cookie: &str) -> Option<(String, String, Strin
                 path = raw.to_string();
             } else if key.eq_ignore_ascii_case("domain") && !raw.is_empty() {
                 domain = raw.trim_start_matches('.').to_string();
-            } else if key.eq_ignore_ascii_case("max-age") && raw == "0" {
-                delete = true;
-                value.clear();
+                host_only = false;
+            } else if key.eq_ignore_ascii_case("max-age") {
+                if raw == "0" {
+                    delete = true;
+                    value.clear();
+                } else if let Ok(seconds) = raw.parse::<i64>() {
+                    expires = unix_now().saturating_add(seconds);
+                }
+            } else if key.eq_ignore_ascii_case("expires") && expires == 0 && !raw.is_empty() {
+                if let Some(at) = parse_http_date(raw) {
+                    expires = at;
+                }
             }
         }
     }
-    let tail = "FALSE";
     let secure_flag = if secure { "TRUE" } else { "FALSE" };
-    let line = format!("{domain}\t{tail}\t{path}\t{secure_flag}\t0\t{name}\t{value}");
+    let line = format!("{domain}\tFALSE\t{path}\t{secure_flag}\t{expires}\t{name}\t{value}");
     let action = if delete { "DELETE" } else { "SET" };
-    Some((action.to_string(), line, name.to_string(), value))
+    let cookie = StoredCookie {
+        name: name.to_string(),
+        value,
+        domain,
+        path,
+        secure,
+        http_only,
+        expires,
+        host_only,
+    };
+    Some((action.to_string(), line, cookie))
+}
+
+/// Two cookies are the same entry when the name, domain and path match.
+fn same_cookie(existing: &StoredCookie, cookie: &StoredCookie) -> bool {
+    existing.name.eq_ignore_ascii_case(&cookie.name) && existing.domain.eq_ignore_ascii_case(&cookie.domain) && existing.path == cookie.path
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs() as i64).unwrap_or(0)
+}
+
+/// RFC 6265 `Expires=` date, e.g. `Wed, 09 Jun 2021 10:18:14 GMT`.
+fn parse_http_date(raw: &str) -> Option<i64> {
+    let mut rest = raw.trim();
+    let (_, rest2) = rest.split_once(',')?;
+    rest = rest2.trim();
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    let [day, month, year, time, _zone] = parts.as_slice() else {
+        return None;
+    };
+    let month = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+        .iter()
+        .position(|name| month.to_ascii_lowercase().starts_with(name))? as i64;
+    let (hour, minute, second) = {
+        let mut clock = time.split(':');
+        (
+            clock.next()?.parse::<i64>().ok()?,
+            clock.next()?.parse::<i64>().ok()?,
+            clock.next()?.parse::<i64>().ok()?,
+        )
+    };
+    let days = days_from_civil(year.parse().ok()?, month + 1, day.parse().ok()?);
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 #[cfg(test)]
@@ -183,7 +274,7 @@ mod more_tests {
         // An expired cookie is a DELETE line with an empty value.
         let deleted = netscape_change(&uri, "gone=; Max-Age=0; Path=/x").unwrap();
         assert_eq!(deleted.0, "DELETE");
-        assert_eq!(deleted.3, "");
+        assert_eq!(deleted.2.value, "");
         assert!(deleted.1.contains("/x"));
         // A cookie with no semicolon has no attributes and defaults to path /.
         assert!(line("plain=1").unwrap().contains("\t/\tFALSE\t0\tplain\t1"));
@@ -194,7 +285,7 @@ mod more_tests {
         // A leading dot on the domain is stripped.
         let dotted = netscape_change(&uri, "d=1; Domain=.other.example").unwrap();
         assert!(dotted.1.starts_with("other.example\t"));
-        assert_eq!(dotted.2, "d");
+        assert_eq!(dotted.2.name, "d");
     }
 
     #[test]
@@ -256,11 +347,46 @@ mod branch_tests {
     }
 
     #[test]
+    fn the_jar_carries_every_attribute_a_binding_shows() {
+        let log = ChangeLog::new(true);
+        let uri = Uri::from_static("https://example.com/a/b");
+        let headers = [
+            &HeaderValue::from_static("id=1; Path=/a; Secure; HttpOnly; Max-Age=60"),
+            &HeaderValue::from_static("k=2; Domain=.other.example; Path=/"),
+        ];
+        CookieStore::set_cookies(&log, &mut headers.into_iter(), &uri);
+        let jar = log.jar();
+        assert_eq!(jar.len(), 2, "{jar:?}");
+        let first = &jar[0];
+        assert_eq!((first.name.as_str(), first.value.as_str()), ("id", "1"));
+        assert_eq!(first.path, "/a");
+        assert!(first.secure && first.http_only);
+        assert!(first.host_only, "no Domain attribute: host-only");
+        assert!(first.expires > unix_now(), "Max-Age moved the expiry into the future");
+        let second = &jar[1];
+        assert_eq!(second.domain, "other.example");
+        assert!(!second.host_only, "a Domain attribute widens the match");
+        assert_eq!(second.expires, 0, "no Max-Age or Expires: a session cookie");
+        // Deleting the same name/domain/path removes it.
+        let deleted = [&HeaderValue::from_static("id=; Path=/a; Max-Age=0")];
+        CookieStore::set_cookies(&log, &mut deleted.into_iter(), &uri);
+        assert_eq!(log.jar().len(), 1, "only the other cookie remains");
+    }
+
+    #[test]
+    fn an_expires_date_is_parsed_to_a_unix_time() {
+        // The RFC 6265 cookie date format, with the day-of-week ignored.
+        assert_eq!(parse_http_date("Wed, 09 Jun 2021 10:18:14 GMT"), Some(1623233894));
+        assert_eq!(parse_http_date("not a date"), None);
+        assert_eq!(parse_http_date("Wed, 09 Foo 2021 10:18:14 GMT"), None);
+    }
+
+    #[test]
     fn a_max_age_other_than_zero_keeps_the_cookie() {
         let uri = Uri::from_static("https://example.com/");
         let change = netscape_change(&uri, "id=1; Max-Age=60").unwrap();
         assert_eq!(change.0, "SET", "a positive max-age is not a delete");
-        assert_eq!(change.3, "1");
+        assert_eq!(change.2.value, "1");
     }
 
     #[test]

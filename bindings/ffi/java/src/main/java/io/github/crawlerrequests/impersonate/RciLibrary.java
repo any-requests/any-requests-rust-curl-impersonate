@@ -80,11 +80,22 @@ public interface RciLibrary extends Library {
 
     Pointer rci_websocket_close(Pointer handle);
 
+    // -- per-request options (ABI 4) -----------------------------------------
+
+    /**
+     * One request with per-request options (query params, JSON/form bodies,
+     * Basic auth, a timeout, a redirect override, HTTP/3). See rci.h.
+     */
+    Pointer rci_request_with_options(Pointer handle, String method, String url, String options_json);
+
     // -- handle introspection -------------------------------------------------
 
     Pointer rci_client_last_headers(Pointer handle);
 
     Pointer rci_client_activity(Pointer handle);
+
+    /** The cookie jar: name/value/domain/path/secure/http_only/expires. */
+    Pointer rci_client_cookies(Pointer handle);
 
     // -- errors and memory ----------------------------------------------------
 

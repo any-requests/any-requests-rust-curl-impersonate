@@ -196,7 +196,7 @@ end
 
 # The library: version, profile queries, client construction, registration.
 class Rci
-  # The 22 functions, with the argument count each declaration in rci.h has.
+  # The 24 functions, with the argument count each declaration in rci.h has.
   # Fiddle has no typed declarations: every argument travels as a pointer-sized
   # Integer and a String argument is converted to its address for the call, so
   # the count is all a caller supplies. tests/test_rci.rb asserts both names and
@@ -209,7 +209,9 @@ class Rci
     rci_last_error: 0, rci_load_fingerprints: 1, rci_string_free: 1,
     # ABI 3
     rci_request_stream: 8, rci_websocket_open: 3, rci_websocket_send: 4,
-    rci_websocket_recv: 1, rci_websocket_close: 1
+    rci_websocket_recv: 1, rci_websocket_close: 1,
+    # ABI 4
+    rci_request_with_options: 4, rci_client_cookies: 1
   }.freeze
 
   OPTION_KEYS = %w[

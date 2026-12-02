@@ -1,6 +1,6 @@
 'use strict';
 
-// A Node binding for the rust-curl-impersonate C ABI (ABI v2), on top of koffi
+// A Node binding for the rust-curl-impersonate C ABI (ABI v3+), on top of koffi
 // (or ffi-napi, which exposes the same `ffi.Library` shape closely enough that
 // the declaration below is translatable).
 //
@@ -23,7 +23,7 @@ const LIB_NAMES = {
   win32: 'rust_curl_impersonate_ffi.dll',
   linux: 'librust_curl_impersonate_ffi.so',
 };
-const ABI_VERSION = 2;
+const ABI_VERSION = 3;
 
 function libraryName() {
   return LIB_NAMES[process.platform] || LIB_NAMES.linux;
@@ -66,7 +66,7 @@ function resolveLibrary(explicit) {
   );
 }
 
-// The 17 declarations, exactly as rci.h declares them. `char *` returns are
+// The 24 declarations, exactly as rci.h declares them. `char *` returns are
 // declared `void *` so koffi hands back the raw pointer; declaring them `char *`
 // would let koffi copy and drop it, and rci_string_free would then free memory
 // the library never allocated for us.
@@ -85,6 +85,8 @@ const DECLARATIONS = {
   rci_http3_get: ['void *', ['const char *', 'const char *', 'const char *', 'const char *']],
   rci_client_last_headers: ['void *', ['void *']],
   rci_client_activity: ['void *', ['void *']],
+  rci_client_cookies: ['void *', ['void *']],
+  rci_request_with_options: ['void *', ['void *', 'const char *', 'const char *', 'const char *']],
   rci_last_error: ['const char *', []],
   rci_load_fingerprints: ['void *', ['const char *']],
   rci_string_free: ['void', ['void *']],

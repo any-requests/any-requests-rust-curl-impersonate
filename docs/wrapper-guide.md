@@ -30,7 +30,7 @@
 
 ## 2. C ABI 能给你什么，不能给你什么
 
-ABI 3 有 22 个函数（逐函数参考见 `docs/native-api.md`，摘要见 `docs/embedding.md` §2）。封装的**能力边界**就在这张
+ABI 4 有 24 个函数（逐函数参考见 `docs/native-api.md`，摘要见 `docs/embedding.md` §2）。封装的**能力边界**就在这张
 表上，先看清再决定要不要自己加函数：
 
 **有：** 48 个预置 + 库里全部记录的枚举与元数据、带选项建句柄（超时/代理/默认头/
@@ -133,7 +133,7 @@ python3 bindings/ffi/python/testserver.py 8765 &
 - **静态链接**：`g++ -x c main.c -x none -L … -l:librust_curl_impersonate_ffi.a -lpthread -ldl -lm`
   实测产出一个 42 MB 的单文件；`.a` 未 strip 时 115 MB，`strip --strip-debug` 后 51.5 MB，
   归档里已处理过。
-- **Python**：`bindings/ffi/python/rci_bindings.py` 加载时直接解析 `rci.h`，22 条签名
+- **Python**：`bindings/ffi/python/rci_bindings.py` 加载时直接解析 `rci.h`，24 条签名
   自动到位；19 个用例 + 1 个可选 HTTP/3 用例。
 - **Java**：`bindings/ffi/java` 是独立 Maven 工程，JNA + 零 JSON 依赖，16 个 JUnit 用例。
 - **Node**：`koffi` 3.3.8 实测同步调用返回 200；`fn.async(...)` 还能把调用挪到

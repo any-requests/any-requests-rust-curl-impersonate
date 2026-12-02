@@ -37,6 +37,24 @@
    "kind": "string",
    "body": "string",
    "body_is_text": "boolean"
+  },
+  "rci_request_with_options": {
+   "status": "number",
+   "version": "string",
+   "url": "string",
+   "headers": "array",
+   "body": "string",
+   "body_is_text": "boolean",
+   "ok": "boolean",
+   "reason": "string",
+   "elapsed_ms": "number",
+   "download_size": "number",
+   "redirect_count": "number",
+   "primary_ip": "string|null",
+   "primary_port": "number|null"
+  },
+  "rci_client_cookies": {
+   "cookies": "array"
   }
  },
  "error": {

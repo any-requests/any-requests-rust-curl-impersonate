@@ -1,6 +1,6 @@
 //go:build cgo
 
-// Package rci is a Go binding for the rust-curl-impersonate C ABI (ABI v2).
+// Package rci is a Go binding for the rust-curl-impersonate C ABI (ABI v3+).
 //
 // The library is linked at build time by cgo; the process needs to find it at
 // run time (rpath / LD_LIBRARY_PATH / beside the executable). Build with:
@@ -42,6 +42,8 @@ extern char *rci_get(const char * profile, const char * url);
 extern char *rci_http3_get(const char * profile, const char * addr, const char * host, const char * path);
 extern char *rci_client_last_headers(RciClient * handle);
 extern char *rci_client_activity(RciClient * handle);
+extern char *rci_client_cookies(RciClient * handle);
+extern char *rci_request_with_options(RciClient * handle, const char * method, const char * url, const char * options_json);
 extern const char *rci_last_error(void);
 extern char *rci_load_fingerprints(const char * json);
 extern void rci_string_free(char * text);

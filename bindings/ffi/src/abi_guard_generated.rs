@@ -10,6 +10,7 @@
 mod abi_guard {
     #![allow(dead_code, non_upper_case_globals)]
     const _: extern "C" fn(*mut crate::RciClient) -> *mut std::ffi::c_char = crate::rci_client_activity;
+    const _: extern "C" fn(*mut crate::RciClient) -> *mut std::ffi::c_char = crate::rci_client_cookies;
     const _: extern "C" fn(*mut crate::RciClient) -> () = crate::rci_client_free;
     const _: extern "C" fn(*mut crate::RciClient) -> *mut std::ffi::c_char = crate::rci_client_last_headers;
     const _: extern "C" fn(*const std::ffi::c_char) -> *mut crate::RciClient = crate::rci_client_new;
@@ -24,6 +25,7 @@ mod abi_guard {
     const _: extern "C" fn(*mut crate::RciClient, *const std::ffi::c_char, *const std::ffi::c_char, *const u8, usize) -> *mut std::ffi::c_char = crate::rci_request;
     const _: extern "C" fn(*mut crate::RciClient, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char, Option<crate::RciHeadCallback>, Option<crate::RciChunkCallback>, *mut std::ffi::c_void) -> *mut std::ffi::c_char = crate::rci_request_stream;
     const _: extern "C" fn(*mut crate::RciClient, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_request_with;
+    const _: extern "C" fn(*mut crate::RciClient, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_request_with_options;
     const _: extern "C" fn(*mut std::ffi::c_char) -> () = crate::rci_string_free;
     const _: extern "C" fn() -> *mut std::ffi::c_char = crate::rci_targets;
     const _: extern "C" fn() -> u32 = crate::rci_version;
@@ -31,5 +33,5 @@ mod abi_guard {
     const _: extern "C" fn(*mut crate::RciClient, *const std::ffi::c_char, *const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_websocket_open;
     const _: extern "C" fn(*mut crate::RciClient) -> *mut std::ffi::c_char = crate::rci_websocket_recv;
     const _: extern "C" fn(*mut crate::RciClient, *mut std::ffi::c_void, usize, std::ffi::c_int) -> *mut std::ffi::c_char = crate::rci_websocket_send;
-    pub const ABI_GUARD_FUNCTIONS: usize = 22;
+    pub const ABI_GUARD_FUNCTIONS: usize = 24;
 }

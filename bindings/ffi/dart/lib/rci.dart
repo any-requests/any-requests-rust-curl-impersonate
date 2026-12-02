@@ -324,6 +324,14 @@ class RciLibrary {
   late final Pointer Function(Pointer) _websocketClose =
       dynamicLibrary.lookupFunction<Pointer Function(IntPtr), Pointer Function(IntPtr)>(
           'rci_websocket_close');
+  // ABI 4
+  late final Pointer Function(Pointer, Pointer, Pointer, Pointer) _requestWithOptions =
+      dynamicLibrary.lookupFunction<Pointer Function(IntPtr, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>),
+          Pointer Function(IntPtr, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>)>(
+          'rci_request_with_options');
+  late final Pointer Function(Pointer) _cookies =
+      dynamicLibrary.lookupFunction<Pointer Function(IntPtr), Pointer Function(IntPtr)>(
+          'rci_client_cookies');
 
   static String libraryName() {
     if (Platform.isMacOS) return 'librust_curl_impersonate_ffi.dylib';

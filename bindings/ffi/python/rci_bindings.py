@@ -29,7 +29,7 @@ import re
 import sys
 from typing import Any, Iterable, Mapping, Sequence, Optional
 
-ABI_VERSION = 3
+ABI_VERSION = 4
 
 # File name of the shared library per platform.
 LIB_NAMES = {
@@ -194,6 +194,13 @@ _BUILTIN_SIGNATURES = {
     "rci_websocket_send": (ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int], True),
     "rci_websocket_recv": (ctypes.c_void_p, [ctypes.c_void_p], True),
     "rci_websocket_close": (ctypes.c_void_p, [ctypes.c_void_p], True),
+    # ABI 4
+    "rci_request_with_options": (
+        ctypes.c_void_p,
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p],
+        True,
+    ),
+    "rci_client_cookies": (ctypes.c_void_p, [ctypes.c_void_p], True),
 }
 
 
@@ -267,7 +274,7 @@ def _header_next_to(library: str) -> Optional[str]:
 
 
 class Library:
-    """The loaded shared library, with ctypes signatures applied to all 17 functions.
+    """The loaded shared library, with ctypes signatures applied to every declared function.
 
     `path` accepts a library file, the archive's `lib/` directory, or a
     directory containing both the library and `include/rci.h`.
@@ -477,6 +484,23 @@ class Client:
         )
         return Response(self._lib._take(pointer), self._lib)
 
+    def request_options(self, method: str, url: str, **options: Any) -> "Response":
+        """`rci_request_with_options`: query params, JSON/form bodies, Basic auth,
+        a per-request timeout or a redirect override.
+
+            client.request_options("POST", url, json={"a": 1}, params=[("q", "x")])
+            client.request_options("GET", url, params=[("page", "2")])
+
+        Binary bodies use `body_hex` (lowercase hex). The response carries
+        `ok`, `reason`, `elapsed_ms` and sizes in addition to the usual fields.
+        """
+        self._check()
+        payload = json.dumps({key: value for key, value in options.items() if value is not None})
+        pointer = self._lib.dll.rci_request_with_options(
+            self._handle, method.encode(), url.encode(), payload.encode()
+        )
+        return Response(self._lib._take(pointer), self._lib)
+
     # -- introspection -------------------------------------------------------
     def last_headers(self) -> list[list[str]]:
         self._check()
@@ -485,6 +509,11 @@ class Client:
     def activity(self) -> dict[str, list[str]]:
         self._check()
         return self._lib._take(self._lib.dll.rci_client_activity(self._handle))
+
+    def cookies(self) -> list[dict[str, Any]]:
+        """The cookie jar: name/value/domain/path/secure/http_only/expires."""
+        self._check()
+        return self._lib._take(self._lib.dll.rci_client_cookies(self._handle))["cookies"]
 
     def wire_profile(self) -> str:
         """The preset whose bytes this handle sends."""

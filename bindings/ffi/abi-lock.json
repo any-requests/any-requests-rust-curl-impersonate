@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "abi": 3,
+  "abi": 4,
   "functions": {
     "rci_client_activity": {
       "returns": "char *",
@@ -9,6 +9,14 @@
       ],
       "since": 2,
       "added": "2026-11-25"
+    },
+    "rci_client_cookies": {
+      "returns": "char *",
+      "params": [
+        "RciClient *"
+      ],
+      "since": 4,
+      "added": "2026-12-03"
     },
     "rci_client_free": {
       "returns": "void",
@@ -137,6 +145,17 @@
       ],
       "since": 2,
       "added": "2026-11-25"
+    },
+    "rci_request_with_options": {
+      "returns": "char *",
+      "params": [
+        "RciClient *",
+        "const char *",
+        "const char *",
+        "const char *"
+      ],
+      "since": 4,
+      "added": "2026-12-03"
     },
     "rci_string_free": {
       "returns": "void",

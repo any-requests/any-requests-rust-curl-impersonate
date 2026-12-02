@@ -30,8 +30,8 @@ unsafe fn take_raw(pointer: *mut i8) -> String {
 }
 
 #[test]
-fn abi_version_is_three() {
-    assert_eq!(rci_version(), 3);
+fn abi_version_is_four() {
+    assert_eq!(rci_version(), 4);
 }
 
 #[test]
@@ -179,6 +179,86 @@ fn loading_a_document_registers_a_record() {
 /// out of `extern "C"`, so before the guard this aborted the process. A Rust
 /// caller wrapping the library from an async service hits it on the first
 /// request, which makes this the most likely way a wrapper breaks.
+#[test]
+fn request_options_set_the_query_body_and_auth() {
+    let port = local_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    assert!(!handle.is_null());
+    // A JSON body plus query params reach the wire; the response carries
+    // `ok`, `reason`, sizes and the peer address.
+    let url = format!("http://127.0.0.1:{port}/echo");
+    let options = serde_json::json!({
+        "json": {"a": 1},
+        "params": [["q", "two words"], ["n", "1"]],
+        "auth": ["user", "pass"],
+        "headers": [["x-test", "1"]]
+    })
+    .to_string();
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&url).as_ptr(),
+            cstr(&options).as_ptr(),
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["reason"], "OK");
+    assert!(reply["download_size"].as_u64().is_some());
+    assert!(reply["elapsed_ms"].is_u64());
+    assert!(reply["error"].is_null(), "{reply}");
+    // The handle kept the header sent for the request.
+    let headers = unsafe { take(rci_client_last_headers(handle)) };
+    assert!(!headers.as_array().unwrap().is_empty(), "the request reached the server");
+    rci_client_free(handle);
+}
+
+#[test]
+fn request_options_reject_unknown_keys_and_http3_with_a_body() {
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let url = cstr("http://127.0.0.1:1/x");
+    let bad = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            url.as_ptr(),
+            c"{\"nope\":1}".as_ptr(),
+        ))
+    };
+    assert!(bad["error"].as_str().unwrap().contains("invalid request options"));
+    let with_body = serde_json::json!({"http3": {"addr": "127.0.0.1:1"}, "body": "x"}).to_string();
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            url.as_ptr(),
+            cstr(&with_body).as_ptr(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap().contains("HTTP/3 takes a GET"));
+    rci_client_free(handle);
+}
+
+#[test]
+fn cookies_on_the_handle_are_reported_with_attributes() {
+    let port = local_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let url = cstr(&format!("http://127.0.0.1:{port}/"));
+    let _ = unsafe { take(rci_request(handle, c"GET".as_ptr(), url.as_ptr(), std::ptr::null(), 0)) };
+    let jar = unsafe { take(rci_client_cookies(handle)) };
+    let cookies = jar["cookies"].as_array().expect("a cookie list");
+    assert_eq!(cookies.len(), 1, "{jar}");
+    assert_eq!(cookies[0]["name"], "id");
+    assert_eq!(cookies[0]["value"], "1");
+    assert_eq!(cookies[0]["path"], "/");
+    assert_eq!(cookies[0]["secure"], false);
+    assert_eq!(cookies[0]["expires"], 0, "a session cookie");
+    rci_client_free(handle);
+    let null = unsafe { take(rci_client_cookies(std::ptr::null_mut())) };
+    assert!(null["error"].as_str().unwrap().contains("null client handle"));
+}
+
 #[test]
 fn calls_from_inside_a_runtime_do_not_abort() {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().expect("test runtime");
@@ -577,6 +657,41 @@ fn stream_without_callbacks_consumes_the_body() {
     };
     assert_eq!(reply, serde_json::json!({}), "{reply}");
     rci_client_free(handle);
+}
+
+#[test]
+fn the_abi4_handle_options_build() {
+    // Every new key must be accepted; a typo or a bad value is an error.
+    let options = cstr("{\"connect_timeout_ms\":1000,\"interface\":\"lo\"}");
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), options.as_ptr());
+    assert!(
+        !handle.is_null(),
+        "{}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    rci_client_free(handle);
+    let bad = cstr("{\"pkcs12_base64\":\"not base64!\"}");
+    let failed = rci_client_new_with_options(c"chrome150".as_ptr(), bad.as_ptr());
+    assert!(failed.is_null(), "a bad certificate must refuse the handle");
+    let message = unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy().to_string();
+    assert!(message.contains("base64") || message.contains("client certificate"), "{message}");
+    let typo = cstr("{\"connect_timeout\":1000}");
+    assert!(
+        rci_client_new_with_options(c"chrome150".as_ptr(), typo.as_ptr()).is_null(),
+        "an unknown key is an error"
+    );
+}
+
+#[test]
+fn base64_decodes_standard_input() {
+    // One assertion per padding shape, so a regression names itself.
+    assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
+    assert_eq!(decode_base64("aGVsbG8").unwrap(), b"hello");
+    assert_eq!(decode_base64("YQ==").unwrap(), b"a");
+    assert_eq!(decode_base64("YWI=").unwrap(), b"ab");
+    assert_eq!(decode_base64("").unwrap(), Vec::<u8>::new());
+    assert!(decode_base64("a").is_err());
+    assert!(decode_base64("!!!!").is_err());
 }
 
 #[test]

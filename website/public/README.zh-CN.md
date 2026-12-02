@@ -518,7 +518,7 @@ btls-sys 会读取，本 crate 的 `build.rs` 再从生成的 bindings 里探测
 ## 其他语言
 
 仓库内的 `bindings/ffi` 把本 crate 暴露成 C ABI 共享库（`cdylib` + `rci.h`），
-Python/Node/Go/Java/C++ 等都可以直接链接。ABI 版本为 **3**，共 **22 个函数**——
+Python/Node/Go/Java/C++ 等都可以直接链接。ABI 版本为 **4**，共 **24 个函数**——
 封装作者按图索骥的逐函数完整参考是 [docs/native-api.md](docs/native-api.md)，
 它由 `rci.h`、`abi-lock.json`、`abi-shapes.json` 与 Rust 文档注释生成，CI 保证不落后。
 
@@ -526,9 +526,9 @@ Python/Node/Go/Java/C++ 等都可以直接链接。ABI 版本为 **3**，共 **2
 |---|---|
 | 库信息 | `rci_version()`、`rci_targets()`、`rci_profiles()`、`rci_profile_info(profile)` |
 | 句柄 | `rci_client_new(profile)`、`rci_client_new_with_options(profile, json)`、`rci_client_free(handle)`、`rci_client_profile(handle)`、`rci_last_error()` |
-| 请求 | `rci_request(handle, method, url, body, len)`、`rci_request_with(...)`、`rci_request_stream(...)`、`rci_get(profile, url)`、`rci_http3_get(profile, addr, host, path)` |
+| 请求 | `rci_request(handle, method, url, body, len)`、`rci_request_with(...)`、`rci_request_with_options(...)`、`rci_request_stream(...)`、`rci_get(profile, url)`、`rci_http3_get(profile, addr, host, path)` |
 | WebSocket | `rci_websocket_open(handle, url, headers_json)`、`rci_websocket_send(handle, payload, len, binary)`、`rci_websocket_recv(handle)`、`rci_websocket_close(handle)` |
-| 内省 | `rci_client_last_headers(handle)`、`rci_client_activity(handle)` |
+| 内省 | `rci_client_last_headers(handle)`、`rci_client_activity(handle)`、`rci_client_cookies(handle)` |
 | 注册与内存 | `rci_load_fingerprints(json)`、`rci_string_free(text)` |
 
 响应是 JSON 对象（`status`、`version`、`url`、`headers`、`body`、`body_is_text`）。
@@ -537,7 +537,7 @@ Python/Node/Go/Java/C++ 等都可以直接链接。ABI 版本为 **3**，共 **2
 `rci_get`。返回的字符串归库所有，必须 `rci_string_free`；句柄用 `rci_client_free`。
 
 每个 release 归档都带 9 套现成封装，各自带测试：`python/rci_bindings.py`
-（ctypes，加载时读 `rci.h` 套用 22 条签名）、`java/`（独立 Maven 工程，JNA，
+（ctypes，加载时读 `rci.h` 套用 24 条签名）、`java/`（独立 Maven 工程，JNA，
 16 个 JUnit 测试）、`go/`（cgo，13 个测试）、`node/rci.js`（koffi，13 项检查）、
 `php/rci.php`（PHP 7.4+ FFI，30 项检查）、`include/rci.hpp`（header-only
 C++17，29 项检查）、`ruby/rci.rb`（Fiddle，30 项检查）、`csharp/Rci.cs`

@@ -18,7 +18,7 @@ use wreq::dns::Resolve;
 use wreq::multipart::Form;
 use wreq::{Client as WreqClient, IntoUri, Method, Proxy, RequestBuilder};
 
-use crate::cookies::ChangeLog;
+use crate::cookies::{ChangeLog, StoredCookie};
 use crate::dns::PolicyResolver;
 use crate::policy::{self, CookieProtocol};
 use crate::prepare::{Overrides, Prepared};
@@ -79,8 +79,11 @@ impl Client {
             timeout: None,
             proxy: None,
             pool_max_idle_per_host: None,
+            connect_timeout: None,
             overrides: Overrides::default(),
             insecure: false,
+            interface: None,
+            identity: None,
         }
     }
 
@@ -281,6 +284,15 @@ impl Client {
         self.cookies.lines()
     }
 
+    /// The cookies this handle currently holds, with their attributes.
+    ///
+    /// This is the replacement for `CURLINFO_COOKIELIST`: it is what a binding
+    /// shows as the session's cookie jar, and it keeps `secure`, `path`,
+    /// `HttpOnly`, `expires` and `Domain` that the change lines do not carry.
+    pub fn cookie_jar(&self) -> Vec<StoredCookie> {
+        self.cookies.jar()
+    }
+
     /// `CURLINFO_REDIRECT_HISTORY` lines recorded by the installed redirect policy.
     pub fn redirect_history(&self) -> Vec<String> {
         self.redirects.lock().expect("redirect history").clone()
@@ -302,15 +314,38 @@ impl Client {
 pub struct ClientBuilder {
     profile: Profile,
     timeout: Option<Duration>,
+    connect_timeout: Option<Duration>,
     proxy: Option<Proxy>,
     pool_max_idle_per_host: Option<usize>,
     overrides: Overrides,
     insecure: bool,
+    interface: Option<String>,
+    identity: Option<wreq::tls::trust::Identity>,
 }
 
 impl ClientBuilder {
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
+        self
+    }
+
+    /// Bound the connection-establishment phase alone (DNS + TCP + TLS).
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// Bind outbound sockets to this interface (``"eth0"``, ``"lo"``), the
+    /// equivalent of curl's ``CURLOPT_INTERFACE``.
+    pub fn interface(mut self, name: impl Into<String>) -> Self {
+        self.interface = Some(name.into());
+        self
+    }
+
+    /// Present a client certificate (mTLS), the equivalent of curl's
+    /// ``CURLOPT_SSLCERT``/``CURLOPT_SSLKEY``.
+    pub fn identity(mut self, identity: wreq::tls::trust::Identity) -> Self {
+        self.identity = Some(identity);
         self
     }
 
@@ -620,6 +655,15 @@ impl ClientBuilder {
         }
         if let Some(timeout) = self.timeout {
             builder = builder.timeout(timeout);
+        }
+        if let Some(connect_timeout) = self.connect_timeout {
+            builder = builder.connect_timeout(connect_timeout);
+        }
+        if let Some(interface) = self.interface.as_deref() {
+            builder = builder.interface(interface.to_string());
+        }
+        if let Some(identity) = self.identity {
+            builder = builder.tls_identity(identity);
         }
         if let Some(proxy) = self.proxy {
             builder = builder.proxy(proxy);

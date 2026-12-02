@@ -131,7 +131,7 @@ def expect(label, value):
 
 
 print("abi version:", lib.rci_version())
-check("abi version is 3", lib.rci_version() == 3)
+check("abi version is 4", lib.rci_version() == 4)
 
 targets = take(lib.rci_targets())
 expect("48 targets", len(targets) == 48)
@@ -205,6 +205,25 @@ check("bad profile rejected", not lib.rci_client_new(b"nope"))
 error = lib.rci_last_error()
 check("last_error is set", bool(error))
 
+# ABI 4: per-request options and the cookie jar.
+lib.rci_request_with_options.argtypes = [P, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
+lib.rci_request_with_options.restype = P
+lib.rci_client_cookies.argtypes = [P]
+lib.rci_client_cookies.restype = P
+client = lib.rci_client_new(b"chrome150")
+check("per-request options client builds", bool(client))
+options = json.dumps({"json": {"a": 1}, "params": [["q", "two words"]], "timeout_ms": 5000})
+reply = take(lib.rci_request_with_options(client, b"POST", (BASE + "/echo").encode(), options.encode()))
+check("request_with_options status 200", reply.get("status") == 200)
+check("request_with_options reports ok/reason", reply.get("ok") is True and isinstance(reply.get("reason"), str))
+check("request_with_options reports sizes", isinstance(reply.get("download_size"), int))
+check("request_with_options encodes the query", "q=two+words" in json.loads(reply["body"]).get("path", ""))
+bad = take(lib.rci_request_with_options(client, b"GET", (BASE + "/").encode(), b'{"nope":1}'))
+check("request_with_options rejects unknown keys", "invalid request options" in str(bad.get("error")))
+jar = take(lib.rci_client_cookies(client))
+check("cookies is a list", isinstance(jar.get("cookies"), list))
+lib.rci_client_free(client)
+
 # One-shot helper.
 reply = take(lib.rci_get(b"chrome150", BASE.encode() + b"/index.html"))
 check("rci_get status 200", reply.get("status") == 200)
@@ -254,4 +273,4 @@ if failures:
     for label in failures:
         print(" -", label)
     sys.exit(1)
-print("\nall C ABI v2 checks passed")
+print("\nall C ABI v4 checks passed")

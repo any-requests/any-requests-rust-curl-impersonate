@@ -58,6 +58,13 @@ KEY_MEANING = {
     "redirects": 'one `status\\turl` line per followed redirect.',
     "aborted": "true only when a chunk callback returned non-zero.",
     "kind": '"text", "binary", "ping", "pong" or "close".',
+    "ok": "true when `status` is below 400 (`requests`' `Response.ok`).",
+    "reason": 'the canonical reason phrase for `status` (`"OK"`, `"Not Found"`, ...); `""` for a code this table does not know.',
+    "elapsed_ms": "wall-clock time of the request, in milliseconds.",
+    "download_size": "response body size in bytes.",
+    "redirect_count": "how many redirects the handle had followed when the response arrived.",
+    "primary_ip": "the address the request reached; null when the transport does not report it.",
+    "primary_port": "the port of `primary_ip`; null when `primary_ip` is null.",
     "error": "a human-readable message; its presence is the failure signal.",
 }
 

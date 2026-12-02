@@ -136,6 +136,7 @@
 
 mod client;
 mod cookies;
+pub use cookies::StoredCookie;
 mod dns;
 pub mod fingerprint;
 mod form;
@@ -154,6 +155,8 @@ pub use form::FormBoundary;
 pub use policy::CookieProtocol;
 pub use prepare::Prepared;
 pub use profile::{Profile, ProfileSpec};
+/// A client certificate for mTLS (`ClientBuilder::identity`).
+pub use wreq::tls::trust::Identity;
 /// The WebSocket client `Client::websocket`/`websocket_deflate` hand back.
 pub use wreq::ws::{message::Message, WebSocket};
 pub use wreq::{header, redirect, Method, Proxy, StatusCode, Version};

@@ -4,8 +4,8 @@
 `bindings/ffi/abi-lock.json` 生成，**不要手改**；CI 会对照锁文件检查它是否过期。
 它记录每个 `rci_*` 导出函数是在哪个 ABI 版本、哪一天进入公共契约的。
 
-- 当前 ABI 版本：**3**
-- 已冻结函数：**22** 个
+- 当前 ABI 版本：**4**
+- 已冻结函数：**24** 个
 - 规则：已发布的函数签名与返回 JSON 形状不可变更；新能力只能以新函数加入。
 
 ## ABI 1 — 2026-11-12（7 个函数）
@@ -44,3 +44,10 @@
 | `rci_websocket_open` | `char *` | `RciClient *, const char *, const char *` |
 | `rci_websocket_recv` | `char *` | `RciClient *` |
 | `rci_websocket_send` | `char *` | `RciClient *, void *, size_t, int` |
+
+## ABI 4 — 2026-12-03（2 个函数）
+
+| 函数 | 返回值 | 参数 |
+|---|---|---|
+| `rci_client_cookies` | `char *` | `RciClient *` |
+| `rci_request_with_options` | `char *` | `RciClient *, const char *, const char *, const char *` |

@@ -13,7 +13,7 @@ const { Rci } = require('./rci');
 const BASE = process.env.RCI_BASE || 'http://127.0.0.1:8765';
 const rci = Rci.load();
 
-test('the ABI reports version 2 or newer', () => {
+test('the ABI reports version 3 or newer', () => {
   assert.ok(rci.abiVersion >= 2, `ABI ${rci.abiVersion}`);
 });
 

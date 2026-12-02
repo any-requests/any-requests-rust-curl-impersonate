@@ -63,7 +63,7 @@ python3 bindings/ffi/python/demo.py chrome150 https://tls.peet.ws/api/all
 `python/demo.py` uses `ctypes`; copy its wrapper into your project rather than
 shelling out. `python/smoke.py` exercises every function and is what CI runs.
 
-## API (ABI version 3, 22 functions)
+## API (ABI version 4, 24 functions)
 
 The complete per-function reference — prototype, ownership, `options_json`
 keys, callback typedefs, and the JSON keys each call returns — is
@@ -80,6 +80,7 @@ kept current by CI. This table is the one-line summary.
 | `rci_client_new_with_options(profile, json)` | same, with timeout/proxy/headers/redirect/split-cookie/`insecure` settings |
 | `rci_request(handle, method, url, body, len)` | send one request |
 | `rci_request_with(handle, method, url, headers_json, body)` | send one request with per-request headers |
+| `rci_request_with_options(handle, method, url, options_json)` | one request with query params, JSON/form bodies, Basic auth, timeout, redirect override or HTTP/3, and `ok`/`reason`/`elapsed_ms`/sizes in the response |
 | `rci_get(profile, url)` | one-shot GET |
 | `rci_http3_get(profile, addr, host, path)` | GET over HTTP/3 with a profile that carries an H3 record |
 | `rci_request_stream(handle, method, url, headers_json, body, head, chunk, userdata)` | send one request, report the head once and the body per 64 KiB chunk |
@@ -90,6 +91,7 @@ kept current by CI. This table is the one-line summary.
 | `rci_client_profile(handle)` | the preset whose bytes the handle sends |
 | `rci_client_last_headers(handle)` | headers of the most recent response |
 | `rci_client_activity(handle)` | cookie changes and redirect history |
+| `rci_client_cookies(handle)` | the cookie jar with name/value/domain/path/secure/http_only/expires |
 | `rci_load_fingerprints(json)` | add records to the library at runtime (a provider) |
 | `rci_client_free(handle)` | release a handle |
 | `rci_last_error()` | last handle-construction error on this thread |

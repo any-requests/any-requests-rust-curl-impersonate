@@ -5,9 +5,9 @@
  * response arrives. Strings returned by this library are owned by it and must
  * be released with rci_string_free.
  *
- * ABI version 3. `rci_version()` returns it. Every function present in
- * versions 1 and 2 keeps its signature and its JSON shape, so an older caller
- * keeps working; ABI 3 only appends functions.
+ * ABI version 4. `rci_version()` returns it. Every function present in
+ * versions 1, 2 and 3 keeps its signature and its JSON shape, so an older
+ * caller keeps working; ABI 4 only appends functions.
  *
  * The ABI is append-only: once a function ships in a release (a `v*` tag) its
  * prototype and its JSON shape are frozen, and a new capability arrives as a
@@ -82,7 +82,11 @@ RciClient *rci_client_new(const char *profile);
  *     "headers": [["name","value"], ...],   added to every request,
  *     "split_cookies": false,
  *     "http1_only": false,
- *     "insecure": false            skip TLS certificate and hostname checks
+ *     "insecure": false,           skip TLS certificate and hostname checks
+ *     "connect_timeout_ms": 5000,  bound connection establishment alone,
+ *     "interface": "eth0",         bind outbound sockets to this interface,
+ *     "pkcs12_base64": "...",      client certificate (mTLS), PKCS#12 bytes
+ *     "pkcs12_password": "..."     as standard base64, with this passphrase
  *   }
  * Redirects are followed only when `follow_safe` is set (true also refuses a
  * target that resolves to a private/loopback address); unset returns the 3xx
@@ -204,6 +208,37 @@ char *rci_websocket_recv(RciClient *handle);
 char *rci_websocket_close(RciClient *handle);
 
 /* ====================================================================== */
+/* Per-request options                                                     */
+/* ====================================================================== */
+
+/* Send a request with per-request options. `options_json` is an object whose
+ * keys are all optional; an unknown key is an error:
+ *   {"headers":[["name","value"], ...],
+ *    "body":"...", "body_hex":false,     body as text, or lowercase hex bytes
+ *    "params":[["k","v"], ...],          appended to the URL query
+ *    "json":{...},                       body + Content-Type: application/json
+ *    "form":[["k","v"], ...],            urlencoded body
+ *    "auth":["user","pass"],             Authorization: Basic
+ *    "timeout_ms":30000,
+ *    "allow_redirects":true|false,       overrides the handle's policy
+ *    "accept_encoding":"gzip, br",
+ *    "http3":{"addr":"ip:port","host":null,"path":null}}
+ * HTTP/3 takes a GET: `headers`, `body`, `json` and `form` are rejected with
+ * it. over HTTP/3.
+ *
+ * The response object is the rci_request shape plus
+ *   "ok":true|false, "reason":"OK", "elapsed_ms":12,
+ *   "download_size":34, "redirect_count":0,
+ *   "primary_ip":"1.2.3.4", "primary_port":443
+ * Over HTTP/3 it is the rci_http3_get shape (no `version`/`url`/`headers`)
+ * with the same extra keys. Failure: {"error":"..."}. */
+/* @since ABI 4 (2026-12-03) */
+char *rci_request_with_options(RciClient *handle,
+                               const char *method,
+                               const char *url,
+                               const char *options_json);
+
+/* ====================================================================== */
 /* Handle introspection                                                    */
 /* ====================================================================== */
 
@@ -216,6 +251,13 @@ char *rci_client_last_headers(RciClient *handle);
  * {"cookies":["SET\t..."], "redirects":["302\t..."]}. */
 /* @since ABI 2 (2026-11-25) */
 char *rci_client_activity(RciClient *handle);
+
+/* The cookies the handle holds, with their attributes:
+ * {"cookies":[{"name":"...","value":"...","domain":"...","path":"/",
+ *              "secure":true|false,"http_only":true|false,"expires":0}]}
+ * `expires` is a Unix time, 0 for a session cookie. */
+/* @since ABI 4 (2026-12-03) */
+char *rci_client_cookies(RciClient *handle);
 
 /* ====================================================================== */
 /* Errors and memory                                                       */

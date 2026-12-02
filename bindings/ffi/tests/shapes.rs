@@ -146,11 +146,42 @@ fn the_compile_time_guard_pins_every_exported_function() {
         "rci_websocket_send",
         "rci_websocket_recv",
         "rci_websocket_close",
+        // ABI 4
+        "rci_request_with_options",
+        "rci_client_cookies",
     ];
     for name in exports {
         assert!(pinned.contains(&name), "build.rs did not pin `{name}`; the guard is incomplete");
     }
     assert_eq!(pinned.len(), exports.len(), "the guard pins a function rci.h does not export");
+}
+
+#[test]
+fn the_detailed_response_shape_is_held() {
+    let sample = serde_json::json!({
+        "status": 200, "version": "HTTP/2.0", "url": "https://example.com/",
+        "headers": [], "body": "ok", "body_is_text": true,
+        "ok": true, "reason": "OK", "elapsed_ms": 5, "download_size": 2,
+        "redirect_count": 0, "primary_ip": "127.0.0.1", "primary_port": 443
+    });
+    let expected = &abi_shapes()["responses"]["rci_request_with_options"];
+    for (key, kind) in expected.as_object().expect("a shape") {
+        assert!(fits(kind.as_str().unwrap(), &sample[key]), "rci_request_with_options.{key}");
+    }
+    assert_eq!(sample.as_object().unwrap().len(), expected.as_object().unwrap().len());
+}
+
+#[test]
+fn the_cookie_jar_shape_is_held() {
+    let sample = serde_json::json!({
+        "cookies": [{"name":"id","value":"1","domain":"example.com","path":"/",
+                     "secure":true,"http_only":false,"expires":0}]
+    });
+    let expected = &abi_shapes()["responses"]["rci_client_cookies"];
+    for (key, kind) in expected.as_object().expect("a shape") {
+        assert!(fits(kind.as_str().unwrap(), &sample[key]), "rci_client_cookies.{key}");
+    }
+    assert_eq!(sample.as_object().unwrap().len(), expected.as_object().unwrap().len());
 }
 
 #[test]

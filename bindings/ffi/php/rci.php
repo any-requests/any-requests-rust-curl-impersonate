@@ -10,12 +10,12 @@
  *     $client->close();
  *
  * PHP's FFI::cdef cannot parse the comments and #include lines in rci.h, so the
- * declarations below are an inline copy of the 17 prototypes. They are asserted
+ * declarations below are an inline copy of the 24 prototypes. They are asserted
  * against rci.h's function names by the binding's test suite, which is the
  * point: PHP is the one language where the declarations are hand-held.
  */
 
-const RCI_ABI_VERSION = 2;
+const RCI_ABI_VERSION = 3;
 
 class RciError extends RuntimeException {}
 
@@ -204,7 +204,16 @@ char *rci_request(RciClient *handle, const char *method, const char *url, const 
 char *rci_request_with(RciClient *handle, const char *method, const char *url, const char *headers_json, const char *body);
 char *rci_get(const char *profile, const char *url);
 char *rci_http3_get(const char *profile, const char *addr, const char *host, const char *path);
+char *rci_request_stream(RciClient *handle, const char *method, const char *url, const char *headers_json, const char *body,
+                         int (*head)(void *, uint16_t, const char *, const char *, const char *),
+                         int (*chunk)(void *, const uint8_t *, size_t), void *userdata);
+char *rci_websocket_open(RciClient *handle, const char *url, const char *headers_json);
+char *rci_websocket_send(RciClient *handle, void *payload, size_t length, int binary);
+char *rci_websocket_recv(RciClient *handle);
+char *rci_websocket_close(RciClient *handle);
+char *rci_request_with_options(RciClient *handle, const char *method, const char *url, const char *options_json);
 char *rci_client_last_headers(RciClient *handle);
+char *rci_client_cookies(RciClient *handle);
 char *rci_client_activity(RciClient *handle);
 const char *rci_last_error(void);
 char *rci_load_fingerprints(const char *json);

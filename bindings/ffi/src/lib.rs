@@ -31,7 +31,7 @@ use rust_curl_impersonate::{redirect, Method, Profile, Version};
 
 /// ABI version reported by [`rci_version`]. Bump when a signature or an
 /// ownership rule changes.
-const ABI_VERSION: u32 = 3;
+const ABI_VERSION: u32 = 4;
 
 // The C ABI is append-only, and these pins make that a compile-time fact.
 //
@@ -191,6 +191,17 @@ struct Options {
     http1_only: Option<bool>,
     #[serde(default)]
     insecure: Option<bool>,
+    /// Bound the connection-establishment phase alone, in milliseconds.
+    #[serde(default)]
+    connect_timeout_ms: Option<u64>,
+    /// Bind outbound sockets to this interface (`eth0`, `lo`, ...).
+    #[serde(default)]
+    interface: Option<String>,
+    /// A client certificate for mTLS: PKCS#12 bytes, base64, with its passphrase.
+    #[serde(default)]
+    pkcs12_base64: Option<String>,
+    #[serde(default)]
+    pkcs12_password: Option<String>,
 }
 
 /// Build a handle from a profile name and parsed options.
@@ -219,6 +230,18 @@ fn build_handle(name: &str, options: Options) -> Result<Box<RciClient>, String> 
     if let Some(insecure) = options.insecure {
         builder = builder.insecure(insecure);
     }
+    if let Some(connect_timeout) = options.connect_timeout_ms {
+        builder = builder.connect_timeout(Duration::from_millis(connect_timeout));
+    }
+    if let Some(interface) = options.interface.as_deref() {
+        builder = builder.interface(interface.to_string());
+    }
+    if let Some(encoded) = options.pkcs12_base64.as_deref() {
+        let bytes = decode_base64(encoded)?;
+        let identity = rust_curl_impersonate::Identity::from_pkcs12_der(&bytes, options.pkcs12_password.as_deref().unwrap_or(""))
+            .map_err(|error| format!("client certificate: {error}"))?;
+        builder = builder.identity(identity);
+    }
     let client = builder.build().map_err(|error| error.to_string())?;
     // A current-thread runtime, not a multi-thread one: every ABI call blocks
     // the caller, so extra worker threads would only sit idle. A multi-thread
@@ -232,6 +255,48 @@ fn build_handle(name: &str, options: Options) -> Result<Box<RciClient>, String> 
         last_headers: Mutex::new(Vec::new()),
         socket: Mutex::new(None),
     }))
+}
+
+/// Decode standard base64 (alphabet `A-Za-z0-9+/`, padding optional).
+#[doc(hidden)]
+pub fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let mut group = [0u8; 4];
+    let mut filled = 0;
+    for byte in text.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        group[filled] = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => return Err(format!("invalid base64 byte {byte:#x}")),
+        };
+        filled += 1;
+        if filled == 4 {
+            out.push((group[0] << 2) | (group[1] >> 4));
+            out.push((group[1] << 4) | (group[2] >> 2));
+            out.push((group[2] << 6) | group[3]);
+            filled = 0;
+        }
+    }
+    match filled {
+        0 => Ok(out),
+        2 => {
+            out.push((group[0] << 2) | (group[1] >> 4));
+            Ok(out)
+        }
+        3 => {
+            out.push((group[0] << 2) | (group[1] >> 4));
+            out.push((group[1] << 4) | (group[2] >> 2));
+            Ok(out)
+        }
+        _ => Err("truncated base64 group of one character".to_string()),
+    }
 }
 
 /// Run `body` somewhere that is not driving async tasks.
@@ -837,6 +902,445 @@ pub extern "C" fn rci_websocket_close(handle: *mut RciClient) -> *mut c_char {
         Ok("{}".to_string())
     }));
     into_c_string(text)
+}
+
+// ---------------------------------------------------------------------------
+// Per-request options (ABI 4)
+// ---------------------------------------------------------------------------
+
+/// Settings read from the `options_json` argument of
+/// [`rci_request_with_options`]. Every key is optional and unknown keys are
+/// rejected, so a typo is an error.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestOptions {
+    #[serde(default)]
+    headers: Option<Vec<(String, String)>>,
+    /// Raw body: UTF-8 text (encoded as sent) or lowercase hex when `body_hex`.
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    body_hex: Option<bool>,
+    /// Query parameters appended to the URL; `[["k","v"], ...]` in order.
+    #[serde(default)]
+    params: Option<Vec<(String, String)>>,
+    /// A JSON value serialised into the body with `Content-Type: application/json`.
+    #[serde(default)]
+    json: Option<serde_json::Value>,
+    /// Form fields serialised into the body with
+    /// `Content-Type: application/x-www-form-urlencoded`.
+    #[serde(default)]
+    form: Option<Vec<(String, String)>>,
+    /// `Basic` credentials; encoded as `Authorization: Basic ...`.
+    #[serde(default)]
+    auth: Option<(String, String)>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    /// Redirects: unset keeps the handle's policy, `true`/`false` override it
+    /// for this one request (`true` also refuses private targets).
+    #[serde(default)]
+    allow_redirects: Option<bool>,
+    /// Send the same request over HTTP/3. The profile must carry a QUIC
+    /// config; `addr` is the QUIC peer.
+    #[serde(default)]
+    http3: Option<RequestHttp3>,
+    /// Override the advertised `Accept-Encoding` for this one request.
+    #[serde(default)]
+    accept_encoding: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestHttp3 {
+    addr: String,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+/// Parse the `options_json` of [`rci_request_with_options`].
+fn parse_request_options(text: &str) -> Result<RequestOptions, String> {
+    if text.trim().is_empty() {
+        return Ok(RequestOptions::default());
+    }
+    serde_json::from_str(text).map_err(|error| format!("invalid request options: {error}"))
+}
+
+/// The body a [`RequestOptions`] describes, as bytes plus the content type
+/// the serialisation implies.
+fn request_body(options: &RequestOptions) -> Result<(Vec<u8>, Option<&'static str>), String> {
+    if let Some(json) = &options.json {
+        let text = serde_json::to_string(json).map_err(|error| error.to_string())?;
+        return Ok((text.into_bytes(), Some("application/json")));
+    }
+    if let Some(form) = &options.form {
+        let mut query = Vec::new();
+        for (name, value) in form {
+            let name = url_escape(name);
+            let value = url_escape(value);
+            query.push(format!("{name}={value}"));
+        }
+        return Ok((query.join("&").into_bytes(), Some("application/x-www-form-urlencoded")));
+    }
+    let Some(body) = &options.body else { return Ok((Vec::new(), None)) };
+    if options.body_hex.unwrap_or(false) {
+        return Ok((hex_decode(body)?, None));
+    }
+    Ok((body.clone().into_bytes(), None))
+}
+
+/// Percent-encode the bytes RFC 3986 leaves unsafe in a query value.
+fn url_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b' ' => {
+                if byte == b' ' {
+                    out.push('+');
+                } else {
+                    out.push(char::from(byte));
+                }
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Decode lowercase or uppercase hex; a bad digit is an error, not a silent truncation.
+fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
+    let bytes = text.trim().as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err("body_hex has an odd number of digits".to_string());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks(2) {
+        let digit = |byte: u8| -> Result<u8, String> {
+            match byte {
+                b'0'..=b'9' => Ok(byte - b'0'),
+                b'a'..=b'f' => Ok(byte - b'a' + 10),
+                b'A'..=b'F' => Ok(byte - b'A' + 10),
+                _ => Err(format!("body_hex contains {:?}", byte as char)),
+            }
+        };
+        out.push(digit(pair[0])? << 4 | digit(pair[1])?);
+    }
+    Ok(out)
+}
+
+/// Append `params` to `url`. An existing `?` is kept and a `#fragment` moves
+/// after the query.
+fn append_query(url: &str, params: &[(String, String)]) -> String {
+    let (base, fragment) = match url.split_once('#') {
+        Some((base, fragment)) => (base, Some(fragment)),
+        None => (url, None),
+    };
+    let mut pairs: Vec<String> = Vec::new();
+    if let Some((_path, existing)) = base.split_once('?') {
+        if !existing.is_empty() {
+            pairs.push(existing.to_string());
+        }
+    }
+    for (name, value) in params {
+        pairs.push(format!("{}={}", url_escape(name), url_escape(value)));
+    }
+    let joined = pairs.join("&");
+    let path = base.split('?').next().unwrap_or(base);
+    let mut out = if joined.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{joined}")
+    };
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
+}
+
+/// The object `rci_request_with_options` returns. Extends the `rci_request`
+/// shape with the metadata a `requests`-shaped binding exposes.
+#[allow(clippy::too_many_arguments)]
+pub fn detailed_response_json(
+    status: u16,
+    version: Version,
+    final_url: &str,
+    headers: &[(String, String)],
+    bytes: &[u8],
+    elapsed_ms: u64,
+    redirect_count: usize,
+    remote: Option<std::net::SocketAddr>,
+) -> String {
+    let mut object = serde_json::json!({
+        "status": status,
+        "version": version_name(version),
+        "url": final_url,
+        "headers": headers,
+        "ok": status < 400,
+        "reason": status_reason(status),
+        "elapsed_ms": elapsed_ms,
+        "download_size": bytes.len(),
+        "redirect_count": redirect_count,
+        "primary_ip": remote.map(|addr| addr.ip().to_string()),
+        "primary_port": remote.map(|addr| addr.port()),
+    });
+    if let (Some(object), Some(fields)) = (object.as_object_mut(), body_fields(bytes).as_object()) {
+        for (key, value) in fields {
+            object.insert(key.clone(), value.clone());
+        }
+    }
+    object.to_string()
+}
+
+/// The canonical reason phrase for `status`, or "" for an unknown code.
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        418 => "I'm a teapot",
+        422 => "Unprocessable Content",
+        429 => "Too Many Requests",
+        451 => "Unavailable For Legal Reasons",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
+    }
+}
+
+/// Send a request with per-request options.
+///
+/// ABI 4, added 2026-12-03.
+/// `options_json` is an object; every key is optional and unknown keys are
+/// rejected:
+///   {"headers":[["name","value"],...],
+///    "body":"...", "body_hex":false,      body as text, or hex bytes
+///    "params":[["k","v"],...],            appended to the URL query
+///    "json":{...},                        serialised body + application/json
+///    "form":[["k","v"],...],              urlencoded body
+///    "auth":["user","pass"],              Authorization: Basic
+///    "timeout_ms":30000,
+///    "allow_redirects":true|false,        overrides the handle's policy
+///    "accept_encoding":"gzip, br",
+///    "http3":{"addr":"ip:port","host":null,"path":null}}
+/// Returns the `rci_request` response object plus `ok`, `reason`,
+/// `elapsed_ms`, `download_size`, `redirect_count`, `primary_ip`,
+/// `primary_port`. Over HTTP/3 the object is the `rci_http3_get` shape with
+/// the same extra keys.
+#[no_mangle]
+pub extern "C" fn rci_request_with_options(
+    handle: *mut RciClient,
+    method: *const c_char,
+    url: *const c_char,
+    options_json: *const c_char,
+) -> *mut c_char {
+    let text = guarded(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return Err("null client handle".to_string());
+        }
+        // SAFETY: the handle is valid for the duration of the call by contract.
+        let handle = unsafe { &*handle };
+        let method = Method::from_bytes(unsafe { opt_str(method) }?.as_bytes()).map_err(|error| error.to_string())?;
+        let mut url = unsafe { opt_str(url) }?.to_string();
+        let options = match options_json {
+            pointer if pointer.is_null() => RequestOptions::default(),
+            pointer => parse_request_options(unsafe { opt_str(pointer) }?)?,
+        };
+        let (body, content_type) = request_body(&options)?;
+        if let Some(params) = &options.params {
+            url = append_query(&url, params);
+        }
+        let http3 = options.http3.as_ref().map(|http3| (http3.addr.clone(), url.clone()));
+        let request_url = url.clone();
+        off_runtime(move || {
+            handle.runtime.block_on(async {
+                if let Some((addr, url)) = http3 {
+                    // The HTTP/3 path (`rci_http3_get`) is a GET over QUIC: the
+                    // preset's header set rides on it through the handle, so a
+                    // caller-supplied body or content type cannot be applied
+                    // here. The options that do apply (`host`/`path` overrides
+                    // and `addr`) are used; `headers`, `json` and `form` are
+                    // reported as an error rather than silently dropped.
+                    if options.body.is_some()
+                        || options.json.is_some()
+                        || options.form.is_some()
+                        || options.headers.is_some_and(|headers| !headers.is_empty())
+                    {
+                        return Err("HTTP/3 takes a GET: headers, body, json and form are not accepted with it".to_string());
+                    }
+                    let host =
+                        options.http3.as_ref().and_then(|http3| http3.host.clone()).unwrap_or_else(|| url_host(&url).unwrap_or_default());
+                    let path = options.http3.as_ref().and_then(|http3| http3.path.clone()).unwrap_or_else(|| url_path(&url));
+                    if host.is_empty() {
+                        return Err(format!("url {url} has no host"));
+                    }
+                    let started = std::time::Instant::now();
+                    let socket = resolve_addr(&handle.runtime, &addr)?;
+                    let response = handle.client.http3_get(socket, &host, &path).await;
+                    // HTTP/3 does not go through the wreq request path, so the
+                    // headers/body come back from the QUIC response itself.
+                    let response = response?;
+                    let mut status = 0u16;
+                    for (name, value) in &response.headers {
+                        if name == ":status" {
+                            status = value.parse().unwrap_or(0);
+                        }
+                    }
+                    let mut object = serde_json::json!({
+                        "status": status,
+                        "ok": status < 400,
+                        "reason": status_reason(status),
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                        "download_size": response.body.len(),
+                        "redirect_count": 0,
+                        "primary_ip": socket.ip().to_string(),
+                        "primary_port": socket.port(),
+                    });
+                    if let (Some(object), Some(fields)) = (object.as_object_mut(), body_fields(&response.body).as_object()) {
+                        for (key, value) in fields {
+                            object.insert(key.clone(), value.clone());
+                        }
+                    }
+                    return Ok(object.to_string());
+                }
+
+                let mut request = handle.client.request(method, request_url);
+                if let Some(allow) = options.allow_redirects {
+                    if allow {
+                        request = request.redirect(redirect::Policy::limited(10));
+                    } else {
+                        request = request.redirect(redirect::Policy::none());
+                    }
+                }
+                for (name, value) in options.headers.iter().flatten() {
+                    request = request.header(name, value);
+                }
+                if let Some((user, password)) = &options.auth {
+                    request = request.basic_auth(user, Some(password));
+                }
+                if let Some(kind) = content_type {
+                    request = request.header(rust_curl_impersonate::header::CONTENT_TYPE, kind);
+                }
+                if let Some(encoding) = &options.accept_encoding {
+                    request = request.header(rust_curl_impersonate::header::ACCEPT_ENCODING, encoding);
+                }
+                if !body.is_empty() {
+                    request = request.body(body);
+                }
+                if let Some(ms) = options.timeout_ms {
+                    request = request.timeout(Duration::from_millis(ms));
+                }
+                let started = std::time::Instant::now();
+                let response = request.send().await.map_err(|error| error.to_string())?;
+                let status = response.status().as_u16();
+                let version = response.version();
+                let final_url = response.uri().to_string();
+                let headers = collect_headers(response.headers());
+                let remote = response.remote_addr();
+                let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+                *handle.last_headers.lock().expect("last headers") = headers.clone();
+                Ok(detailed_response_json(
+                    status,
+                    version,
+                    &final_url,
+                    &headers,
+                    &bytes,
+                    started.elapsed().as_millis() as u64,
+                    handle.client.redirect_history().len(),
+                    remote,
+                ))
+            })
+        })
+    }));
+    into_c_string(text)
+}
+
+/// The host of an absolute URL, for the `:authority` and SNI of HTTP/3.
+fn url_host(url: &str) -> Result<String, String> {
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).ok_or_else(|| format!("url {url} has no scheme"))?;
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit_once('@').map(|(_, host)| host).unwrap_or(authority);
+    let host = if let Some(rest) = host.strip_prefix('[') {
+        rest.split_once(']').map(|(host, _)| host).ok_or_else(|| format!("bad IPv6 host in {url}"))?
+    } else {
+        host.split_once(':').map(|(host, _)| host).unwrap_or(host)
+    };
+    if host.is_empty() {
+        Err(format!("url {url} has no host"))
+    } else {
+        Ok(host.to_string())
+    }
+}
+
+/// The path and query of an absolute URL, `/` when there is none.
+fn url_path(url: &str) -> String {
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let path = after_scheme.find(['/', '?', '#']).map(|at| &after_scheme[at..]).unwrap_or("/");
+    let path = path.split('#').next().unwrap_or(path);
+    if path.is_empty() {
+        "/".to_string()
+    } else if !path.starts_with('/') {
+        format!("/{path}")
+    } else {
+        path.to_string()
+    }
+}
+
+/// The cookies the handle holds, as `[{name,value,domain,path,secure,http_only,expires}]`.
+///
+/// ABI 4, added 2026-12-03.
+/// `expires` is a Unix time, `0` for a session cookie. This is the jar a
+/// binding shows as `response.cookies`/`session.cookies`.
+#[no_mangle]
+pub extern "C" fn rci_client_cookies(handle: *mut RciClient) -> *mut c_char {
+    if handle.is_null() {
+        return into_c_string(json_error("null client handle"));
+    }
+    // SAFETY: the handle is valid for the duration of the call by contract.
+    let handle = unsafe { &*handle };
+    into_c_string(cookies_json(&handle.client))
+}
+
+/// The cookie jar of one client, for the test that holds its shape.
+pub fn cookies_json(client: &rust_curl_impersonate::Client) -> String {
+    let jar: Vec<serde_json::Value> = client
+        .cookie_jar()
+        .into_iter()
+        .map(|cookie| {
+            serde_json::json!({
+                "name": cookie.name,
+                "value": cookie.value,
+                "domain": cookie.domain,
+                "path": cookie.path,
+                "secure": cookie.secure,
+                "http_only": cookie.http_only,
+                "expires": cookie.expires,
+            })
+        })
+        .collect();
+    serde_json::json!({ "cookies": jar }).to_string()
 }
 
 // ---------------------------------------------------------------------------

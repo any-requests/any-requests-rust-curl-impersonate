@@ -142,7 +142,7 @@ cc main.c -L lib -l:librust_curl_impersonate_ffi.a -lstdc++ -lpthread -ldl -lm
 
 ## 2. native API 全表
 
-ABI 版本 **3**，`rci_version()` 返回它。共 **22 个函数**，全部 `extern "C"`，
+ABI 版本 **4**，`rci_version()` 返回它。共 **24 个函数**，全部 `extern "C"`，
 逐函数的完整参考（原型、所有权、`options_json` 键、回调 typedef、返回 JSON 键）
 见 [native-api.md](native-api.md)；下表是快速摘要，
 签名以 `rci.h` 为准。v1 的全部签名和 JSON 字段在 v2 里保持不变。
@@ -163,10 +163,12 @@ ABI 版本 **3**，`rci_version()` 返回它。共 **22 个函数**，全部 `ex
 | ABI 2 | 字符串 | `char *rci_client_profile(RciClient *h)` | 预设名字符串（裸串，非 JSON） | 库持有 |
 | ABI 1 | 字符串 | `char *rci_request(RciClient *h, const char *method, const char *url, const uint8_t *body, size_t body_len)` | 响应 JSON | 库持有 |
 | ABI 2 | 字符串 | `char *rci_request_with(RciClient *h, const char *method, const char *url, const char *headers_json, const char *body)` | 响应 JSON | 库持有 |
+| ABI 4 | 字符串 | `char *rci_request_with_options(RciClient *h, const char *method, const char *url, const char *options_json)` | 响应 JSON + ok/reason/elapsed_ms/sizes | 库持有 |
 | ABI 1 | 字符串 | `char *rci_get(const char *profile, const char *url)` | 响应 JSON（一次性建/发/释） | 库持有 |
 | ABI 2 | 字符串 | `char *rci_http3_get(const char *profile, const char *addr, const char *host, const char *path)` | 响应 JSON | 库持有 |
 | ABI 2 | 字符串 | `char *rci_client_last_headers(RciClient *h)` | JSON `[名,值]` 数组 | 库持有 |
 | ABI 2 | 字符串 | `char *rci_client_activity(RciClient *h)` | JSON 对象 | 库持有 |
+| ABI 4 | 字符串 | `char *rci_client_cookies(RciClient *h)` | JSON `{"cookies":[{name,value,domain,path,secure,http_only,expires}]}` | 库持有 |
 | ABI 2 | 字符串 | `char *rci_load_fingerprints(const char *json)` | `"{}"` 或 `{"error"}` | 库持有 |
 | ABI 1 | 字符串 | `const char *rci_last_error(void)` | 线程最近错误串 | 库持有，**不要释放** |
 | ABI 1 | 无 | `void rci_string_free(char *text)` | — | 传入 `NULL` 无害 |
@@ -213,6 +215,27 @@ ABI 版本 **3**，`rci_version()` 返回它。共 **22 个函数**，全部 `ex
 {"headers":[["user-agent",""]]}            → user-agent 被抑制，预设其余头保留
 {"headers":[["x-test","1"],["x-test","2"]]}→ 同名后出现的值生效（x-test: 2）
 ```
+
+### 2.1b `rci_request_with_options` 的逐请求选项
+
+`options_json` 的键都可选，未知键报错；这是 curl_cffi 里 `params=`、`json=`、
+`files=`/`auth=`、逐请求 `timeout=`/`allow_redirects=`/`http3` 的等价物：
+
+| 键 | 类型 | 语义 |
+|---|---|---|
+| `headers` | `[["名","值"],…]` | 本次请求的头 |
+| `body` / `body_hex` | 字符串 / 布尔 | 文本 body；`body_hex:true` 时按十六进制解成字节 |
+| `params` | `[["k","v"],…]` | 追加到 URL 查询串（`+` 表示空格，其余百分号编码） |
+| `json` | 任意 JSON | 序列化成 body，并带 `Content-Type: application/json` |
+| `form` | `[["k","v"],…]` | 表单 body，并带 `Content-Type: application/x-www-form-urlencoded` |
+| `auth` | `["user","pass"]` | `Authorization: Basic …` |
+| `timeout_ms` | 整数 | 本次请求超时 |
+| `allow_redirects` | 布尔 | 覆盖句柄的策略；`true` 同时拒绝私网目标 |
+| `accept_encoding` | 字符串 | 覆盖本次的 `Accept-Encoding` |
+| `http3` | 对象 `{addr,host,path}` | 用 HTTP/3 发（只支持 GET；带 headers/body/json/form 会报错） |
+
+响应对象在 `rci_request` 的形状上多出 `ok`、`reason`、`elapsed_ms`、
+`download_size`、`redirect_count`、`primary_ip`、`primary_port`。
 
 ### 2.2 `rci_profile_info` 的 JSON 对象
 
@@ -377,7 +400,7 @@ print(reply["status"], reply["version"])
 ## 4. Java / Kotlin
 
 归档里的 `java/` 是一份**可直接 `mvn package` 的 JNA 封装**：`RciLibrary`
-`RciLibrary` 接口声明 22 个函数，`RustCurlImpersonate` 门面类包出
+`RciLibrary` 接口声明 24 个函数，`RustCurlImpersonate` 门面类包出
 `Profile` / `Settings` / `Client` / `Response`，并带 16 个 JUnit 测试（对本地
 测试服务器跑 HTTP/1.x 与 HTTP/2 请求，另有一条真实 HTTP/3 用例）。
 
@@ -450,7 +473,7 @@ MethodHandle rciGet = linker.downcallHandle(
 - `.so` 放 `src/main/jniLibs/<abi>/librust_curl_impersonate_ffi.so`，
   JNA 在 Android 上同样可用（`Native.load` 会自动从 `jniLibs` 找）。
   Android 共享库运行时需要 NDK 的 `libc++_shared.so`。
-- 更常见的是走 NDK C++ + JNI：include `rci.h`，在 `.cpp` 里调 22 个函数，
+- 更常见的是走 NDK C++ + JNI：include `rci.h`，在 `.cpp` 里调 24 个函数，
   Kotlin 侧只面对你写的 `external fun`。静态库则不必带 `libc++_shared.so`。
 
 ---
@@ -723,7 +746,7 @@ akamai: 1:65536;2:0;4:6291456;6:262144|15597570|0|m,s,a,p
      （用相对路径 include 而非 build script：build script 会让 llvm-cov 把本包
      自身的测试归到 cdylib 那份代码上，报出一大片假未覆盖，搞挂覆盖率门禁。）
   2. **测试期兜底。** `bindings/ffi/tests/shapes.rs`：一个测试核对生成的守卫
-     正好钉住全部 22 个导出（防止守卫被裁或锁文件被抽空），另外几个测试调用真实
+     正好钉住全部 24 个导出（防止守卫被裁或锁文件被抽空），另外几个测试调用真实
      实现产出 JSON 样本，与 `abi-shapes.json` 冻结的键比对（返回体改名/删键会
      失败）。这些都在 `cargo test --workspace` 里跑。
   3. **CI 门禁。** `tools/check_abi.py` 每次提交核对多处一致：锁文件、头文件、
@@ -746,7 +769,7 @@ akamai: 1:65536;2:0;4:6291456;6:262144|15597570|0|m,s,a,p
   6. 提交。CI 会再核对六处一致。
 
 当前的完整时间线见 [`abi-timeline.md`](abi-timeline.md)（ABI 1 的 7 个函数、
-ABI 2 的 10 个函数、ABI 3 的 5 个函数，共 22 个）。
+ABI 2 的 10 个函数、ABI 3 的 5 个函数、ABI 4 的 2 个函数，共 24 个）。
 
 ---
 
@@ -766,7 +789,7 @@ claude plugin install rust-curl-impersonate-native@rust-curl-impersonate-skills
 | 脚本 | 作用 |
 |---|---|
 | `fetch_library.py` | 按本机（含 musl/glibc 区分）或 `--target` 选 18 个目标之一，从 GitHub 下载（断点续传）、对 `SHA256SUMS` 校验、解包到 `rci/` |
-| `verify_abi.py` | 15 项离线检查（17 个导出、ABI>=2、48 预置、`NULL` 句柄/字符串、错误路径）；加 `--echo` 再断言 JA4 与 Akamai h2 与抓包一致 |
+| `verify_abi.py` | 15 项离线检查（每个导出函数、ABI>=2、48 预置、`NULL` 句柄/字符串、错误路径）；加 `--echo` 再断言 JA4 与 Akamai h2 与抓包一致 |
 | `gen_declarations.py` | 从 `rci.h` 生成 Java 接口、可编译的 cgo 声明块、ctypes `argtypes/restype`，不靠手抄 |
 | `local_echo_server.py` | 离线回显服务，验证请求路径、头合并、重定向策略、二进制 body 解码 |
 
