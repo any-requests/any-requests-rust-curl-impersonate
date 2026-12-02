@@ -124,6 +124,7 @@ RciClient *rci_client_new(const char *profile);
  *     "ws_cert_compression": "...",
  *     "proxy_credential_no_reuse": true,
  *
+ *     "discard_cookies": true,     record Set-Cookie but never send cookies back,
  *     "retry": 2,                  retry transient protocol errors this many times,
  *     "retry_statuses": [429,503], also retry these status codes,
  *     "ca_pem": "<PEM>",           extra trust roots (curl_cffi verify=<path>),

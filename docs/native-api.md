@@ -118,6 +118,7 @@ Pass NULL, `{}`, empty or blank text for all defaults.
 | `ws_cert_compression` | string | preset's | WebSocket certificate compression. |
 | `proxy_credential_no_reuse` | boolean | false | do not resume a TLS session across proxy credentials. |
 | `ja3` | string | none | `version,ciphers,extensions,groups,point_formats`; expands into `ciphers`, `curves`, `extension_order` and the version bounds. |
+| `discard_cookies` | boolean | false | record `Set-Cookie` but keep no jar, so a later request carries no cookie. |
 | `retry` | number | 0 (no retry) | retry transient protocol errors this many times. |
 | `retry_statuses` | array of number | [] | also retry these HTTP status codes. |
 | `ca_pem` | string | system roots | extra PEM trust roots, the system roots are kept (curl_cffi `verify=<path>`). |
@@ -306,6 +307,7 @@ rejected with an error. Every key is optional:
 "ws_header_order": "...", "ws_disable_ticket": true,
 "ws_cert_compression": "...",
 "proxy_credential_no_reuse": true,
+"discard_cookies": true,     record Set-Cookie but never send cookies back,
 "retry": 2,                  retry transient protocol errors this many times,
 "retry_statuses": [429,503], also retry these status codes,
 "ca_pem": "<PEM>",           extra trust roots (curl_cffi verify=<path>),

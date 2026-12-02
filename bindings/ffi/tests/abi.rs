@@ -265,6 +265,22 @@ fn a_handle_records_the_options_it_was_built_from() {
 }
 
 #[test]
+fn discard_cookies_logs_the_change_but_sends_nothing() {
+    let port = local_server();
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"discard_cookies\":true}".as_ptr());
+    assert!(!handle.is_null());
+    // The server sets `id=1` on every response; the change is logged, the jar
+    // stays empty.
+    let url = cstr(&format!("http://127.0.0.1:{port}/"));
+    let _ = unsafe { take(rci_request(handle, c"GET".as_ptr(), url.as_ptr(), std::ptr::null(), 0)) };
+    let activity = unsafe { take(rci_client_activity(handle)) };
+    assert!(!activity["cookies"].as_array().unwrap().is_empty(), "the change is logged");
+    let jar = unsafe { take(rci_client_cookies(handle)) };
+    assert_eq!(jar["cookies"].as_array().map(Vec::len), Some(0), "nothing is kept");
+    rci_client_free(handle);
+}
+
+#[test]
 fn retry_and_ca_pem_are_accepted_and_recorded() {
     // A cert that does not belong to the server: with system roots kept, the
     // request still verifies; the point is that the store builds from PEM.

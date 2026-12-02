@@ -101,15 +101,9 @@ impl Client {
     pub fn request_emulation(&self, ciphers: Option<&str>, curves: Option<&str>, extension_order: Option<&str>) -> wreq::Emulation {
         let mut emulation = self.emulation().clone();
         crate::prepare::apply_tls_lists(&mut emulation, ciphers, curves, extension_order);
-        emulation
-    }
-
-    /// The same emulation, but with its group replaced by this client's, so a
-    /// The per-request TLS-list emulation, carrying the client's `Group` so a
-    /// request built from it hashes into a pool key the connector knows.
-    pub fn request_emulation_grouped(&self, ciphers: Option<&str>, curves: Option<&str>, extension_order: Option<&str>) -> wreq::Emulation {
-        let mut emulation = self.request_emulation(ciphers, curves, extension_order);
-        emulation.group = self.emulation().group.clone();
+        // `Client::emulation()` carries the group this client was built with,
+        // and `RequestBuilder::emulation` reuses it; a fresh Group would make
+        // the request look for a pool that does not exist.
         emulation
     }
 
@@ -630,6 +624,12 @@ impl ClientBuilder {
         self
     }
 
+    /// Record `Set-Cookie` but never send cookies back (curl_cffi's `discard_cookies`).
+    pub fn discard_cookies(mut self, enabled: bool) -> Self {
+        self.overrides.discard_cookies = Some(enabled);
+        self
+    }
+
     pub fn split_cookies(mut self, enabled: bool) -> Self {
         self.overrides.split_cookies = Some(enabled);
         self
@@ -717,7 +717,7 @@ impl ClientBuilder {
             proxy_host(prepared.proxy_url()),
         ));
         let generation = Arc::new(AtomicU64::new(1));
-        let cookies = Arc::new(ChangeLog::new(prepared.splits_cookies()));
+        let cookies = Arc::new(ChangeLog::with_discard(prepared.splits_cookies(), prepared.discards_cookies()));
         let redirects = Arc::new(Mutex::new(Vec::new()));
 
         let emulation = prepared.emulation().clone();

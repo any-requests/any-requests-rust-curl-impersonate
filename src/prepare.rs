@@ -51,6 +51,8 @@ pub struct Prepared {
     websocket_emulation: Option<Emulation>,
     proxy_credential_no_reuse: bool,
     follow_safe: Option<bool>,
+    /// Log cookie changes but never send them back (curl_cffi `discard_cookies`).
+    discard_cookies: bool,
 }
 
 /// The permessage-deflate offer curl-impersonate puts on a WebSocket handshake.
@@ -123,6 +125,8 @@ pub struct Overrides {
     pub websocket_cert_compression: Option<String>,
     pub proxy_credential_no_reuse: bool,
     pub follow_safe: Option<bool>,
+    /// curl_cffi's `discard_cookies`: record `Set-Cookie` but keep no jar.
+    pub discard_cookies: Option<bool>,
 }
 
 impl Prepared {
@@ -150,6 +154,7 @@ impl Prepared {
             form_boundary = Some(parse_boundary(style)?);
         }
         let split_cookies = overrides.split_cookies.unwrap_or_else(|| profile.split_cookies());
+        let discard_cookies = overrides.discard_cookies.unwrap_or(false);
 
         let http3_settings = match overrides.http3_settings.as_deref() {
             Some(spec) => Some(policy::http3_settings(spec)?),
@@ -200,6 +205,7 @@ impl Prepared {
             websocket_emulation,
             proxy_credential_no_reuse: overrides.proxy_credential_no_reuse,
             follow_safe: overrides.follow_safe,
+            discard_cookies,
         })
     }
 
@@ -311,6 +317,11 @@ impl Prepared {
     /// Whether HTTP/2 and HTTP/3 split cookies into one header each.
     pub fn splits_cookies(&self) -> bool {
         self.split_cookies
+    }
+
+    /// Whether the client records `Set-Cookie` but keeps no jar.
+    pub fn discards_cookies(&self) -> bool {
+        self.discard_cookies
     }
 
     /// Cookie header values for an HTTP/2 request.

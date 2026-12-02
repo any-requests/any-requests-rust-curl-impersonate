@@ -51,14 +51,22 @@ pub struct ChangeLog {
     jar: Mutex<Vec<StoredCookie>>,
     /// Preset or caller `split_cookies`. HTTP/2 and HTTP/3 split only when set.
     split_cookies: bool,
+    /// When set, `Set-Cookie` is recorded in the change log but not kept in the
+    /// jar (curl_cffi's `discard_cookies`), so a later request on the handle
+    /// carries nothing.
+    discard: bool,
 }
 
 impl ChangeLog {
-    pub(crate) fn new(split_cookies: bool) -> Self {
+    /// A store that records `Set-Cookie` and sends the jar back, unless
+    /// `discard` is set (curl_cffi's `discard_cookies`), in which case the
+    /// change is logged and nothing is kept.
+    pub(crate) fn with_discard(split_cookies: bool, discard: bool) -> Self {
         Self {
             changes: Mutex::new(Vec::new()),
             jar: Mutex::new(Vec::new()),
             split_cookies,
+            discard,
         }
     }
 
@@ -82,6 +90,9 @@ impl CookieStore for ChangeLog {
                 continue;
             };
             self.changes.lock().expect("cookie changes").push(policy::cookie_change_line(&action, &line));
+            if self.discard {
+                continue;
+            }
             let mut jar = self.jar.lock().expect("cookie jar");
             jar.retain(|existing| !same_cookie(existing, &cookie));
             if action == "SET" {
@@ -256,7 +267,7 @@ mod more_tests {
     fn a_non_utf8_header_is_skipped() {
         // A non-UTF-8 `Set-Cookie` cannot be parsed into a Netscape line, so it
         // must not be recorded and must not reach the jar.
-        let log = ChangeLog::new(true);
+        let log = ChangeLog::with_discard(true, false);
         let uri = Uri::from_static("https://example.com/");
         let invalid = HeaderValue::from_bytes(b"bad=\xff").unwrap();
         let valid = HeaderValue::from_static("good=1");
@@ -290,7 +301,7 @@ mod more_tests {
 
     #[test]
     fn set_cookies_records_lines_and_the_jar_survives_both_actions() {
-        let log = ChangeLog::new(true);
+        let log = ChangeLog::with_discard(true, false);
         let uri = Uri::from_static("https://example.com/");
         let keep = HeaderValue::from_static("id=1; Path=/");
         let drop = HeaderValue::from_static("id=; Max-Age=0");
@@ -306,7 +317,7 @@ mod more_tests {
             "a deleted cookie leaves an empty jar"
         );
 
-        let log = ChangeLog::new(false);
+        let log = ChangeLog::with_discard(false, false);
         let header = [&HeaderValue::from_static("a=1")];
         CookieStore::set_cookies(&log, &mut header.into_iter(), &uri);
         // An unsplit jar produces a single compressed header.
@@ -326,7 +337,7 @@ mod branch_tests {
     fn a_header_that_is_not_a_cookie_line_is_skipped() {
         // `netscape_change` returns `None` for these, so `set_cookies` records
         // nothing and leaves the jar empty.
-        let log = ChangeLog::new(true);
+        let log = ChangeLog::with_discard(true, false);
         let uri = Uri::from_static("https://example.com/");
         let no_equals = HeaderValue::from_static("novalue");
         let empty_name = HeaderValue::from_static("=value");
@@ -348,7 +359,7 @@ mod branch_tests {
 
     #[test]
     fn the_jar_carries_every_attribute_a_binding_shows() {
-        let log = ChangeLog::new(true);
+        let log = ChangeLog::with_discard(true, false);
         let uri = Uri::from_static("https://example.com/a/b");
         let headers = [
             &HeaderValue::from_static("id=1; Path=/a; Secure; HttpOnly; Max-Age=60"),
@@ -371,6 +382,20 @@ mod branch_tests {
         let deleted = [&HeaderValue::from_static("id=; Path=/a; Max-Age=0")];
         CookieStore::set_cookies(&log, &mut deleted.into_iter(), &uri);
         assert_eq!(log.jar().len(), 1, "only the other cookie remains");
+    }
+
+    #[test]
+    fn a_discarding_store_logs_the_change_but_keeps_no_jar() {
+        let log = ChangeLog::with_discard(true, true);
+        let uri = Uri::from_static("https://example.com/");
+        let header = [&HeaderValue::from_static("id=1; Path=/")];
+        CookieStore::set_cookies(&log, &mut header.into_iter(), &uri);
+        assert_eq!(log.lines().len(), 1, "the change is still logged");
+        assert!(log.jar().is_empty(), "nothing is kept");
+        assert!(
+            matches!(CookieStore::cookies(&log, &uri, Version::HTTP_11), Cookies::Empty),
+            "a later request carries nothing"
+        );
     }
 
     #[test]

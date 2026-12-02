@@ -314,6 +314,9 @@ struct Options {
     /// `REQUESTS_CA_BUNDLE`); the system roots are kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ca_pem: Option<String>,
+    /// Record `Set-Cookie` but keep no jar (curl_cffi's `discard_cookies`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    discard_cookies: Option<bool>,
 }
 
 /// Build a handle from a profile name and parsed options.
@@ -329,6 +332,9 @@ fn build_handle(name: &str, mut options: Options) -> Result<Box<RciClient>, Stri
     }
     if let Some(split) = options.split_cookies {
         builder = builder.split_cookies(split);
+    }
+    if let Some(discard) = options.discard_cookies {
+        builder = builder.discard_cookies(discard);
     }
     if let Some(http1_only) = options.http1_only {
         builder = builder.http1_only(http1_only);
@@ -1605,7 +1611,7 @@ pub extern "C" fn rci_request_with_options(
                 let curves = options.curves.as_deref().or(ja3.as_ref().and_then(|tls| tls.curves.as_deref()));
                 let extension_order = options.extension_order.as_deref().or(ja3.as_ref().and_then(|tls| tls.extension_order.as_deref()));
                 if ciphers.is_some() || curves.is_some() || extension_order.is_some() {
-                    request = request.emulation(handle.client.request_emulation_grouped(ciphers, curves, extension_order));
+                    request = request.emulation(handle.client.request_emulation(ciphers, curves, extension_order));
                 }
                 // The per-request redirect policy: `max_redirects` wins over
                 // the boolean when both are set.

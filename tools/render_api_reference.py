@@ -134,6 +134,7 @@ OPTIONS = [
     ("ws_cert_compression", "string", "preset's", "WebSocket certificate compression."),
     ("proxy_credential_no_reuse", "boolean", "false", "do not resume a TLS session across proxy credentials."),
     ("ja3", "string", "none", "`version,ciphers,extensions,groups,point_formats`; expands into `ciphers`, `curves`, `extension_order` and the version bounds."),
+    ("discard_cookies", "boolean", "false", "record `Set-Cookie` but keep no jar, so a later request carries no cookie."),
     ("retry", "number", "0 (no retry)", "retry transient protocol errors this many times."),
     ("retry_statuses", "array of number", "[]", "also retry these HTTP status codes."),
     ("ca_pem", "string", "system roots", "extra PEM trust roots, the system roots are kept (curl_cffi `verify=<path>`)."),

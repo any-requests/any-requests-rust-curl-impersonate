@@ -45,7 +45,7 @@ ABI has no path for it.
 
 | 8 | `retry=` | **closed** — `retry` (times) and `retry_statuses` are options (protocol-level retry plus the listed status codes). |
 | 9 | `verify=<CA path>` / `REQUESTS_CA_BUNDLE` | **closed** — `ca_pem` adds PEM roots on top of the system store. |
-| 10 | `discard_cookies` | **not exposed** — the handle's cookie jar is what `rci_client_cookies` reports; discarding is a host-side filter over that list, and the transport keeps one jar per handle. |
+| 10 | `discard_cookies` | **closed** — an `options_json` key; the change log still records `SET`/`DELETE` lines, the jar stays empty. |
 
 ## Pending gaps
 
