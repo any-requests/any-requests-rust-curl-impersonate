@@ -23,12 +23,13 @@ ABI has no path for it.
 | `data=` (bytes / str body) | `rci_request` (byte buffer), `rci_request_with` (string) |
 | `response.status_code/headers/url/content/text/http_version/redirect_as url` | the response JSON (`status`, `headers`, `url`, `body`, `version`) |
 | `response.history` (redirects) | `rci_client_activity().redirects` |
-| `curl_options=` / `extra_fp=` (per-request fingerprint tuning) | `ClientBuilder` has them all (TLS overrides, h2/h3 params, split_cookies, form_boundary) but **no C ABI path** |
-| `default_headers=False` | not exposed (`base_headers` exists in Rust) |
-| `ja3=` / `akamai=` (custom fingerprint) | not exposed (records are named, not assembled from lists) |
-| `base_url=` / `params=` / `json=` / `files=` | client-side conveniences, no native path |
-| `Response.cookies` as a dict/jar | only `SET`/`DELETE` lines, other jar attributes (secure/path/expiry/subdomains) are parsed then dropped |
-| `Response.elapsed/download_size/upload_size/...` | no counters |
+| `curl_options=` / `extra_fp=` (per-request fingerprint tuning) | `options_json` knobs (`ciphers`, `http2_*`, `grease`, ...) and per-request TLS lists |
+| `default_headers=False` | `base_headers` |
+| `ja3=` / `akamai=` (custom fingerprint) | `ja3` / `akamai` strings, handle and per request |
+| `params=` / `json=` / `files=` | `rci_request_with_options`: `params`, `json`, `form`, `files` (multipart) |
+| `verify=<path>` / `retry=` / `discard_cookies=` | `ca_pem` / `retry`+`retry_statuses` / `discard_cookies` |
+| `Response.cookies` as a dict/jar | `rci_client_cookies` with the full attributes |
+| `Response.elapsed/download_size` | `elapsed_ms`, `download_size` in the options response |
 | `Session.terminate` / `raise_for_status` | no equivalent (bindings implement `ok` themselves) |
 
 ## Status after ABI 4
@@ -47,9 +48,25 @@ ABI has no path for it.
 | 9 | `verify=<CA path>` / `REQUESTS_CA_BUNDLE` | **closed** — `ca_pem` adds PEM roots on top of the system store. |
 | 10 | `discard_cookies` | **closed** — an `options_json` key; the change log still records `SET`/`DELETE` lines, the jar stays empty. |
 
-## Pending gaps
+## What is genuinely left
 
-Ordered by how many kinds of binding depend on them, not by effort.
+Two items are not "missing calls":
+
+1. **Per-request *build-only* knobs.** The TLS lists (`ciphers`/`curves`/`extension_order`,
+   plus `ja3`) can be overridden per request, because the transport applies them
+   through a request-level emulation. The connector-level knobs (`base_headers`,
+   `http2_*`, `http3_*`, `target_name`, `ws_*`) are built once; curl_cffi takes
+   them per request too, but doing so here means building a second client. A binding
+   that needs a different fingerprint per request builds two handles, which is
+   what curl_cffi's own pooling does underneath.
+2. **`upload_size` / `header_size` / `Session.terminate`** — the transport reports
+   no upload or header byte count, and `terminate` has no C equivalent because a
+   call owns its connection for the duration of the call. A binding exposes
+   `close`, and a cancelled call is a cancelled thread.
+3. **`base_url=` / `url=`-merging conveniences.** Each binding does these a
+   better way (its own URL builder); the ABI deliberately takes a final URL.
+
+## Historical: the gaps before ABI 4
 
 1. **Per-request options and per-request instance control.** curl_cffi takes
    every fingerprint knob per request (`extra_fp`, `curl_options`); here they
