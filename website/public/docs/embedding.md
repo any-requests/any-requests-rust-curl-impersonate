@@ -142,7 +142,7 @@ cc main.c -L lib -l:librust_curl_impersonate_ffi.a -lstdc++ -lpthread -ldl -lm
 
 ## 2. native API 全表
 
-ABI 版本 **4**，`rci_version()` 返回它。共 **25 个函数**，全部 `extern "C"`，
+ABI 版本 **4**，`rci_version()` 返回它。共 **27 个函数**，全部 `extern "C"`，
 逐函数的完整参考（原型、所有权、`options_json` 键、回调 typedef、返回 JSON 键）
 见 [native-api.md](native-api.md)；下表是快速摘要，
 签名以 `rci.h` 为准。v1 的全部签名和 JSON 字段在 v2 里保持不变。
@@ -402,7 +402,7 @@ print(reply["status"], reply["version"])
 ## 4. Java / Kotlin
 
 归档里的 `java/` 是一份**可直接 `mvn package` 的 JNA 封装**：`RciLibrary`
-`RciLibrary` 接口声明 25 个函数，`RustCurlImpersonate` 门面类包出
+`RciLibrary` 接口声明 27 个函数，`RustCurlImpersonate` 门面类包出
 `Profile` / `Settings` / `Client` / `Response`，并带 16 个 JUnit 测试（对本地
 测试服务器跑 HTTP/1.x 与 HTTP/2 请求，另有一条真实 HTTP/3 用例）。
 
@@ -475,7 +475,7 @@ MethodHandle rciGet = linker.downcallHandle(
 - `.so` 放 `src/main/jniLibs/<abi>/librust_curl_impersonate_ffi.so`，
   JNA 在 Android 上同样可用（`Native.load` 会自动从 `jniLibs` 找）。
   Android 共享库运行时需要 NDK 的 `libc++_shared.so`。
-- 更常见的是走 NDK C++ + JNI：include `rci.h`，在 `.cpp` 里调 25 个函数，
+- 更常见的是走 NDK C++ + JNI：include `rci.h`，在 `.cpp` 里调 27 个函数，
   Kotlin 侧只面对你写的 `external fun`。静态库则不必带 `libc++_shared.so`。
 
 ---
@@ -748,7 +748,7 @@ akamai: 1:65536;2:0;4:6291456;6:262144|15597570|0|m,s,a,p
      （用相对路径 include 而非 build script：build script 会让 llvm-cov 把本包
      自身的测试归到 cdylib 那份代码上，报出一大片假未覆盖，搞挂覆盖率门禁。）
   2. **测试期兜底。** `bindings/ffi/tests/shapes.rs`：一个测试核对生成的守卫
-     正好钉住全部 25 个导出（防止守卫被裁或锁文件被抽空），另外几个测试调用真实
+     正好钉住全部 27 个导出（防止守卫被裁或锁文件被抽空），另外几个测试调用真实
      实现产出 JSON 样本，与 `abi-shapes.json` 冻结的键比对（返回体改名/删键会
      失败）。这些都在 `cargo test --workspace` 里跑。
   3. **CI 门禁。** `tools/check_abi.py` 每次提交核对多处一致：锁文件、头文件、
@@ -771,7 +771,7 @@ akamai: 1:65536;2:0;4:6291456;6:262144|15597570|0|m,s,a,p
   6. 提交。CI 会再核对六处一致。
 
 当前的完整时间线见 [`abi-timeline.md`](abi-timeline.md)（ABI 1 的 7 个函数、
-ABI 2 的 10 个函数、ABI 3 的 5 个函数、ABI 4 的 3 个函数，共 25 个）。
+ABI 2 的 10 个函数、ABI 3 的 5 个函数、ABI 4 的 5 个函数，共 27 个）。
 
 ---
 

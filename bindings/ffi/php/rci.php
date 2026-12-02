@@ -234,6 +234,8 @@ char *rci_request_with_options(RciClient *handle, const char *method, const char
 char *rci_client_last_headers(RciClient *handle);
 char *rci_client_cookies(RciClient *handle);
 char *rci_client_options(RciClient *handle);
+char *rci_client_terminate(RciClient *handle);
+char *rci_client_reset_terminate(RciClient *handle);
 char *rci_client_activity(RciClient *handle);
 const char *rci_last_error(void);
 char *rci_load_fingerprints(const char *json);

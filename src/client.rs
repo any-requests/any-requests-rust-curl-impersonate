@@ -107,6 +107,16 @@ impl Client {
         emulation
     }
 
+    /// The request-level emulation for these overrides, carrying the client's
+    /// `Group` so the request reuses the client's pools. Applies the same
+    /// HTTP/2, TLS-list and header rules the build-time path uses.
+    pub fn request_emulation_over(&self, overrides: &Overrides) -> Result<wreq::Emulation, String> {
+        let mut emulation = self.emulation().clone();
+        crate::prepare::apply_overrides(&mut emulation, overrides)?;
+        emulation.group = self.emulation().group.clone();
+        Ok(emulation)
+    }
+
     /// Whether certificate and hostname checks are on.
     pub fn verifies(&self) -> bool {
         self.verifies
@@ -332,18 +342,6 @@ impl Client {
     fn ws_header_list(&self) -> Vec<(String, String)> {
         self.prepared.websocket_headers().map(|headers| headers.to_vec()).unwrap_or_else(|| self.prepared.regular_headers().to_vec())
     }
-}
-
-/// `base` with the named TLS lists swapped in: a request-level override.
-pub fn emulation_with_lists(
-    base: &wreq::Emulation,
-    ciphers: Option<&str>,
-    curves: Option<&str>,
-    extension_order: Option<&str>,
-) -> wreq::Emulation {
-    let mut emulation = base.clone();
-    crate::prepare::apply_tls_lists(&mut emulation, ciphers, curves, extension_order);
-    emulation
 }
 
 /// Configuration for a [`Client`] that is fixed before the first connection.

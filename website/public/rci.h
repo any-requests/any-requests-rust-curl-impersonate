@@ -152,6 +152,16 @@ void rci_client_free(RciClient *handle);
 /* @since ABI 2 (2026-11-25) */
 char *rci_client_profile(RciClient *handle);
 
+/* Stop a request running on another thread. The call in flight on the handle
+ * reports {"error":"terminated"} and returns; later calls return it at once.
+ * Idempotent; rci_client_reset_terminate clears it. Returns "{}". */
+/* @since ABI 4 (2026-12-03) */
+char *rci_client_terminate(RciClient *handle);
+
+/* Clear the terminate flag so the handle can send requests again. "{}". */
+/* @since ABI 4 (2026-12-03) */
+char *rci_client_reset_terminate(RciClient *handle);
+
 /* ====================================================================== */
 /* Requests                                                                */
 /* ====================================================================== */
@@ -279,7 +289,7 @@ char *rci_websocket_close(RciClient *handle);
  *
  * The response object is the rci_request shape plus
  *   "ok":true|false, "reason":"OK", "elapsed_ms":12,
- *   "download_size":34, "redirect_count":0,
+ *   "download_size":34, "upload_size":0, "header_size":120, "redirect_count":0,
  *   "primary_ip":"1.2.3.4", "primary_port":443
  * Over HTTP/3 it is the rci_http3_get shape (no `version`/`url`/`headers`)
  * with the same extra keys. Failure: {"error":"..."}. */

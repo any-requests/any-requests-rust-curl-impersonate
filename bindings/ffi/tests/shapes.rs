@@ -150,6 +150,8 @@ fn the_compile_time_guard_pins_every_exported_function() {
         "rci_request_with_options",
         "rci_client_cookies",
         "rci_client_options",
+        "rci_client_terminate",
+        "rci_client_reset_terminate",
     ];
     for name in exports {
         assert!(pinned.contains(&name), "build.rs did not pin `{name}`; the guard is incomplete");
@@ -163,7 +165,8 @@ fn the_detailed_response_shape_is_held() {
         "status": 200, "version": "HTTP/2.0", "url": "https://example.com/",
         "headers": [], "body": "ok", "body_is_text": true,
         "ok": true, "reason": "OK", "elapsed_ms": 5, "download_size": 2,
-        "redirect_count": 0, "primary_ip": "127.0.0.1", "primary_port": 443
+        "redirect_count": 0, "primary_ip": "127.0.0.1", "primary_port": 443,
+        "upload_size": 0, "header_size": 100
     });
     let expected = &abi_shapes()["responses"]["rci_request_with_options"];
     for (key, kind) in expected.as_object().expect("a shape") {

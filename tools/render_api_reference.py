@@ -62,6 +62,8 @@ KEY_MEANING = {
     "reason": 'the canonical reason phrase for `status` (`"OK"`, `"Not Found"`, ...); `""` for a code this table does not know.',
     "elapsed_ms": "wall-clock time of the request, in milliseconds.",
     "download_size": "response body size in bytes.",
+    "upload_size": "request body size in bytes (0 for a multipart stream, whose length the transport does not report).",
+    "header_size": "status line plus header fields, in bytes.",
     "redirect_count": "how many redirects the handle had followed when the response arrived.",
     "primary_ip": "the address the request reached; null when the transport does not report it.",
     "primary_port": "the port of `primary_ip`; null when `primary_ip` is null.",
@@ -137,6 +139,7 @@ OPTIONS = [
     ("discard_cookies", "boolean", "false", "record `Set-Cookie` but keep no jar, so a later request carries no cookie."),
     ("retry", "number", "0 (no retry)", "retry transient protocol errors this many times."),
     ("retry_statuses", "array of number", "[]", "also retry these HTTP status codes."),
+    ("base_url", "string", "none", "a base URL a relative request URL is resolved against (`/path` or `path`)."),
     ("ca_pem", "string", "system roots", "extra PEM trust roots, the system roots are kept (curl_cffi `verify=<path>`)."),
     ("akamai", "string", "none", "`settings|window_update|pseudo_order`; expands into `http2_settings`, `http2_window_update` and `http2_pseudo_order`."),
 ]

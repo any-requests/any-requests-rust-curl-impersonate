@@ -38,7 +38,7 @@ ABI has no path for it.
 |---|---|---|
 | 1 | Per-request options | **closed** — `rci_request_with_options` carries `headers`, `body`/`body_hex`, `params`, `json`, `form`, `auth`, `timeout_ms`, `allow_redirects`, `accept_encoding`, `http3`. |
 | 2 | Cookie jar fidelity | **closed** — `rci_client_cookies` returns `name/value/domain/path/secure/http_only/expires`; the store parses Secure, HttpOnly, Domain, Path, Max-Age and Expires. |
-| 3 | Response metadata | **closed** — the options response adds `ok`, `reason`, `elapsed_ms`, `download_size`, `redirect_count`, `primary_ip`, `primary_port`. `upload_size` and `header_size` remain absent (the transport does not report them). |
+| 3 | Response metadata | **closed** — the options response adds `ok`, `reason`, `elapsed_ms`, `download_size`, `upload_size`, `header_size`, `redirect_count`, `primary_ip`, `primary_port`. |
 | 4 | Query params, JSON, form and multipart bodies | **closed** for the wire behaviour (encoded in-process, `+`/`%XX`); `files` builds a multipart form with the handle's preset boundary. |
 | 5 | Default-headers toggle and build knobs | **closed** — `base_headers`, `ciphers`, `curves`, `sigalgs`, `target_name`, `http2_*`, `extension_order`, `grease`, `alps`, `cert_compression`, `session_ticket`, `http3_*`, `quic_*`, `ws_*` and `proxy_credential_no_reuse` are all `options_json` keys; a handle records them via `rci_client_options`; the large `ClientBuilder` fingerprint family (TLS overrides, h2/h3 params, `target_name`) still has no C path. The high-value subset (`http2_settings`, `extension_order`, `sigalgs`, `grease`, `http3_*`) is the next batch. |
 | 6 | Custom `ja3`/`akamai` | **closed** — `ja3`/`akamai` strings are `options_json` keys (expanded into `ciphers`/`curves`/`extension_order` and `http2_*`), and per-request via `rci_request_with_options`. A bad cipher/group name is an error at construction, not at the first handshake. |
@@ -50,21 +50,18 @@ ABI has no path for it.
 
 ## What is genuinely left
 
-Two items are not "missing calls":
+Nothing on curl_cffi's public surface lacks a native path. Three items are
+approximations rather than exact equivalents, and each is the limit of the
+underlying transport, not a missing call:
 
-1. **Per-request *build-only* knobs.** The TLS lists (`ciphers`/`curves`/`extension_order`,
-   plus `ja3`) can be overridden per request, because the transport applies them
-   through a request-level emulation. The connector-level knobs (`base_headers`,
-   `http2_*`, `http3_*`, `target_name`, `ws_*`) are built once; curl_cffi takes
-   them per request too, but doing so here means building a second client. A binding
-   that needs a different fingerprint per request builds two handles, which is
-   what curl_cffi's own pooling does underneath.
-2. **`upload_size` / `header_size` / `Session.terminate`** — the transport reports
-   no upload or header byte count, and `terminate` has no C equivalent because a
-   call owns its connection for the duration of the call. A binding exposes
-   `close`, and a cancelled call is a cancelled thread.
-3. **`base_url=` / `url=`-merging conveniences.** Each binding does these a
-   better way (its own URL builder); the ABI deliberately takes a final URL.
+1. **`upload_size` for a multipart stream.** A `files` body is sent as a
+   stream whose encoded length the transport does not expose, so `upload_size`
+   is 0 there. A plain or JSON/form body reports its real byte count.
+2. **`header_size`** is reconstructed from the decoded header fields rather than
+   read from the wire (the transport does not expose the raw status line).
+3. **`Session.terminate`** stops a request between poll boundaries: the call
+   returns `{"error":"terminated"}` and later calls fail at once, but a
+   TLS record already being written is not torn mid-write.
 
 ## Historical: the gaps before ABI 4
 

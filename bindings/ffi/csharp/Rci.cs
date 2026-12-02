@@ -527,6 +527,9 @@ namespace Rci
         internal static IntPtr rci_websocket_close(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_websocket_close"))(handle);
         internal static IntPtr rci_client_cookies(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_client_cookies"))(handle);
         internal static IntPtr rci_request_with_options(IntPtr handle, IntPtr method, IntPtr url, IntPtr options) => Marshal.GetDelegateForFunctionPointer<FourStringFn>(Function("rci_request_with_options"))(handle, method, url, options);
+        internal static IntPtr rci_client_options(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_client_options"))(handle);
+        internal static IntPtr rci_client_terminate(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_client_terminate"))(handle);
+        internal static IntPtr rci_client_reset_terminate(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_client_reset_terminate"))(handle);
 
         /// <summary>
         /// Allocates a NUL-terminated UTF-8 buffer for the duration of `body` and

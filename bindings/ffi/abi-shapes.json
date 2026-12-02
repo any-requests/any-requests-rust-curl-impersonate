@@ -51,7 +51,9 @@
    "download_size": "number",
    "redirect_count": "number",
    "primary_ip": "string|null",
-   "primary_port": "number|null"
+   "primary_port": "number|null",
+   "upload_size": "number",
+   "header_size": "number"
   },
   "rci_client_cookies": {
    "cookies": "array"

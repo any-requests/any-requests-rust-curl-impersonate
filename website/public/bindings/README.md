@@ -63,7 +63,7 @@ python3 bindings/ffi/python/demo.py chrome150 https://tls.peet.ws/api/all
 `python/demo.py` uses `ctypes`; copy its wrapper into your project rather than
 shelling out. `python/smoke.py` exercises every function and is what CI runs.
 
-## API (ABI version 4, 25 functions)
+## API (ABI version 4, 27 functions)
 
 The complete per-function reference — prototype, ownership, `options_json`
 keys, callback typedefs, and the JSON keys each call returns — is

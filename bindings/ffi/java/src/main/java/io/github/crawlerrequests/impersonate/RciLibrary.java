@@ -100,6 +100,12 @@ public interface RciLibrary extends Library {
     /** The options the handle was built from. */
     Pointer rci_client_options(Pointer handle);
 
+    /** Stop an in-flight request from another thread. */
+    Pointer rci_client_terminate(Pointer handle);
+
+    /** Clear the terminate flag. */
+    Pointer rci_client_reset_terminate(Pointer handle);
+
     // -- errors and memory ----------------------------------------------------
 
     String rci_last_error();

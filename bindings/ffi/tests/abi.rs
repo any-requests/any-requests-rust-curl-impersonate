@@ -265,6 +265,86 @@ fn a_handle_records_the_options_it_was_built_from() {
 }
 
 #[test]
+fn terminate_stops_later_requests_and_reset_clears_it() {
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    assert!(!handle.is_null());
+    let _ = unsafe { take(rci_client_terminate(handle)) };
+    // A request after the flag is set returns at once, without a connection.
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            c"http://127.0.0.1:1/".as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
+    assert_eq!(reply["error"], "terminated");
+    // Reset lets it send again.
+    let _ = unsafe { take(rci_client_reset_terminate(handle)) };
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            c"http://127.0.0.1:1/".as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
+    // A dead port still fails with a connection error, not "terminated".
+    assert!(reply["error"].as_str().is_some_and(|error| error != "terminated"), "{reply}");
+    rci_client_free(handle);
+    // Null handles report an error object.
+    let null = unsafe { take(rci_client_terminate(std::ptr::null_mut())) };
+    assert!(null["error"].as_str().unwrap().contains("null client handle"));
+}
+
+#[test]
+fn a_base_url_resolves_a_relative_request() {
+    let port = local_server();
+    let handle = rci_client_new_with_options(
+        c"chrome150".as_ptr(),
+        cstr(&format!("{{\"base_url\":\"http://127.0.0.1:{port}\"}}")).as_ptr(),
+    );
+    assert!(!handle.is_null());
+    // A relative path resolves against the base and reaches the server.
+    let reply = unsafe { take(rci_request(handle, c"GET".as_ptr(), c"/".as_ptr(), std::ptr::null(), 0)) };
+    assert_eq!(reply["status"], 200, "{reply}");
+    assert_eq!(reply["body"], "hello");
+    // An absolute URL is sent as-is.
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
+    assert_eq!(reply["status"], 200);
+    rci_client_free(handle);
+}
+
+#[test]
+fn request_sizes_are_reported() {
+    let port = local_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let options = serde_json::json!({"body": "abc"}).to_string();
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            cstr(&options).as_ptr(),
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    assert_eq!(reply["upload_size"], 3, "the three bytes of the body");
+    assert!(reply["header_size"].as_u64().unwrap() > 20, "a status line plus headers");
+    rci_client_free(handle);
+}
+
+#[test]
 fn discard_cookies_logs_the_change_but_sends_nothing() {
     let port = local_server();
     let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"discard_cookies\":true}".as_ptr());

@@ -107,7 +107,7 @@ export const en: Messages = {
         ["PHP", "FFI"],
         ["Swift / Dart", "FFI, or depend on Rust directly"],
       ],
-      tail: "25 exported functions cover: listing and querying profiles, creating a client with options (timeouts/proxy/default headers/redirects/insecure), per-request headers, streaming responses, WebSockets, binary-safe responses, HTTP/3, request activity logging, and runtime registration of fingerprints.",
+      tail: "27 exported functions cover: listing and querying profiles, creating a client with options (timeouts/proxy/default headers/redirects/insecure), per-request headers, streaming responses, WebSockets, binary-safe responses, HTTP/3, request activity logging, and runtime registration of fingerprints.",
       fullTable: "The full table is on the {link}.",
       usageLink: "Usage page",
     },
@@ -480,13 +480,13 @@ export const en: Messages = {
     },
     ffi: {
       kicker: "Calling from non-Rust languages",
-      title: "C ABI: 25 functions, enough for a usable wrapper",
+      title: "C ABI: 27 functions, enough for a usable wrapper",
       lede: "{ffi} exports a C ABI shared library any language that calls C can use. Beyond sending requests it lists available profiles, reads metadata, creates a client with options, adds per-request headers, returns a binary-safe body, sends over HTTP/3 and registers fingerprint records at runtime. Every archive on the download page carries rci.h and a ready python/demo.py.",
       comments: {
         python: "# Python: unzip the archive, point RCI_LIB at the shared library in lib/\n",
         others: "# Other languages: include rci.h and link the same library\n",
       },
-      owned: "The complete per-function reference is the archive's {nativeApi}, the summary is in its {readme}, along with the binding caveats (blocking calls, string ownership, error JSON). The archive also ships two ready-made wrappers — {python} (parses rci.h and applies all 25 signatures) and {java} (JNA, buildable with mvn package); per-language hookups and measured results are in the archive's {embedding}.",
+      owned: "The complete per-function reference is the archive's {nativeApi}, the summary is in its {readme}, along with the binding caveats (blocking calls, string ownership, error JSON). The archive also ships two ready-made wrappers — {python} (parses rci.h and applies all 27 signatures) and {java} (JNA, buildable with mvn package); per-language hookups and measured results are in the archive's {embedding}.",
     },
     next: {
       kicker: "Next",

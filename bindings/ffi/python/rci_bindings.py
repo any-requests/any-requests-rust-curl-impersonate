@@ -202,6 +202,8 @@ _BUILTIN_SIGNATURES = {
     ),
     "rci_client_cookies": (ctypes.c_void_p, [ctypes.c_void_p], True),
     "rci_client_options": (ctypes.c_void_p, [ctypes.c_void_p], True),
+    "rci_client_terminate": (ctypes.c_void_p, [ctypes.c_void_p], True),
+    "rci_client_reset_terminate": (ctypes.c_void_p, [ctypes.c_void_p], True),
 }
 
 

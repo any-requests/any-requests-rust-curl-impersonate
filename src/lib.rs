@@ -150,10 +150,10 @@ mod ws;
 
 /// Byte buffers handed to `Message::Binary` and returned by `Message::Binary`.
 pub use bytes::Bytes;
-pub use client::{emulation_with_lists, Client, ClientBuilder};
+pub use client::{Client, ClientBuilder};
 pub use form::FormBoundary;
 pub use policy::CookieProtocol;
-pub use prepare::{apply_tls_lists, Prepared};
+pub use prepare::{apply_overrides, apply_tls_lists, Overrides, Prepared};
 pub use profile::{Profile, ProfileSpec};
 /// A client certificate for mTLS (`ClientBuilder::identity`).
 pub use wreq::tls::trust::Identity;

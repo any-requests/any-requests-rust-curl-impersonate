@@ -574,6 +574,29 @@ fn apply_exclusive(http2: &mut wreq::http2::Http2Options, exclusive: bool) {
 /// Replace an emulation's cipher list, curves and extension order, keeping
 /// everything else. Shared by a record that extends a preset and a client
 /// builder that applies a per-request override.
+/// Apply a [`Overrides`] to an emulation in place.
+///
+/// This is the request-level form of what [`Prepared::prepare`] does when the
+/// client is built: the same HTTP/2, TLS-list and header rules, applied to an
+/// emulation the caller already holds. It lets one request carry a different
+/// connector-level shape (HTTP/2 SETTINGS, base headers, TLS lists) while the
+/// client, its pools and its cookies stay the same.
+pub fn apply_overrides(emulation: &mut wreq::Emulation, overrides: &Overrides) -> Result<(), String> {
+    apply_tls_lists(
+        emulation,
+        overrides.cipher_list.as_deref(),
+        overrides.curves.as_deref(),
+        overrides.extension_order.as_deref(),
+    );
+    // The HTTP/2 knobs reuse the same function the client build uses, so a
+    // request-level SETTINGS list cannot drift from a build-time one.
+    apply_http2(emulation, overrides)?;
+    // `apply_headers` writes the merged list back into the emulation when the
+    // overrides touched it, which is exactly the request-level rule.
+    apply_headers(emulation, overrides)?;
+    Ok(())
+}
+
 pub fn apply_tls_lists(emulation: &mut wreq::Emulation, ciphers: Option<&str>, curves: Option<&str>, extension_order: Option<&str>) {
     let Some(tls) = emulation.tls_options.as_mut() else { return };
     if let Some(list) = ciphers {

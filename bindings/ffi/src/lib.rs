@@ -71,6 +71,11 @@ pub struct RciClient {
     /// TLS-list override can rebuild the client with everything else intact.
     profile: String,
     options: Mutex<Options>,
+    /// Set by [`rci_client_terminate`]; a running request selects on it and
+    /// reports `{"error":"terminated"}` instead of finishing.
+    terminated: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Wakes a running request when `terminated` is set.
+    terminate_notify: std::sync::Arc<tokio::sync::Notify>,
 }
 
 /// The error returned when a WebSocket call runs on a handle with no socket.
@@ -317,6 +322,10 @@ struct Options {
     /// Record `Set-Cookie` but keep no jar (curl_cffi's `discard_cookies`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     discard_cookies: Option<bool>,
+    /// A base URL: a relative request URL (`/path`, `path`) is resolved
+    /// against it before the request is sent (curl_cffi's `base_url=`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_url: Option<String>,
 }
 
 /// Build a handle from a profile name and parsed options.
@@ -554,6 +563,8 @@ fn build_handle(name: &str, mut options: Options) -> Result<Box<RciClient>, Stri
     // runtime spawns one worker per core per handle, which made ten handles
     // cost 320 threads.
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a tokio runtime builds");
+    let terminated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let terminate_notify = std::sync::Arc::new(tokio::sync::Notify::new());
     Ok(Box::new(RciClient {
         client,
         runtime,
@@ -562,6 +573,8 @@ fn build_handle(name: &str, mut options: Options) -> Result<Box<RciClient>, Stri
         socket: Mutex::new(None),
         profile: name.to_string(),
         options: Mutex::new(options),
+        terminated,
+        terminate_notify,
     }))
 }
 
@@ -872,7 +885,7 @@ pub extern "C" fn rci_request_stream(
         // SAFETY: the handle is valid for the duration of the call by contract.
         let handle = unsafe { &*handle };
         let method = Method::from_bytes(unsafe { opt_str(method) }?.as_bytes()).map_err(|error| error.to_string())?;
-        let url = unsafe { opt_str(url) }?;
+        let url = resolve_request_url(handle, unsafe { opt_str(url) }?);
         let extra_headers: Vec<(String, String)> = match headers_json {
             pointer if pointer.is_null() => Vec::new(),
             pointer => {
@@ -905,7 +918,11 @@ pub extern "C" fn rci_request_stream(
                 if !payload.is_empty() {
                     request = request.body(payload);
                 }
-                let response = request.send().await.map_err(|error| error.to_string())?;
+                let response = match terminate_guard(handle, request.send()).await {
+                    Ok(response) => response.map_err(|error| error.to_string())?,
+                    Err(terminated) => return Err(terminated),
+                };
+
                 let status = response.status().as_u16();
                 let version = version_name(response.version());
                 let final_url = response.uri().to_string();
@@ -943,6 +960,84 @@ pub extern "C" fn rci_request_stream(
     into_c_string(text)
 }
 
+/// Resolve `url` against the handle's `base_url` when it is relative.
+///
+/// A URL with a scheme is sent as-is. `/path` keeps the base's scheme, host and
+/// port; `path` (no leading slash) is joined onto the base's directory, the
+/// way `urljoin` does.
+fn resolve_request_url(handle: &RciClient, url: &str) -> String {
+    let base = match handle.options.lock() {
+        Ok(options) => options.base_url.clone(),
+        Err(poisoned) => poisoned.into_inner().base_url.clone(),
+    };
+    let Some(base) = base else { return url.to_string() };
+    if url.contains("://") || url.starts_with("//") {
+        return url.to_string();
+    }
+    let base = base.trim_end_matches('/');
+    if url.starts_with('/') {
+        return format!("{base}{url}");
+    }
+    // A relative path joins onto the base's directory, of which `base` with
+    // one trailing slash added is the whole of it.
+    format!("{base}/{url}")
+}
+
+/// Run a request future, but stop it when the handle is terminated.
+///
+/// `rci_client_terminate` is meant to be called from another thread while a
+/// request is in flight: it sets the flag and wakes this future. A handle that
+/// was terminated before the call returns `Err("terminated")` at once.
+async fn terminate_guard<F>(handle: &RciClient, future: F) -> Result<F::Output, String>
+where
+    F: std::future::Future,
+{
+    if handle.terminated.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("terminated".to_string());
+    }
+    // `select!` is biased so a flag already set wins even if the response is
+    // ready. A second wake is harmless, so `Notify` is used as a latch.
+    let notified = handle.terminate_notify.notified();
+    tokio::pin!(notified);
+    tokio::select! {
+        biased;
+        _ = &mut notified => Err("terminated".to_string()),
+        output = future => Ok(output),
+    }
+}
+
+/// Stop a request that is running on another thread, and any it starts after.
+///
+/// ABI 4, added 2026-12-03.
+/// curl_cffi's `Session.terminate`: the call in flight on the handle reports
+/// `{"error":"terminated"}` and returns, and later calls return that at once.
+/// Idempotent; `rci_client_reset_terminate` clears it.
+#[no_mangle]
+pub extern "C" fn rci_client_terminate(handle: *mut RciClient) -> *mut c_char {
+    if handle.is_null() {
+        return into_c_string(json_error("null client handle"));
+    }
+    // SAFETY: the handle is valid for the duration of the call by contract.
+    let handle = unsafe { &*handle };
+    handle.terminated.store(true, std::sync::atomic::Ordering::SeqCst);
+    handle.terminate_notify.notify_waiters();
+    into_c_string("{}".to_string())
+}
+
+/// Clear the terminate flag so the handle can send requests again.
+///
+/// ABI 4, added 2026-12-03.
+#[no_mangle]
+pub extern "C" fn rci_client_reset_terminate(handle: *mut RciClient) -> *mut c_char {
+    if handle.is_null() {
+        return into_c_string(json_error("null client handle"));
+    }
+    // SAFETY: the handle is valid for the duration of the call by contract.
+    let handle = unsafe { &*handle };
+    handle.terminated.store(false, std::sync::atomic::Ordering::SeqCst);
+    into_c_string("{}".to_string())
+}
+
 /// The object [`rci_request`] returns from a finished response. Split out so
 /// the shape test can call the shipped code without a socket.
 pub fn response_json(status: u16, version: Version, final_url: &str, headers: &[(String, String)], bytes: &[u8]) -> String {
@@ -975,7 +1070,7 @@ fn request_core(
     let handle = unsafe { &*handle };
     guarded(std::panic::AssertUnwindSafe(|| {
         let method = unsafe { opt_str(method) }?;
-        let url = unsafe { opt_str(url) }?;
+        let url = resolve_request_url(handle, unsafe { opt_str(url) }?);
         let payload = payload?;
         let method = Method::from_bytes(method.as_bytes()).map_err(|error| error.to_string())?;
         off_runtime(move || {
@@ -990,7 +1085,11 @@ fn request_core(
                 if !payload.is_empty() {
                     request = request.body(payload);
                 }
-                let response = request.send().await.map_err(|error| error.to_string())?;
+                let response = match terminate_guard(handle, request.send()).await {
+                    Ok(response) => response.map_err(|error| error.to_string())?,
+                    Err(terminated) => return Err(terminated),
+                };
+
                 let status = response.status().as_u16();
                 let version = response.version();
                 let final_url = response.uri().to_string();
@@ -1078,7 +1177,7 @@ pub extern "C" fn rci_websocket_open(handle: *mut RciClient, url: *const c_char,
         }
         // SAFETY: the handle is valid for the duration of the call by contract.
         let handle = unsafe { &*handle };
-        let url = unsafe { opt_str(url) }?;
+        let url = resolve_request_url(handle, unsafe { opt_str(url) }?);
         let headers: Vec<(String, String)> = match headers_json {
             pointer if pointer.is_null() => Vec::new(),
             pointer => {
@@ -1284,6 +1383,43 @@ struct RequestOptions {
     /// order on top of the handle).
     #[serde(default)]
     ja3: Option<String>,
+    // -- connector-level knobs, per request (curl_cffi's extra_fp per call) --
+    #[serde(default)]
+    base_headers: Option<bool>,
+    #[serde(default)]
+    header_order: Option<String>,
+    #[serde(default)]
+    http2_settings: Option<String>,
+    #[serde(default)]
+    http2_window_update: Option<u32>,
+    #[serde(default)]
+    http2_initial_window_size: Option<u32>,
+    #[serde(default)]
+    http2_streams: Option<u32>,
+    #[serde(default)]
+    http2_no_priority: Option<bool>,
+    #[serde(default)]
+    http2_pseudo_order: Option<String>,
+    #[serde(default)]
+    grease: Option<bool>,
+    #[serde(default)]
+    alps: Option<bool>,
+    #[serde(default)]
+    new_alps_codepoint: Option<bool>,
+    #[serde(default)]
+    cert_compression: Option<String>,
+    #[serde(default)]
+    session_ticket: Option<bool>,
+    #[serde(default)]
+    signed_cert_timestamps: Option<bool>,
+    #[serde(default)]
+    status_request: Option<bool>,
+    #[serde(default)]
+    record_size_limit: Option<u16>,
+    /// A per-request proxy (`socks5://...`, `http://...`), leaving the handle's
+    /// own selection alone.
+    #[serde(default)]
+    proxy: Option<String>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -1326,6 +1462,79 @@ fn multipart_form(handle: &RciClient, files: &[MultipartField]) -> Result<rust_c
         }
     }
     Ok(form)
+}
+
+/// The JA3 a request names, expanded once so the TLS lists and the version
+/// bounds are read from one place.
+fn uri_ja3(spec: Option<&str>) -> Result<Option<fingerprint::Ja3>, String> {
+    spec.map(fingerprint::ja3::ja3).transpose()
+}
+
+/// The connector-level overrides a request names, as the build path's
+/// [`rust_curl_impersonate::Overrides`]. Only keys the request set are filled, so
+/// an untouched request leaves the handle's emulation alone.
+fn request_overrides(options: &RequestOptions, ja3: Option<fingerprint::Ja3>) -> Result<rust_curl_impersonate::Overrides, String> {
+    let mut overrides = rust_curl_impersonate::Overrides {
+        // Headers travel on the request itself (`request.header`), so the
+        // override set carries only the connector-level shape.
+        headers: Vec::new(),
+        base_headers: options.base_headers,
+        header_order: options.header_order.clone(),
+        http2_initial_window_size: options.http2_initial_window_size,
+        http2_settings: options.http2_settings.clone(),
+        http2_window_update: options.http2_window_update,
+        http2_streams: options.http2_streams,
+        http2_no_priority: options.http2_no_priority,
+        http2_pseudo_order: options.http2_pseudo_order.clone(),
+        grease: options.grease,
+        enable_alps: options.alps,
+        new_alps_codepoint: options.new_alps_codepoint,
+        cert_compression: options.cert_compression.clone(),
+        session_ticket: options.session_ticket,
+        signed_cert_timestamps: options.signed_cert_timestamps,
+        status_request: options.status_request,
+        record_size_limit: options.record_size_limit,
+        proxy_url: options.proxy.clone(),
+        cipher_list: options.ciphers.clone(),
+        curves: options.curves.clone(),
+        extension_order: options.extension_order.clone(),
+        ..Default::default()
+    };
+    // A JA3 fills the three lists and the version bounds when the request did
+    // not name them itself.
+    if let Some(parsed) = ja3 {
+        let mut tls = fingerprint::TlsFingerprint::default();
+        fingerprint::ja3::apply_ja3(&mut tls, &parsed);
+        overrides.cipher_list.get_or_insert_with(|| tls.ciphers.unwrap_or_default());
+        overrides.curves.get_or_insert_with(|| tls.curves.unwrap_or_default());
+        overrides.extension_order.get_or_insert_with(|| tls.extension_order.unwrap_or_default());
+    }
+    Ok(overrides)
+}
+
+/// Whether the overrides change anything; an untouched request reuses the
+/// handle's emulation as-is.
+fn overrides_is_empty(overrides: &rust_curl_impersonate::Overrides) -> bool {
+    overrides.base_headers.is_none()
+        && overrides.header_order.is_none()
+        && overrides.http2_initial_window_size.is_none()
+        && overrides.http2_settings.is_none()
+        && overrides.http2_window_update.is_none()
+        && overrides.http2_streams.is_none()
+        && overrides.http2_no_priority.is_none()
+        && overrides.http2_pseudo_order.is_none()
+        && overrides.grease.is_none()
+        && overrides.enable_alps.is_none()
+        && overrides.new_alps_codepoint.is_none()
+        && overrides.cert_compression.is_none()
+        && overrides.session_ticket.is_none()
+        && overrides.signed_cert_timestamps.is_none()
+        && overrides.status_request.is_none()
+        && overrides.record_size_limit.is_none()
+        && overrides.proxy_url.is_none()
+        && overrides.cipher_list.is_none()
+        && overrides.curves.is_none()
+        && overrides.extension_order.is_none()
 }
 
 /// The body a [`RequestOptions`] describes, as bytes plus the content type
@@ -1432,6 +1641,8 @@ pub fn detailed_response_json(
     elapsed_ms: u64,
     redirect_count: usize,
     remote: Option<std::net::SocketAddr>,
+    upload_size: usize,
+    header_size: usize,
 ) -> String {
     let mut object = serde_json::json!({
         "status": status,
@@ -1442,6 +1653,8 @@ pub fn detailed_response_json(
         "reason": status_reason(status),
         "elapsed_ms": elapsed_ms,
         "download_size": bytes.len(),
+        "upload_size": upload_size,
+        "header_size": header_size,
         "redirect_count": redirect_count,
         "primary_ip": remote.map(|addr| addr.ip().to_string()),
         "primary_port": remote.map(|addr| addr.port()),
@@ -1452,6 +1665,21 @@ pub fn detailed_response_json(
         }
     }
     object.to_string()
+}
+
+/// The bytes an HTTP/1.x status line plus its header fields take, as curl's
+/// `header_size` reports it (status line, `\r\n`, each `name: value\r\n`).
+///
+/// `Response` exposes the header map but not the exact wire bytes, so the
+/// length is reconstructed from the fields. An HTTP/2 response has no status
+/// line; curl reports the decoded size there too, which is what this is.
+fn header_bytes(headers: &rust_curl_impersonate::header::HeaderMap) -> usize {
+    headers.iter().map(|(name, value)| name.as_str().len() + 2 + value.as_bytes().len() + 2).sum()
+}
+
+/// The reason phrase curl writes after the status code in the header size.
+fn status_line_reason(status: u16) -> &'static str {
+    status_reason(status)
 }
 
 /// The canonical reason phrase for `status`, or "" for an unknown code.
@@ -1524,7 +1752,7 @@ pub extern "C" fn rci_request_with_options(
         // SAFETY: the handle is valid for the duration of the call by contract.
         let handle = unsafe { &*handle };
         let method = Method::from_bytes(unsafe { opt_str(method) }?.as_bytes()).map_err(|error| error.to_string())?;
-        let mut url = unsafe { opt_str(url) }?.to_string();
+        let mut url = resolve_request_url(handle, unsafe { opt_str(url) }?);
         let options = match options_json {
             pointer if pointer.is_null() => RequestOptions::default(),
             pointer => parse_request_options(unsafe { opt_str(pointer) }?)?,
@@ -1594,24 +1822,14 @@ pub extern "C" fn rci_request_with_options(
                     return Ok(object.to_string());
                 }
 
-                // A per-request TLS list is a different emulation on the same
-                // client: the request keeps the handle's pools and cookies. A
-                // JA3 string is expanded into the three lists it stands for.
+                // A per-request connector-level shape is a different emulation
+                // on the same client: the request keeps the handle's pools and
+                // cookies. The overrides are the same ones the client build
+                // uses, so a request-level SETTINGS list cannot drift.
                 let mut request = handle.client.request(method, request_url);
-                let ja3 = match options.ja3.as_deref() {
-                    Some(spec) => {
-                        let parsed = fingerprint::ja3::ja3(spec)?;
-                        let mut tls = fingerprint::TlsFingerprint::default();
-                        fingerprint::ja3::apply_ja3(&mut tls, &parsed);
-                        Some(tls)
-                    }
-                    None => None,
-                };
-                let ciphers = options.ciphers.as_deref().or(ja3.as_ref().and_then(|tls| tls.ciphers.as_deref()));
-                let curves = options.curves.as_deref().or(ja3.as_ref().and_then(|tls| tls.curves.as_deref()));
-                let extension_order = options.extension_order.as_deref().or(ja3.as_ref().and_then(|tls| tls.extension_order.as_deref()));
-                if ciphers.is_some() || curves.is_some() || extension_order.is_some() {
-                    request = request.emulation(handle.client.request_emulation(ciphers, curves, extension_order));
+                let overrides = request_overrides(&options, uri_ja3(options.ja3.as_deref())?)?;
+                if !overrides_is_empty(&overrides) {
+                    request = request.emulation(handle.client.request_emulation_over(&overrides)?);
                 }
                 // The per-request redirect policy: `max_redirects` wins over
                 // the boolean when both are set.
@@ -1641,23 +1859,38 @@ pub extern "C" fn rci_request_with_options(
                 if let Some(encoding) = &options.accept_encoding {
                     request = request.header(rust_curl_impersonate::header::ACCEPT_ENCODING, encoding);
                 }
-                if let Some(form) = form {
+                let sent_bytes = if let Some(form) = form {
+                    // A multipart body's size is its encoded stream; the
+                    // transport reports no count, so the files' own length is
+                    // not measured here and `upload_size` stays the form's
+                    // declared body length, 0 for a stream.
                     request = request.multipart(form);
-                } else if !body.is_empty() {
+                    0
+                } else {
+                    let length = body.len();
                     request = request.body(body);
-                }
+                    length
+                };
                 if let Some(ms) = options.timeout_ms {
                     request = request.timeout(Duration::from_millis(ms));
                 }
                 let started = std::time::Instant::now();
-                let response = request.send().await.map_err(|error| error.to_string())?;
+                let response = match terminate_guard(handle, request.send()).await {
+                    Ok(response) => response.map_err(|error| error.to_string())?,
+                    Err(terminated) => return Err(terminated),
+                };
+
                 let status = response.status().as_u16();
                 let version = response.version();
                 let final_url = response.uri().to_string();
                 let headers = collect_headers(response.headers());
                 let remote = response.remote_addr();
-                let bytes = response.bytes().await.map_err(|error| error.to_string())?;
                 *handle.last_headers.lock().expect("last headers") = headers.clone();
+                // The request's byte count is known before the body is read;
+                // the status line plus the headers give the header size.
+                let upload_size = sent_bytes;
+                let header_size = 2 + status_line_reason(status).len() + 2 + header_bytes(response.headers()) + 2;
+                let bytes = response.bytes().await.map_err(|error| error.to_string())?;
                 Ok(detailed_response_json(
                     status,
                     version,
@@ -1667,6 +1900,8 @@ pub extern "C" fn rci_request_with_options(
                     started.elapsed().as_millis() as u64,
                     handle.client.redirect_history().len(),
                     remote,
+                    upload_size,
+                    header_size,
                 ))
             })
         })

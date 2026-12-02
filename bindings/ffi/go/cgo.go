@@ -43,6 +43,14 @@ extern char *rci_http3_get(const char * profile, const char * addr, const char *
 extern char *rci_client_last_headers(RciClient * handle);
 extern char *rci_client_activity(RciClient * handle);
 extern char *rci_client_cookies(RciClient * handle);
+extern char *rci_client_options(RciClient * handle);
+extern char *rci_client_terminate(RciClient * handle);
+extern char *rci_client_reset_terminate(RciClient * handle);
+extern char *rci_request_stream(RciClient * handle, const char * method, const char * url, const char * headers_json, const char * body, void * head, void * chunk, void * userdata);
+extern char * rci_websocket_open(RciClient * handle, const char * url, const char * headers_json);
+extern char * rci_websocket_send(RciClient * handle, void * payload, size_t length, int binary);
+extern char * rci_websocket_recv(RciClient * handle);
+extern char * rci_websocket_close(RciClient * handle);
 extern char *rci_request_with_options(RciClient * handle, const char * method, const char * url, const char * options_json);
 extern const char *rci_last_error(void);
 extern char *rci_load_fingerprints(const char * json);

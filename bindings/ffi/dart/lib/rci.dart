@@ -329,6 +329,12 @@ class RciLibrary {
       dynamicLibrary.lookupFunction<Pointer Function(IntPtr, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>),
           Pointer Function(IntPtr, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>)>(
           'rci_request_with_options');
+  late final Pointer Function(Pointer) _clientOptions =
+      dynamicLibrary.lookupFunction<Pointer Function(IntPtr), Pointer Function(IntPtr)>('rci_client_options');
+  late final Pointer Function(Pointer) _terminate =
+      dynamicLibrary.lookupFunction<Pointer Function(IntPtr), Pointer Function(IntPtr)>('rci_client_terminate');
+  late final Pointer Function(Pointer) _resetTerminate =
+      dynamicLibrary.lookupFunction<Pointer Function(IntPtr), Pointer Function(IntPtr)>('rci_client_reset_terminate');
   late final Pointer Function(Pointer) _cookies =
       dynamicLibrary.lookupFunction<Pointer Function(IntPtr), Pointer Function(IntPtr)>(
           'rci_client_cookies');

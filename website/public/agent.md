@@ -84,7 +84,7 @@ network that blocks raw.githubusercontent.com or github.com still works.
 | The plugin manifest | `https://crawler-requests.github.io/rust-curl-impersonate/skills/rust-curl-impersonate-native/.claude-plugin/plugin.json` |
 | The procedure (5 steps, decisions, hard rules) | `https://crawler-requests.github.io/rust-curl-impersonate/skills/rust-curl-impersonate-native/SKILL.md` |
 | The native API reference: every function, prototype, ownership, options, JSON keys | `https://crawler-requests.github.io/rust-curl-impersonate/docs/native-api.md` |
-| The C ABI contract: 25 functions, JSON shapes, ownership | `https://crawler-requests.github.io/rust-curl-impersonate/skills/rust-curl-impersonate-native/references/api.md` |
+| The C ABI contract: 27 functions, JSON shapes, ownership | `https://crawler-requests.github.io/rust-curl-impersonate/skills/rust-curl-impersonate-native/references/api.md` |
 | Symptom → cause | `https://crawler-requests.github.io/rust-curl-impersonate/skills/rust-curl-impersonate-native/references/troubleshooting.md` |
 | Per-language notes (python, java, go, node, php, csharp, swift, android, c, rust) | `https://crawler-requests.github.io/rust-curl-impersonate/skills/rust-curl-impersonate-native/references/languages/<language>.md` |
 | Authoritative C header | `https://crawler-requests.github.io/rust-curl-impersonate/rci.h` |
