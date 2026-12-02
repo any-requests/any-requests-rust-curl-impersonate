@@ -215,6 +215,25 @@ fn request_options_set_the_query_body_and_auth() {
 }
 
 #[test]
+fn request_options_cap_redirects_and_force_http11() {
+    let port = local_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // `/go` redirects once to a dead port; with a cap of 1 the redirect is
+    // attempted and its failure is reported as an error object.
+    let url = format!("http://127.0.0.1:{port}/go");
+    let capped = serde_json::json!({"max_redirects": 1, "timeout_ms": 3000}).to_string();
+    let reply = unsafe { take(rci_request_with_options(handle, c"GET".as_ptr(), cstr(&url).as_ptr(), cstr(&capped).as_ptr())) };
+    assert!(reply["error"].is_string(), "a capped redirect to a dead port fails: {reply}");
+
+    // `http1_only` forces HTTP/1.1 against a plain HTTP/1.1 server.
+    let plain = serde_json::json!({"http1_only": true}).to_string();
+    let reply = unsafe { take(rci_request_with_options(handle, c"GET".as_ptr(), cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(), cstr(&plain).as_ptr())) };
+    assert_eq!(reply["status"], 200, "{reply}");
+    assert_eq!(reply["version"], "HTTP/1.1");
+    rci_client_free(handle);
+}
+
+#[test]
 fn request_options_reject_unknown_keys_and_http3_with_a_body() {
     let handle = rci_client_new(c"chrome150".as_ptr());
     let url = cstr("http://127.0.0.1:1/x");
