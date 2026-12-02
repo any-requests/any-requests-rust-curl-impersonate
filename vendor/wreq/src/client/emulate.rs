@@ -28,7 +28,8 @@ pub struct EmulationBuilder {
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct Emulation {
-    pub(crate) group: Group,
+    /// Grouping/pool identity this emulation belongs to.
+    pub group: Group,
 
     /// Default headers applied to outgoing requests.
     pub headers: HeaderMap,

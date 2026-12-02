@@ -124,6 +124,10 @@ RciClient *rci_client_new(const char *profile);
  *     "ws_cert_compression": "...",
  *     "proxy_credential_no_reuse": true,
  *
+ *     "retry": 2,                  retry transient protocol errors this many times,
+ *     "retry_statuses": [429,503], also retry these status codes,
+ *     "ca_pem": "<PEM>",           extra trust roots (curl_cffi verify=<path>),
+ *
  *     // raw fingerprint strings (curl_cffi's ja3= / akamai=):
  *     "ja3": "771,4865-4866-...,0-23-...,29-23,0",
  *     "akamai": "1:65536;2:0;4:6291456|15663105|m,a,s,p"

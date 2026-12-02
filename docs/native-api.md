@@ -118,6 +118,9 @@ Pass NULL, `{}`, empty or blank text for all defaults.
 | `ws_cert_compression` | string | preset's | WebSocket certificate compression. |
 | `proxy_credential_no_reuse` | boolean | false | do not resume a TLS session across proxy credentials. |
 | `ja3` | string | none | `version,ciphers,extensions,groups,point_formats`; expands into `ciphers`, `curves`, `extension_order` and the version bounds. |
+| `retry` | number | 0 (no retry) | retry transient protocol errors this many times. |
+| `retry_statuses` | array of number | [] | also retry these HTTP status codes. |
+| `ca_pem` | string | system roots | extra PEM trust roots, the system roots are kept (curl_cffi `verify=<path>`). |
 | `akamai` | string | none | `settings|window_update|pseudo_order`; expands into `http2_settings`, `http2_window_update` and `http2_pseudo_order`. |
 
 ## Callback types
@@ -303,6 +306,9 @@ rejected with an error. Every key is optional:
 "ws_header_order": "...", "ws_disable_ticket": true,
 "ws_cert_compression": "...",
 "proxy_credential_no_reuse": true,
+"retry": 2,                  retry transient protocol errors this many times,
+"retry_statuses": [429,503], also retry these status codes,
+"ca_pem": "<PEM>",           extra trust roots (curl_cffi verify=<path>),
 // raw fingerprint strings (curl_cffi's ja3= / akamai=):
 "ja3": "771,4865-4866-...,0-23-...,29-23,0",
 "akamai": "1:65536;2:0;4:6291456|15663105|m,a,s,p"

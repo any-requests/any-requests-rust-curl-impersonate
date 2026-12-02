@@ -85,6 +85,8 @@ impl Client {
             insecure: false,
             interface: None,
             identity: None,
+            retry_policy: None,
+            cert_store: None,
         }
     }
 
@@ -99,26 +101,16 @@ impl Client {
     pub fn request_emulation(&self, ciphers: Option<&str>, curves: Option<&str>, extension_order: Option<&str>) -> wreq::Emulation {
         let mut emulation = self.emulation().clone();
         crate::prepare::apply_tls_lists(&mut emulation, ciphers, curves, extension_order);
-        // `Client::emulation()` carries the group this client was built with,
-        // and `RequestBuilder::emulation` reuses it; a fresh Group would make
-        // the request look for a pool that does not exist.
         emulation
     }
 
-    /// Every option a request-level emulation must carry to reuse this
-    /// client's connector: the emulation plus its HTTP/1.1 and HTTP/2 settings.
-    pub fn request_emulation_triplet(
-        &self,
-        ciphers: Option<&str>,
-        curves: Option<&str>,
-        extension_order: Option<&str>,
-    ) -> (
-        wreq::Emulation,
-        Option<wreq::http1::Http1Options>,
-        Option<wreq::http2::Http2Options>,
-    ) {
-        let emulation = self.request_emulation(ciphers, curves, extension_order);
-        (emulation, None, None)
+    /// The same emulation, but with its group replaced by this client's, so a
+    /// The per-request TLS-list emulation, carrying the client's `Group` so a
+    /// request built from it hashes into a pool key the connector knows.
+    pub fn request_emulation_grouped(&self, ciphers: Option<&str>, curves: Option<&str>, extension_order: Option<&str>) -> wreq::Emulation {
+        let mut emulation = self.request_emulation(ciphers, curves, extension_order);
+        emulation.group = self.emulation().group.clone();
+        emulation
     }
 
     /// Whether certificate and hostname checks are on.
@@ -371,6 +363,10 @@ pub struct ClientBuilder {
     insecure: bool,
     interface: Option<String>,
     identity: Option<wreq::tls::trust::Identity>,
+    /// A retry policy for transient protocol errors, if the caller set one.
+    retry_policy: Option<wreq::retry::Policy>,
+    /// A replacement certificate store, if the caller set one.
+    cert_store: Option<wreq::tls::trust::CertStore>,
 }
 
 impl ClientBuilder {
@@ -688,6 +684,18 @@ impl ClientBuilder {
         self
     }
 
+    /// A retry policy for transient protocol errors.
+    pub fn retry(mut self, policy: wreq::retry::Policy) -> Self {
+        self.retry_policy = Some(policy);
+        self
+    }
+
+    /// A replacement certificate store (extra roots or a custom bundle).
+    pub fn tls_cert_store(mut self, store: wreq::tls::trust::CertStore) -> Self {
+        self.cert_store = Some(store);
+        self
+    }
+
     pub fn pool_max_idle_per_host(mut self, max: usize) -> Self {
         self.pool_max_idle_per_host = Some(max);
         self
@@ -739,6 +747,12 @@ impl ClientBuilder {
         }
         if let Some(identity) = self.identity {
             builder = builder.tls_identity(identity);
+        }
+        if let Some(policy) = self.retry_policy {
+            builder = builder.retry(policy);
+        }
+        if let Some(store) = self.cert_store {
+            builder = builder.tls_cert_store(store);
         }
         if let Some(proxy) = self.proxy {
             builder = builder.proxy(proxy);

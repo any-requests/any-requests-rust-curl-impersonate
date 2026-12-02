@@ -43,6 +43,10 @@ ABI has no path for it.
 | 6 | Custom `ja3`/`akamai` | **closed** — `ja3`/`akamai` strings are `options_json` keys (expanded into `ciphers`/`curves`/`extension_order` and `http2_*`), and per-request via `rci_request_with_options`. A bad cipher/group name is an error at construction, not at the first handshake. |
 | 7 | `ok`/`reason` | **closed** — both are in the options response. |
 
+| 8 | `retry=` | **closed** — `retry` (times) and `retry_statuses` are options (protocol-level retry plus the listed status codes). |
+| 9 | `verify=<CA path>` / `REQUESTS_CA_BUNDLE` | **closed** — `ca_pem` adds PEM roots on top of the system store. |
+| 10 | `discard_cookies` | **not exposed** — the handle's cookie jar is what `rci_client_cookies` reports; discarding is a host-side filter over that list, and the transport keeps one jar per handle. |
+
 ## Pending gaps
 
 Ordered by how many kinds of binding depend on them, not by effort.

@@ -303,6 +303,17 @@ struct Options {
     /// `http2_settings`, `http2_window_update` and `http2_pseudo_order`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     akamai: Option<String>,
+    /// Retry transient protocol errors this many times (curl_cffi's `retry=`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry: Option<u32>,
+    /// Treat these status codes as retryable. With `retry` set and
+    /// `retry_statuses` empty, only protocol errors are retried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_statuses: Option<Vec<u16>>,
+    /// Extra PEM trust roots for this client (curl_cffi's `verify=<path>` /
+    /// `REQUESTS_CA_BUNDLE`); the system roots are kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ca_pem: Option<String>,
 }
 
 /// Build a handle from a profile name and parsed options.
@@ -505,6 +516,25 @@ fn build_handle(name: &str, mut options: Options) -> Result<Box<RciClient>, Stri
     }
     if let Some(enabled) = options.proxy_credential_no_reuse {
         builder = builder.proxy_credential_no_reuse(enabled);
+    }
+    if let Some(times) = options.retry {
+        let mut policy = rust_curl_impersonate::RetryPolicy::default().max_retries_per_request(times);
+        if let Some(statuses) = options.retry_statuses.as_deref().filter(|statuses| !statuses.is_empty()) {
+            let wanted: Vec<u16> = statuses.to_vec();
+            policy = policy.classify_fn(move |call| {
+                if call.status().is_some_and(|status| wanted.contains(&status.as_u16())) {
+                    call.retryable()
+                } else {
+                    call.success()
+                }
+            });
+        }
+        builder = builder.retry(policy);
+    }
+    if let Some(pem) = options.ca_pem.as_deref() {
+        let store = rust_curl_impersonate::CertStore::builder().set_default_paths().add_stack_pem_certs(pem);
+        let store = store.build().map_err(|error| format!("ca_pem: {error}"))?;
+        builder = builder.tls_cert_store(store);
     }
     if let Some(encoded) = options.pkcs12_base64.as_deref() {
         let bytes = decode_base64(encoded)?;
@@ -1575,7 +1605,7 @@ pub extern "C" fn rci_request_with_options(
                 let curves = options.curves.as_deref().or(ja3.as_ref().and_then(|tls| tls.curves.as_deref()));
                 let extension_order = options.extension_order.as_deref().or(ja3.as_ref().and_then(|tls| tls.extension_order.as_deref()));
                 if ciphers.is_some() || curves.is_some() || extension_order.is_some() {
-                    request = request.emulation(handle.client.request_emulation(ciphers, curves, extension_order));
+                    request = request.emulation(handle.client.request_emulation_grouped(ciphers, curves, extension_order));
                 }
                 // The per-request redirect policy: `max_redirects` wins over
                 // the boolean when both are set.

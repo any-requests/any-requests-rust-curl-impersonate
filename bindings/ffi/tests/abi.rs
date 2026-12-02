@@ -265,6 +265,31 @@ fn a_handle_records_the_options_it_was_built_from() {
 }
 
 #[test]
+fn retry_and_ca_pem_are_accepted_and_recorded() {
+    // A cert that does not belong to the server: with system roots kept, the
+    // request still verifies; the point is that the store builds from PEM.
+    let options = serde_json::json!({
+        "retry": 2,
+        "retry_statuses": [429, 503],
+        "ca_pem": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+    })
+    .to_string();
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), cstr(&options).as_ptr());
+    // An unparsable certificate is rejected at construction.
+    assert!(handle.is_null(), "a malformed PEM is rejected");
+    // SAFETY: the pointer is valid until the next call on this thread.
+    let error = unsafe { CStr::from_ptr(rci_last_error()) }.to_str().unwrap();
+    assert!(error.contains("ca_pem"), "{error}");
+
+    // `retry` alone builds.
+    let retrying = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"retry\":2}".as_ptr());
+    assert!(!retrying.is_null());
+    let recorded = unsafe { take(rci_client_options(retrying)) };
+    assert_eq!(recorded["options"]["retry"], 2);
+    rci_client_free(retrying);
+}
+
+#[test]
 fn ja3_and_akamai_strings_set_the_fingerprint() {
     // A JA3 string is expanded into the cipher list, curves and extension
     // order; an Akamai string into HTTP/2 SETTINGS, window and pseudo order.

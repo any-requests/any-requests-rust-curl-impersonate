@@ -165,6 +165,10 @@ pub use wreq::{header, redirect, Emulation, Method, Proxy, StatusCode, Version};
 // or builds a request needs these to write its own signatures.
 pub use wreq::multipart::{Form as MultipartForm, Part as MultipartPart};
 pub use wreq::{Request, RequestBuilder, Response};
+// A wrapper that tunes a client without a direct `wreq` dependency needs the
+// retry policy and the trust store.
+pub use wreq::retry::Policy as RetryPolicy;
+pub use wreq::tls::trust::{CertStore, CertStoreBuilder};
 pub use ws::{WebSocketUpgrade, WsError, WsFrame};
 
 /// Error returned by the client or the transport.
