@@ -408,6 +408,10 @@ class Client:
         Client("chrome150", timeout_ms=10_000,
                headers=[("accept-language", "zh-CN")],
                follow_safe=True, proxy="socks5://127.0.0.1:1080")
+
+    Any key `rci_client_new_with_options` accepts works here, including the
+    fingerprint knobs (`ciphers`, `http2_settings`, `grease`, ...), `ja3`,
+    `akamai`, `retry`, `ca_pem` and `discard_cookies`.
     """
 
     def __init__(self, profile: str, library: Optional[Library] = None, **options: Any) -> None:
