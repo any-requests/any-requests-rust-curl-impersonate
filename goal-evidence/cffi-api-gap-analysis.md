@@ -1,7 +1,8 @@
 # curl_cffi API surface vs this library's native (C ABI) layer
 
 Surveyed curl_cffi 0.15.0's public API (installed package) and compared it with
-`bindings/ffi/src/lib.rs` (ABI 3, 22 functions). "Covered" means a binding can
+`bindings/ffi/src/lib.rs`. ABI 4 (2026-12-03) closed items 1-3 entirely and
+item 5 partially; the status column below is after that change. "Covered" means a binding can
 implement the behaviour through the C ABI; "Gap" means the Rust layer or the
 ABI has no path for it.
 
@@ -30,7 +31,19 @@ ABI has no path for it.
 | `Response.elapsed/download_size/upload_size/...` | no counters |
 | `Session.terminate` / `raise_for_status` | no equivalent (bindings implement `ok` themselves) |
 
-## Gaps worth closing in the native layer
+## Status after ABI 4
+
+| # | Gap | Status |
+|---|---|---|
+| 1 | Per-request options | **closed** — `rci_request_with_options` carries `headers`, `body`/`body_hex`, `params`, `json`, `form`, `auth`, `timeout_ms`, `allow_redirects`, `accept_encoding`, `http3`. |
+| 2 | Cookie jar fidelity | **closed** — `rci_client_cookies` returns `name/value/domain/path/secure/http_only/expires`; the store parses Secure, HttpOnly, Domain, Path, Max-Age and Expires. |
+| 3 | Response metadata | **closed** — the options response adds `ok`, `reason`, `elapsed_ms`, `download_size`, `redirect_count`, `primary_ip`, `primary_port`. `upload_size` and `header_size` remain absent (the transport does not report them). |
+| 4 | Query params, JSON and form bodies | **closed** for the wire behaviour (encoded in-process, `+`/`%XX`); client-side conveniences like `files=`/`multipart=` remain binding-side because a `multipart` builder does not translate through JSON. |
+| 5 | Default-headers toggle and build knobs | **partial** — `base_headers` is not yet an option; the large `ClientBuilder` fingerprint family (TLS overrides, h2/h3 params, `target_name`) still has no C path. The high-value subset (`http2_settings`, `extension_order`, `sigalgs`, `grease`, `http3_*`) is the next batch. |
+| 6 | Custom `ja3`/`akamai` | **open by design** — records are validated against captures; a raw list would need its own validation path. |
+| 7 | `ok`/`reason` | **closed** — both are in the options response. |
+
+## Pending gaps
 
 Ordered by how many kinds of binding depend on them, not by effort.
 
