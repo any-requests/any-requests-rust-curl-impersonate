@@ -221,6 +221,8 @@ char *rci_websocket_close(RciClient *handle);
  *    "auth":["user","pass"],             Authorization: Basic
  *    "timeout_ms":30000,
  *    "allow_redirects":true|false,       overrides the handle's policy
+ *    "max_redirects":10,                 a redirect cap (wins over the boolean)
+ *    "http1_only":true,                  force HTTP/1.1 for this request
  *    "accept_encoding":"gzip, br",
  *    "http3":{"addr":"ip:port","host":null,"path":null}}
  * HTTP/3 takes a GET: `headers`, `body`, `json` and `form` are rejected with

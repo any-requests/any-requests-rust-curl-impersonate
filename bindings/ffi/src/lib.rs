@@ -950,6 +950,11 @@ struct RequestOptions {
     /// Cap on redirects for this request; unset keeps the handle's policy.
     #[serde(default)]
     max_redirects: Option<usize>,
+    /// Force HTTP/1.1 for this request alone, whatever the profile would
+    /// negotiate. The transport takes the version per request, so the client
+    /// is not rebuilt.
+    #[serde(default)]
+    http1_only: Option<bool>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]

@@ -231,6 +231,8 @@ ABI 版本 **4**，`rci_version()` 返回它。共 **24 个函数**，全部 `ex
 | `auth` | `["user","pass"]` | `Authorization: Basic …` |
 | `timeout_ms` | 整数 | 本次请求超时 |
 | `allow_redirects` | 布尔 | 覆盖句柄的策略；`true` 同时拒绝私网目标 |
+| `max_redirects` | 整数 | 本次重定向上限；与 `allow_redirects` 同时给出时以它为准 |
+| `http1_only` | 布尔 | 本次请求强制 HTTP/1.1（按请求的版本字段生效，不重建客户端） |
 | `accept_encoding` | 字符串 | 覆盖本次的 `Accept-Encoding` |
 | `http3` | 对象 `{addr,host,path}` | 用 HTTP/3 发（只支持 GET；带 headers/body/json/form 会报错） |
 

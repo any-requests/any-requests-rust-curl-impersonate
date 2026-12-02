@@ -117,19 +117,6 @@ impl Request {
             .and_then(|opts| opts.version)
     }
 
-    /// Force this request onto a specific HTTP version, whatever the client
-    /// would negotiate.
-    ///
-    /// curl-cffi exposes `http_version=` per request, and the transport honours
-    /// a per-request version (`RequestOptions::version`), so a binding can
-    /// send one HTTP/1.1 request without rebuilding the client.
-    #[inline]
-    pub fn set_version(self, version: Version) -> RequestBuilder {
-        let mut builder = self;
-        *builder.version_mut() = Some(version);
-        builder
-    }
-
     /// Get a mutable reference to the http version.
     #[inline]
     pub fn version_mut(&mut self) -> &mut Option<Version> {
@@ -381,6 +368,19 @@ impl RequestBuilder {
             req.config_mut::<TimeoutOptions>()
                 .get_or_insert_default()
                 .total_timeout(timeout);
+        }
+        self
+    }
+
+    /// Force this request onto a specific HTTP version, whatever the client
+    /// would negotiate.
+    ///
+    /// curl-cffi exposes `http_version=` per request, and the transport honours
+    /// a per-request version (`RequestOptions::version`), so a binding can
+    /// send one HTTP/1.1 request without rebuilding the client.
+    pub fn set_version(mut self, version: Version) -> RequestBuilder {
+        if let Ok(ref mut req) = self.request {
+            *req.version_mut() = Some(version);
         }
         self
     }
