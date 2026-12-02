@@ -18,6 +18,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The ABI gate compares rci.h against every released `v*` tag, so it
+          # needs the tags a default shallow clone leaves out.
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version: stable
@@ -37,10 +41,44 @@ jobs:
         run: rustfmt --edition 2021 --check $(git ls-files 'src/*.rs' 'src/**/*.rs' 'bindings/ffi/src/*.rs' 'bindings/ffi/tests/*.rs' 'tests/*.rs' 'examples/*.rs')
       - name: Layout rules
         run: python3 -I scripts/check_structure.py
+      # The C ABI is append-only: once a function ships it keeps its signature
+      # and its JSON shape. This fails when a shipped signature moves or a new
+      # function arrives without being frozen in abi-lock.json and carrying its
+      # `@since ABI n (date)` marker. `tests/shapes.rs` holds the JSON keys.
+      - name: C ABI is append-only
+        run: python3 -I tools/check_abi.py
+      # The gate's own failure modes: a checker that silently passes a changed
+      # signature is worse than no checker.
+      - name: The ABI gate catches what it claims to
+        run: python3 -I tools/test_check_abi.py
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
+        # This runs `tests/extensions.rs`, which opens a local socket for
+        # every record and compares the ClientHello it sends with the capture:
+        # a build that loses the vendored BoringSSL patch fails here with the
+        # record and the missing extension id, not a release later.
         run: cargo test --workspace
+      # A new Chrome release can add an extension. Every captured extension
+      # must be either declared in the record or named in its deviations; one
+      # that is neither is a record that silently sends less than the browser
+      # (this is how Chrome 153's 4832 shipped missing).
+      - name: Every captured extension is declared or explained
+        run: python3 -I tools/check_extensions.py
+      # The baseline freezes the shape each record sends, so a regeneration
+      # that silently moves one fails here by name before it ships. Updating it
+      # is `python3 -I tools/check_regression_baseline.py --update`, and the
+      # diff is the review.
+      - name: Record shapes match the frozen baseline
+        run: python3 -I tools/check_regression_baseline.py
+      # A gate that quietly grows its own skip list is a gate that stops
+      # working. The exemption counts have to move deliberately.
+      - name: Exemption lists have not grown silently
+        run: python3 -I tools/check_escape_hatches.py
+      # A gate that silently passes is worse than no gate: this exercises
+      # each new gate's failure mode against mutated data.
+      - name: The extension gates catch what they claim to
+        run: python3 -I tools/test_check_extensions.py
       # Every record must come from a capture. This fails the build if one
       # names a raw file that does not exist, has no ClientHello, or claims a
       # header or HTTP/2 parameter the capture never contained.
@@ -66,6 +104,7 @@ jobs:
           for doc in ("README.md", "rci.h", "docs/embedding.md",
                       "docs/wrapper-guide.md", "docs/provider-protocol.md",
                       "docs/architecture.md", "docs/testing.md",
+                      "docs/abi-timeline.md", "docs/native-api.md",
                       "README.zh-CN.md", "bindings/README.md"):
               assert os.path.isfile(os.path.join("website/public", doc)), doc
           manifest = json.load(open("website/public/.claude-plugin/marketplace.json"))
@@ -246,6 +285,12 @@ jobs:
       # does not declare (and vice versa), before a downloader finds out.
       - name: Bindings agree with rci.h
         run: python3 -I tools/gen_signatures.py --check
+      # The native API reference is generated from rci.h, abi-lock.json,
+      # abi-shapes.json and the Rust doc comments. A function added, removed,
+      # reordered or whose @since moved makes it stale, so the document cannot
+      # fall behind the library (it was 17 functions behind once).
+      - name: Native API reference is current
+        run: python3 -I tools/render_api_reference.py
       # The ready-made Python binding is what a downloader copies into their
       # project, so it gets a gate of its own: the ctypes signatures are read
       # from rci.h and the test asserts the fallback table matches it.

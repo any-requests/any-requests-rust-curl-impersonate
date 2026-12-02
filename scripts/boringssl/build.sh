@@ -14,10 +14,17 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-OUT=${1:-$ROOT/target/boringssl-chrome}
-BTLS_SYS=$(ls -d "$HOME"/.cargo/registry/src/*/btls-sys-0.5.6 2>/dev/null | head -1)
+# Prefer the vendored copy: it is the one whose patches the crate builds with.
+if [[ -d "$ROOT/vendor/btls-sys" ]]; then
+  BTLS_SYS="$ROOT/vendor/btls-sys"
+else
+  BTLS_SYS=$(ls -d "$HOME"/.cargo/registry/src/*/btls-sys-0.5.6 2>/dev/null | head -1)
+fi
 
+# `--env` must be parsed before the positional argument: otherwise it is
+# taken as the output directory and the exported source path becomes "--env".
 if [[ "${1:-}" == "--env" ]]; then
+  OUT=${2:-$ROOT/target/boringssl-chrome}
   cat <<EOF
 export BORING_BSSL_SOURCE_PATH=$OUT
 export BORING_BSSL_INCLUDE_PATH=$OUT/include
@@ -25,10 +32,22 @@ export BORING_BSSL_ASSUME_PATCHED=1
 EOF
   exit 0
 fi
+OUT=${1:-$ROOT/target/boringssl-chrome}
 
 if [[ -z "$BTLS_SYS" ]]; then
-  echo "btls-sys-0.5.6 is not in the cargo registry; run 'cargo fetch' first" >&2
+  echo "btls-sys-0.5.6 is neither vendored nor in the cargo registry; run 'cargo fetch' first" >&2
   exit 1
+fi
+
+# The two copies of the patch must stay identical. The vendored btls-sys applies
+# its own copy on every build; this script applies `chrome4832.patch` to a
+# source tree. A drift would make "verified with build.sh" describe a different
+# ClientHello than the default build sends.
+if [[ -d "$ROOT/vendor/btls-sys" ]]; then
+  if ! cmp -s "$HERE/chrome4832.patch" "$ROOT/vendor/btls-sys/patches/boringssl-chrome-extensions.patch"; then
+    echo "scripts/boringssl/chrome4832.patch and vendor/btls-sys/patches/boringssl-chrome-extensions.patch have drifted" >&2
+    exit 1
+  fi
 fi
 
 rm -rf "$OUT"

@@ -121,7 +121,12 @@ DOCS = [
     ("docs/provider-protocol.md", "docs/provider-protocol.md"),
     ("docs/architecture.md", "docs/architecture.md"),
     ("docs/testing.md", "docs/testing.md"),
+    # The generated per-function reference a wrapper author implements against.
+    ("docs/native-api.md", "docs/native-api.md"),
     ("docs/reference-coverage.md", "docs/reference-coverage.md"),
+    # The ABI timeline is generated from abi-lock.json and is the document a
+    # wrapper author reads to know which version a function arrived in.
+    ("docs/abi-timeline.md", "docs/abi-timeline.md"),
     ("bindings/ffi/rci.h", "rci.h"),
     # Published twice: agent.md links it as /bindings/README.md, while the
     # READMEs link it by its repository path, which has to resolve on the site

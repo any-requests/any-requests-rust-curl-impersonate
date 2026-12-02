@@ -300,7 +300,7 @@ partial.
 | `openssl3_sclient` | OpenSSL 3.0 s_client | partial |
 | `rust_reqwest_rustls` | reqwest + rustls | close |
 | `chromium156` / `chromium157` | Chromium (headless, real build) | close |
-| `chrome158` / `chrome159` / `chrome160` | Chrome for Testing (Beta/Canary) | exact |
+| `chrome158` / `chrome159` / `chrome160` / `chrome161` | Chrome for Testing (Beta/Canary) | exact |
 | `firefox158` … `firefox162` | Firefox stable/candidate/beta/nightly | exact |
 | `android_confirmed` / `android_confirmed2` | Android app (TLS 1.2, tls-client) | exact |
 | `android_mesh` / `android_mesh1` | Mesh Android (HTTP/2 and HTTP/1.1) | exact |
@@ -405,8 +405,8 @@ and takes back the ClientHello it actually sent from an echo service.
 `tools/compare_echo.py` compares each new record online: Firefox 159–162 match
 the capture exactly in TLS structure and JA4; Chrome's extension 4832
 (server padding request), ML-DSA signature algorithms and
-signature_algorithms GREASE now go out — `scripts/boringssl/chrome4832.patch`
-adds those capabilities to the bundled BoringSSL (see below). `pre_shared_key`
+signature_algorithms GREASE now go out — the vendored `btls-sys` carries a
+BoringSSL patch that every build applies (see below). `pre_shared_key`
 is still sent only when a cached ticket exists. Chrome 160 also carries an
 HTTP/3 fingerprint: running the same binary with `--enable-quic` against
 `quic.nginx.org`, the real QUIC transport parameters and H3 SETTINGS are read
@@ -471,7 +471,7 @@ HTTP/1.1 preference, and an `h2` client keeps both `h2,http/1.1`.
 
 ## BoringSSL patch: a handshake identical to the browser
 
-Chrome 156+'s ClientHello contains three things stock BoringSSL cannot send:
+Chrome's ClientHello from 153 on (and some earlier builds) contains three things stock BoringSSL cannot send:
 
 | Item | Note |
 |---|---|
@@ -479,30 +479,41 @@ Chrome 156+'s ClientHello contains three things stock BoringSSL cannot send:
 | `mldsa44/65/87` | ML-DSA signature algorithms, no name for their code points |
 | signature_algorithms GREASE | BoringSSL rejects unknown code points by default |
 
-`scripts/boringssl/chrome4832.patch` adds only those three capabilities
-(about 50 lines), and `scripts/boringssl/build.sh` produces a source tree from
-btls-sys's patch plus this one:
+Chrome 58–70 also send the deprecated ChannelID extension (30032) with an empty
+payload, and Chromium pads the ClientHello with extension 21 only when the
+message falls inside a 256–511 byte window — a capture outside it has no
+padding, which stock BoringSSL cannot express either.
+
+The patch that adds all of this (about 120 lines) lives in the vendored
+`btls-sys` as `vendor/btls-sys/patches/boringssl-chrome-extensions.patch` and is
+**applied by every `cargo build`**: CI, the release archives and a downstream
+`path`/`git` consumer all link a BoringSSL that sends what Chrome sends. No
+environment variable, no build script to run first:
 
 ```bash
-scripts/boringssl/build.sh                 # produces target/boringssl-chrome
-eval "$(scripts/boringssl/build.sh --env)" # exports the BORING_BSSL_* variables
-cargo build --release
+cargo build --release --example echo
+target/release/examples/echo chrome160 https://tls.peet.ws/api/all
 ```
 
-After the patch, `echo chrome160` against tls.peet.ws matches the capture
-**byte for byte**:
+`echo chrome160` then reports the capture's JA4 and signature algorithms:
 
 ```
 ours: t13d1518h2_8daaf6152771_4980c97edce0
 cap : t13d1518h2_8daaf6152771_4980c97edce0
-same extension set (15 non-GREASE entries), same signature algorithms
+18 non-GREASE extensions, same signature algorithms
 (GREASE 0x2a2a + three ML-DSA + eight ECDSA/RSA), same Akamai h2
 ```
 
-It also compiles without the patch: `wreq`'s `build.rs` checks whether the
-symbols exist, turns `cfg(chrome_4832)` off when they do not, and extension
-4832 is then simply not sent; everything else is unchanged. The evidence is
-`goal-evidence/4832-gap-closed.txt`.
+`scripts/boringssl/chrome4832.patch` is the same diff as a standalone file, and
+`scripts/boringssl/build.sh` reproduces the source tree it applies to (proving
+it still applies to a fresh BoringSSL). Those two are for a project that links
+an **untouched crates.io btls-sys** instead of the vendored copy:
+`eval "$(scripts/boringssl/build.sh --env)"` exports the `BORING_BSSL_*`
+variables btls-sys reads, and the crate's `build.rs` then detects the symbol in
+the bindings. A build that lacks it compiles with `cfg(chrome_extensions)` off,
+extension 4832 simply is not sent, and the record's deviation says so instead
+of the record claiming `exact`. The evidence is
+`goal-evidence/4832-gap-closed.txt`, `goal-evidence/echo-patched/`.
 
 ## Fields the transport cannot send
 
@@ -526,9 +537,10 @@ symbols exist, turns `cfg(chrome_4832)` off when they do not, and extension
   sent, so `INITIAL_WINDOW_SIZE=65535` approximates it. Firefox 102–123 captures
   have six RFC 7540 PRIORITY frames before HEADERS that the transport does not
   send.
-- **Padding (21)**: BoringSSL appends it automatically when the ClientHello is
-  256–511 bytes; a capture without it, or one whose measured length falls
-  outside that range, shows the difference.
+- **Padding (21)**: the vendored patch pins it to the capture's own length
+  (`omit` included), so a record keeps its captured shape. Only a build that
+  swaps in a stock BoringSSL falls back to BoringSSL's 256–511 byte rule, and
+  the deviation says so.
 - **HTTP/3** is sent only by `Client::http3_get`. The first Initial's packet
   number is the preset's policy: Chrome 145/146/150 use 1, Firefox 147's `-1`
   lands in 1..=1024. `15:AUTO`'s source connection ID is the same bytes as the
@@ -551,31 +563,38 @@ A downstream project needs no `[patch.crates-io]`: measured with an independent
 path consumer and a git consumer, both send a real request and echo the preset's
 JA4 and Akamai fingerprint (`goal-evidence/external-consumers.txt`).
 
+### Every record, every extension, every build
+
+A spot check cannot find a gap that lives in one record's extension list. The
+regression that shipped (Chrome 153's 4832) appeared as one missing id in one
+JA4 and nothing else, so the gates now sweep the whole library:
+
+| Gate | Runs | What it catches |
+|---|---|---|
+| `tests/extensions.rs::every_record_reproduces_its_captures_extension_set` | `cargo test` | opens a local socket for **each** record and compares the ClientHello's extension ids with the capture; a build that loses an extension fails by record name and id |
+| `REQUIRED_EXTENSIONS` (same file) | `cargo test` | 4832 / 30032 / 51764 must be on the wire even when a deviation says they cannot be; its list is asserted equal to the set of records that declare them |
+| `python3 -I tools/check_extensions.py` | CI + release | a captured extension that the record neither declares nor explains — the "new Chrome version added something" signal |
+| `python3 -I tools/check_regression_baseline.py` | CI + release | any silent change to a record's declared shape, field by field, against `tools/regression-baseline.json` |
+| `python3 -I tools/capture/check_new_versions.py` | schedule | official Chrome for Testing / Firefox listings newer than any record, with the capture command to run |
+| `python3 -I tools/check_escape_hatches.py` | CI + release | exemption lists (required ids, capture-difference allow-list, generator's supported set) cannot grow without an explicit `--update` |
+| `python3 -I tools/test_check_extensions.py` | CI + release | proves each gate above actually fails on mutated data |
+
 ## Other languages
 
 `bindings/ffi` exposes the crate as a C ABI shared library (`cdylib` + `rci.h`),
-which Python/Node/Go/Java/C++ and others link directly. The ABI is version 2,
-17 functions:
+which Python/Node/Go/Java/C++ and others link directly. The ABI is version 3,
+**22 functions** — the complete, per-function reference a wrapper implements
+against is [docs/native-api.md](docs/native-api.md), generated from `rci.h`,
+`abi-lock.json`, `abi-shapes.json` and the Rust docs and kept current by CI.
 
-| Function | Purpose |
+| Group | Functions |
 |---|---|
-| `rci_version()` | ABI version (2) |
-| `rci_targets()` | the 48 preset names, JSON array |
-| `rci_profiles()` | every selectable name (presets + library records) |
-| `rci_profile_info(profile)` | family/platform/fidelity/http1_only/has_http3/deviation for one name |
-| `rci_client_new(profile)` | create a handle (runtime + client, 30 s timeout) |
-| `rci_client_new_with_options(profile, json)` | same, with timeout/proxy/headers/redirect/split-cookie settings |
-| `rci_request(handle, method, url, body, len)` | send one request |
-| `rci_request_with(handle, method, url, headers_json, body)` | send one request with per-request headers |
-| `rci_get(profile, url)` | one-shot GET |
-| `rci_http3_get(profile, addr, host, path)` | GET over HTTP/3 with a profile that carries an H3 record |
-| `rci_client_profile(handle)` | the preset whose bytes the handle sends |
-| `rci_client_last_headers(handle)` | headers of the most recent response |
-| `rci_client_activity(handle)` | cookie changes and redirect history |
-| `rci_load_fingerprints(json)` | add records to the library at runtime (a provider) |
-| `rci_client_free(handle)` | release a handle |
-| `rci_last_error()` | last handle-construction error on this thread |
-| `rci_string_free(text)` | release a returned string |
+| library | `rci_version()`, `rci_targets()`, `rci_profiles()`, `rci_profile_info(profile)` |
+| handle | `rci_client_new(profile)`, `rci_client_new_with_options(profile, json)`, `rci_client_free(handle)`, `rci_client_profile(handle)`, `rci_last_error()` |
+| requests | `rci_request(handle, method, url, body, len)`, `rci_request_with(...)`, `rci_request_stream(...)`, `rci_get(profile, url)`, `rci_http3_get(profile, addr, host, path)` |
+| WebSocket | `rci_websocket_open(handle, url, headers_json)`, `rci_websocket_send(handle, payload, len, binary)`, `rci_websocket_recv(handle)`, `rci_websocket_close(handle)` |
+| introspection | `rci_client_last_headers(handle)`, `rci_client_activity(handle)` |
+| registration, memory | `rci_load_fingerprints(json)`, `rci_string_free(text)` |
 
 Responses are JSON objects (`status`, `version`, `url`, `headers`, `body`,
 `body_is_text`). A body that is not valid UTF-8 comes back as lowercase **hex**
@@ -585,13 +604,14 @@ call `rci_get` in a hot loop. All returned strings are owned by the library and
 must be freed with `rci_string_free`; a handle with `rci_client_free`.
 
 Nine ready-made bindings ship in every release archive, each with its own tests:
-`python/rci_bindings.py` (ctypes, reads `rci.h` at load time and applies all 17
+`python/rci_bindings.py` (ctypes, reads `rci.h` at load time and applies all 22
 signatures), `java/` (standalone Maven project, JNA, 16 JUnit tests), `go/` (cgo,
 13 tests), `node/rci.js` (koffi, 13 checks), `php/rci.php` (PHP 7.4+ FFI, 30
 checks), `include/rci.hpp` (header-only C++17, 29 checks), `ruby/rci.rb` (Fiddle,
 30 checks), `csharp/Rci.cs` (P/Invoke, 29 checks) and `dart/lib/rci.dart`
 (`dart:ffi` + `package:ffi`, 28 checks). All run against the offline test server
-in CI. Function-level detail: [bindings/ffi/README.md](bindings/ffi/README.md);
+in CI. Function-level detail: [bindings/ffi/README.md](bindings/ffi/README.md), the full
+reference: [docs/native-api.md](docs/native-api.md);
 per-language walkthrough: [docs/embedding.md](docs/embedding.md); writing a
 wrapper on top of this library: [docs/wrapper-guide.md](docs/wrapper-guide.md).
 

@@ -266,7 +266,7 @@ HTTP/2 或 QUIC 参数都一致；**close** 表示这个构建发不出某项、
 | `openssl3_sclient` | OpenSSL 3.0 s_client | partial |
 | `rust_reqwest_rustls` | reqwest + rustls | close |
 | `chromium156` / `chromium157` | Chromium（headless，真实构建） | close |
-| `chrome158` / `chrome159` / `chrome160` | Chrome for Testing（Beta/Canary） | exact |
+| `chrome158` / `chrome159` / `chrome160` / `chrome161` | Chrome for Testing（Beta/Canary） | exact |
 | `firefox158` … `firefox162` | Firefox stable/candidate/beta/nightly | exact |
 | `android_confirmed` / `android_confirmed2` | Android 应用（TLS 1.2，tls-client） | exact |
 | `android_mesh` / `android_mesh1` | Mesh Android（HTTP/2 与 HTTP/1.1） | exact |
@@ -363,8 +363,8 @@ stable/candidate/beta/edge 通道（159.0.1 / 160.0 / 161.0b1 / 162.0a1）。每
 版本都跑一次真实请求，从回显服务取回浏览器实际发出的 ClientHello。
 `tools/compare_echo.py` 对每条新记录做线上对比：Firefox 159–162 的 TLS 结构
 与 JA4 与抓包完全一致；Chrome 的扩展 4832（server padding request）、ML-DSA
-签名算法和 signature_algorithms 的 GREASE 现在都能发出去——
-`scripts/boringssl/chrome4832.patch` 给内置 BoringSSL 加了这些能力（见下文）。
+签名算法和 signature_algorithms 的 GREASE 现在都能发出去——vendored `btls-sys`
+自带的 BoringSSL 补丁让默认构建就具备这些能力（见下文）。
 `pre_shared_key` 仍只在有缓存 ticket 时发送。Chrome 160 还带一份 HTTP/3
 指纹：用同一份二进制开 `--enable-quic` 连 `quic.nginx.org`，从 NetLog 取出
 真实发出的 QUIC 传输参数与 H3 SETTINGS 写入记录的 `http3` 块，
@@ -420,7 +420,7 @@ key share，而 BoringSSL 的 GREASE 开关会同时搅动 cipher、曲线、版
 
 ## BoringSSL 补丁：与浏览器完全一致的握手
 
-Chrome 156+ 的 ClientHello 含三项标准 BoringSSL 发不出的东西：
+Chrome 153 起（以及部分更早的构建）的 ClientHello 含三项标准 BoringSSL 发不出的东西：
 
 | 项 | 说明 |
 |---|---|
@@ -428,27 +428,37 @@ Chrome 156+ 的 ClientHello 含三项标准 BoringSSL 发不出的东西：
 | `mldsa44/65/87` | ML-DSA 签名算法，BoringSSL 里没有对应的名字 |
 | signature_algorithms GREASE | BoringSSL 默认拒绝未知 code point |
 
-`scripts/boringssl/chrome4832.patch` 只加这三项能力（约 50 行），
-`scripts/boringssl/build.sh` 用 btls-sys 的补丁加上这份生成源码树：
+此外，Chrome 58–70 会发出已废弃的 ChannelID 扩展（30032，空负载）；Chromium
+只在 ClientHello 落在 256–511 字节窗口时才带 padding（扩展 21），落在窗口外的
+抓包没有 padding，标准 BoringSSL 同样表达不了。
+
+把上述能力全加上的补丁（约 120 行）收在 vendored 的 `btls-sys` 里：
+`vendor/btls-sys/patches/boringssl-chrome-extensions.patch`，**每次 `cargo build`
+都会自动应用**——CI、发布压缩包与下游 `path`/`git` 依赖链接的都是这份能发
+Chrome 全部扩展的 BoringSSL。不需要先跑脚本、也不需要设环境变量：
 
 ```bash
-scripts/boringssl/build.sh                 # 产出 target/boringssl-chrome
-eval "$(scripts/boringssl/build.sh --env)" # 导出 BORING_BSSL_* 变量
-cargo build --release
+cargo build --release --example echo
+target/release/examples/echo chrome160 https://tls.peet.ws/api/all
 ```
 
-打完补丁后，`echo chrome160` 对 tls.peet.ws 的回显与抓包**逐字节一致**：
+`echo chrome160` 报出的就是抓包的 JA4 与签名算法：
 
 ```
 ours: t13d1518h2_8daaf6152771_4980c97edce0
 cap : t13d1518h2_8daaf6152771_4980c97edce0
-same extension set (15 non-GREASE entries), same signature algorithms
-(GREASE 0x2a2a + three ML-DSA + eight ECDSA/RSA), same Akamai h2
+18 个非 GREASE 扩展，签名算法相同
+(GREASE 0x2a2a + 三个 ML-DSA + 八个 ECDSA/RSA)，Akamai h2 相同
 ```
 
-不打补丁也能编译：`wreq` 的 `build.rs` 检查符号是否存在，不存在时关掉
-`cfg(chrome_4832)`，扩展 4832 就只是不发，其余不变。证据见
-`goal-evidence/4832-gap-closed.txt`。
+`scripts/boringssl/chrome4832.patch` 是同一份 diff 的独立文件，
+`scripts/boringssl/build.sh` 复现它要应用的源码树（用来证明它仍能干净地应用）。
+这两样是给出**用原版 crates.io btls-sys** 的项目准备的：
+`eval "$(scripts/boringssl/build.sh --env)"` 导出的 `BORING_BSSL_*` 变量
+btls-sys 会读取，本 crate 的 `build.rs` 再从生成的 bindings 里探测那个符号。
+拿不到时按 `cfg(chrome_extensions)` 关闭编译，扩展 4832 只是不发，且记录的
+`deviations` 会写明这一项，而不是继续标 `exact`。证据见
+`goal-evidence/4832-gap-closed.txt`、`goal-evidence/echo-patched/`。
 
 ## 传输层表达不了的字段
 
@@ -466,8 +476,9 @@ same extension set (15 non-GREASE entries), same signature algorithms
 - **Node 的 `:authority` 端口**：抓包带默认 `:443`，传输层省略默认端口。Node
   HTTP/2 的空 SETTINGS 帧发不出，用 `INITIAL_WINDOW_SIZE=65535` 近似。
   Firefox 102–123 的抓包在 HEADERS 前有 6 个 RFC 7540 PRIORITY 帧，传输层不发。
-- **padding (21)**：BoringSSL 在 ClientHello 为 256–511 字节时自动追加；抓包里
-  没有、或实测长度落在该区间之外时，就会看到差异。
+- **padding (21)**：vendored 补丁按抓包的实测长度固定它（含 `omit`），记录保持
+  抓包形状。只有换成原版 BoringSSL 的构建才退回 256–511 字节法则，记录的
+  `deviations` 会写明这一项。
 - **HTTP/3** 只由 `Client::http3_get` 发送。第一个 Initial 的包号由预设策略决定：
   Chrome 145/146/150 为 1，Firefox 147 的 `-1` 落在 1..=1024。`15:AUTO` 的源
   连接 ID 与头部 Source Connection ID 是同一串字节。`active_connection_id_limit`
@@ -489,39 +500,44 @@ same extension set (15 non-GREASE entries), same signature algorithms
 实测，两者都发真实请求并回显预置的 JA4 与 Akamai 指纹
 （`goal-evidence/external-consumers.txt`）。
 
+### 每条记录、每个扩展、每次构建
+
+点测找不到只藏在某一条记录扩展列表里的缺口。发布出去的那个回归（Chrome 153 的
+4832）表现就是一条 JA4 里少一个 id、别的什么都看不出来，所以现在门禁**全量扫**：
+
+| 门禁 | 何时跑 | 抓什么 |
+|---|---|---|
+| `tests/extensions.rs::every_record_reproduces_its_captures_extension_set` | `cargo test` | 为**每条**记录开本地 socket，读真实 ClientHello，逐扩展与抓包比对；构建丢了某个扩展时按记录名 + 扩展 id 失败 |
+| `REQUIRED_EXTENSIONS`（同文件） | `cargo test` | 4832 / 30032 / 51764 即使 `deviations` 说发不了也必须上线；该清单被断言等于"声明了这些 id 的记录集合"，不会漏加 |
+| `python3 -I tools/check_extensions.py` | CI + 发布 | 抓包里有、记录既没声明也没解释的扩展——"新 Chrome 版本加了东西"的信号 |
+| `python3 -I tools/check_regression_baseline.py` | CI + 发布 | 记录声明形状的任何静默漂移，逐字段对照 `tools/regression-baseline.json` |
+| `python3 -I tools/capture/check_new_versions.py` | 定时 | 官方 Chrome for Testing / Firefox 列表里比库更新的版本，并给出抓包命令 |
+| `python3 -I tools/check_escape_hatches.py` | CI + 发布 | 豁免清单（必须发的 id、抓包差异白名单、生成器的可发集合）不显式 `--update` 就不能增长 |
+| `python3 -I tools/test_check_extensions.py` | CI + 发布 | 用改坏的数据证明上面每道门禁确实会失败 |
+
 ## 其他语言
 
 仓库内的 `bindings/ffi` 把本 crate 暴露成 C ABI 共享库（`cdylib` + `rci.h`），
-Python/Node/Go/Java/C++ 等都可以直接链接。ABI 版本为 2，共 17 个函数：
+Python/Node/Go/Java/C++ 等都可以直接链接。ABI 版本为 **3**，共 **22 个函数**——
+封装作者按图索骥的逐函数完整参考是 [docs/native-api.md](docs/native-api.md)，
+它由 `rci.h`、`abi-lock.json`、`abi-shapes.json` 与 Rust 文档注释生成，CI 保证不落后。
 
-| 函数 | 用途 |
+| 分组 | 函数 |
 |---|---|
-| `rci_version()` | ABI 版本（2） |
-| `rci_targets()` | 48 个预设名，JSON 数组 |
-| `rci_profiles()` | 所有可选名字（预设 + 库记录） |
-| `rci_profile_info(profile)` | 一个名字的 family/platform/fidelity/http1_only/has_http3/deviation |
-| `rci_client_new(profile)` | 建句柄（runtime + client，30 秒超时） |
-| `rci_client_new_with_options(profile, json)` | 同上，可配超时/代理/默认头/重定向/拆分 cookie |
-| `rci_request(handle, method, url, body, len)` | 发一个请求 |
-| `rci_request_with(handle, method, url, headers_json, body)` | 带逐请求头发一个请求 |
-| `rci_get(profile, url)` | 一次性 GET |
-| `rci_http3_get(profile, addr, host, path)` | 用带 H3 记录的 profile 走 HTTP/3 GET |
-| `rci_client_profile(handle)` | 句柄发出的是哪个预设的字节 |
-| `rci_client_last_headers(handle)` | 最近一次响应的头 |
-| `rci_client_activity(handle)` | cookie 变更与重定向历史 |
-| `rci_load_fingerprints(json)` | 运行时向库加记录（一个 provider） |
-| `rci_client_free(handle)` | 释放句柄 |
-| `rci_last_error()` | 本线程最近一次建句柄的错误 |
-| `rci_string_free(text)` | 释放返回的字符串 |
+| 库信息 | `rci_version()`、`rci_targets()`、`rci_profiles()`、`rci_profile_info(profile)` |
+| 句柄 | `rci_client_new(profile)`、`rci_client_new_with_options(profile, json)`、`rci_client_free(handle)`、`rci_client_profile(handle)`、`rci_last_error()` |
+| 请求 | `rci_request(handle, method, url, body, len)`、`rci_request_with(...)`、`rci_request_stream(...)`、`rci_get(profile, url)`、`rci_http3_get(profile, addr, host, path)` |
+| WebSocket | `rci_websocket_open(handle, url, headers_json)`、`rci_websocket_send(handle, payload, len, binary)`、`rci_websocket_recv(handle)`、`rci_websocket_close(handle)` |
+| 内省 | `rci_client_last_headers(handle)`、`rci_client_activity(handle)` |
+| 注册与内存 | `rci_load_fingerprints(json)`、`rci_string_free(text)` |
 
-响应是 JSON 对象（`status`、`version`、`url`、`headers`、`body`、
-`body_is_text`）。非 UTF-8 body 以小写**十六进制**返回、`body_is_text: false`，
-`char *` 不丢任何字节。错误是 `{"error":"..."}`。所有调用都阻塞：每个线程
-复用一个句柄，不要把 `rci_get` 放进热循环。返回的字符串由库分配，必须
-`rci_string_free`；句柄用 `rci_client_free`。
+响应是 JSON 对象（`status`、`version`、`url`、`headers`、`body`、`body_is_text`）。
+非 UTF-8 的 body 以**小写十六进制**返回、`body_is_text: false`，保证二进制字节不丢。
+错误是 `{"error":"..."}`。所有调用阻塞；一个线程复用一个句柄，别在热循环里用
+`rci_get`。返回的字符串归库所有，必须 `rci_string_free`；句柄用 `rci_client_free`。
 
 每个 release 归档都带 9 套现成封装，各自带测试：`python/rci_bindings.py`
-（ctypes，加载时读 `rci.h` 套用 17 条签名）、`java/`（独立 Maven 工程，JNA，
+（ctypes，加载时读 `rci.h` 套用 22 条签名）、`java/`（独立 Maven 工程，JNA，
 16 个 JUnit 测试）、`go/`（cgo，13 个测试）、`node/rci.js`（koffi，13 项检查）、
 `php/rci.php`（PHP 7.4+ FFI，30 项检查）、`include/rci.hpp`（header-only
 C++17，29 项检查）、`ruby/rci.rb`（Fiddle，30 项检查）、`csharp/Rci.cs`

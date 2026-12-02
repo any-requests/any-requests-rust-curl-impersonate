@@ -50,14 +50,14 @@ C ABI 没有反射，语言侧只能从头文件和导出表得到真相。本�
 解析成 ctypes 的 `argtypes` / `restype`——头文件新增一条函数，Python 侧不改
 代码就跟着出现。解析规则只有两条：`char *` 结果归库所有（用 `c_void_p` 接，
 再 `rci_string_free`），`const char *` 结果归调用方（用 `c_char_p` 直接读）。
-找不到 `rci.h`（例如只复制了 `.so`）时退回内置的 17 条签名表；
+找不到 `rci.h`（例如只复制了 `.so`）时退回内置的 22 条签名表；
 `python/tests/test_rci_bindings.py::test_signatures_match_the_header` 断言
 内置表与解析出的头文件逐条相同。
 
 **`tools/gen_signatures.py` 是命令行版，并且是 CI 门禁**：
 
 ```sh
-python3 tools/gen_signatures.py --check    # Java 的 17 条声明必须与 rci.h 一致
+python3 tools/gen_signatures.py --check    # Java 的 22 条声明必须与 rci.h 一致
 python3 tools/gen_signatures.py --java     # 打印该 Java 接口方法体
 python3 tools/gen_signatures.py --go       # 打印一个可编译的 C 声明块（cgo /* */ 里用）
 python3 tools/gen_signatures.py --list     # 打印全部函数签名与 ABI 版本
@@ -143,6 +143,8 @@ cc main.c -L lib -l:librust_curl_impersonate_ffi.a -lstdc++ -lpthread -ldl -lm
 ## 2. native API 全表
 
 ABI 版本 **3**，`rci_version()` 返回它。共 **22 个函数**，全部 `extern "C"`，
+逐函数的完整参考（原型、所有权、`options_json` 键、回调 typedef、返回 JSON 键）
+见 [native-api.md](native-api.md)；下表是快速摘要，
 签名以 `rci.h` 为准。v1 的全部签名和 JSON 字段在 v2 里保持不变。
 
 下表的「引入」一列是每个函数进入公共契约的 ABI 版本（与 `rci.h` 的

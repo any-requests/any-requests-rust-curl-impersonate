@@ -1,0 +1,8 @@
+{
+ "capture_difference_exemptions": [
+  21,
+  41
+ ],
+ "generator_supported_extensions": 30,
+ "required_extension_rows": 30
+}

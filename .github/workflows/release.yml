@@ -21,6 +21,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The append-only check compares against every released tag; a
+          # release run is exactly when that history matters most.
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version: stable
@@ -31,6 +35,19 @@ jobs:
         with:
           shared-key: release-test
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # A release is the moment an ABI shape becomes permanent, so the
+      # append-only gate runs before a tag builds anything.
+      - run: python3 -I tools/check_abi.py
+      # The reference a wrapper author reads must describe what ships.
+      - run: python3 -I tools/render_api_reference.py
+      # The release ships what `cargo test` and the extension gates approve.
+      # `cargo test` runs `tests/extensions.rs`, whose full sweep fails when a
+      # build drops an extension the record declares; the two script gates
+      # catch a capture or a record that changed shape without review.
+      - run: python3 -I tools/check_extensions.py
+      - run: python3 -I tools/check_regression_baseline.py
+      - run: python3 -I tools/check_escape_hatches.py
+      - run: python3 -I tools/test_check_extensions.py
       - run: cargo test --workspace
 
   build:

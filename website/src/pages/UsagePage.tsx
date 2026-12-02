@@ -18,6 +18,7 @@ const INSTALL_SLOTS = { vendor: "vendor/", patch: "[patch.crates-io]" };
 const FFI_SLOTS = {
   ffi: "bindings/ffi",
   readme: "README.md",
+  nativeApi: "NATIVE_API.md",
   python: "python/rci_bindings.py",
   java: "java/",
   embedding: "EMBEDDING.md",

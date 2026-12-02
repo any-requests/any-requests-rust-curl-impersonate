@@ -40,12 +40,32 @@ else
   trap 'rm -rf "$OUT"' EXIT
 fi
 
-"${CARGO[@]}" llvm-cov \
-  --workspace --lib --tests \
+# Three passes, because llvm-cov reads one compilation variant per file and
+# the two variants carry different hits:
+#
+#   * the library's unit tests, and the C ABI crate's unit tests, exercise the
+#     internal functions;
+#   * the C ABI crate's integration tests (`tests/abi.rs`, `tests/shapes.rs`)
+#     exercise the exported `extern "C"` functions — but only against the
+#     `rlib` build. Mixing `--lib` into the same run makes llvm-cov prefer the
+#     unit-test binary, where those exports are never called, and their hits
+#     are lost.
+#
+# Three lcov files, one merge taking each line's maximum.
+RCI_LCOV="$LCOV_PATH.rci"
+FFI_LIB_LCOV="$LCOV_PATH.ffi-lib"
+FFI_LCOV="$LCOV_PATH.ffi"
+"${CARGO[@]}" llvm-cov -p rust-curl-impersonate --lib --tests \
   --ignore-filename-regex 'src/quic/testserver.rs' \
-  --lcov --output-path "$LCOV_PATH"
+  --lcov --output-path "$RCI_LCOV"
+"${CARGO[@]}" llvm-cov -p rust-curl-impersonate-ffi --lib \
+  --ignore-filename-regex 'src/quic/testserver.rs' \
+  --lcov --output-path "$FFI_LIB_LCOV"
+"${CARGO[@]}" llvm-cov -p rust-curl-impersonate-ffi --test abi --test shapes \
+  --ignore-filename-regex 'src/quic/testserver.rs' \
+  --lcov --output-path "$FFI_LCOV"
 
-python3 - "$LCOV_PATH" <<'PY'
+python3 - "$RCI_LCOV" "$FFI_LIB_LCOV" "$FFI_LCOV" <<'PY'
 import sys, collections
 
 ARTIFACT_EXACT = {"}", "});", "};", "return;", "break;", "continue;"}
@@ -72,18 +92,28 @@ UNREACHABLE = (
     "http3_json(&response.headers, &response.body)",
 )
 
-path = sys.argv[1]
+# A source file appears once per compilation unit lcov instruments: the rlib
+# the unit tests link, the cdylib, the staticlib, and each integration-test
+# binary. A line can be `0` in one record and hit in another, so the two
+# passes' records are merged per file with the maximum hit count: a line is
+# uncovered only when every unit that compiled it left it unexecuted. Reading
+# a single record would let the cdylib's 0 win over the integration test's 1.
+hits = collections.OrderedDict()  # {file: {line: max hits}}
+for path in sys.argv[1:]:
+    for record in open(path).read().split("end_of_record"):
+        name = None
+        for line in record.strip().splitlines():
+            if line.startswith("SF:"):
+                name = line[3:]
+            elif line.startswith("DA:") and name:
+                number, count = line[3:].split(",")
+                line_number, line_hits = int(number), int(count)
+                slot = hits.setdefault(name, {})
+                slot[line_number] = max(slot.get(line_number, 0), line_hits)
+
 files = collections.OrderedDict()
-for record in open(path).read().split("end_of_record"):
-    name = None
-    uncovered = []
-    for line in record.strip().splitlines():
-        if line.startswith("SF:"):
-            name = line[3:]
-        elif line.startswith("DA:") and line[3:].split(",")[1] == "0":
-            uncovered.append(int(line[3:].split(",")[0]))
-    if not name:
-        continue
+for name, lines in hits.items():
+    uncovered = [number for number, count in lines.items() if count == 0]
     try:
         src = open(name).read().splitlines()
     except OSError:
@@ -94,7 +124,7 @@ for record in open(path).read().split("end_of_record"):
     # the product code.
     product_end = next((i for i, line in enumerate(src) if line.startswith("#[cfg(test)]")), len(src))
     art = guard = code = 0
-    for ln in uncovered:
+    for ln in sorted(uncovered):
         if ln > product_end:
             continue
         text = src[ln - 1].strip() if ln <= len(src) else ""

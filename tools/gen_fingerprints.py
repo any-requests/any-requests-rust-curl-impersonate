@@ -1017,6 +1017,20 @@ PROFILES = [
         },
     },
     {
+        # Chrome for Testing Canary 161.0.8196.0, captured the same way as
+        # chrome160 (headless --dump-dom, fresh profile). The fields come from
+        # the capture; the extension gates
+        # (tools/check_extensions.py, tests/extensions.rs) decide whether
+        # anything new in it is sendable.
+        "file": "chrome161.json",
+        "name": "chrome161",
+        "family": "chrome",
+        "client": "Chrome for Testing Canary (headless)",
+        "version": "161.0.8196.0",
+        "platform": "linux",
+        "permute_extensions": True,
+    },
+    {
         "file": "firefox121.json",
         "name": "firefox121",
         "family": "firefox",

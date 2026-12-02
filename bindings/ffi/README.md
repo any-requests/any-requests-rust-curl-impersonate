@@ -63,20 +63,30 @@ python3 bindings/ffi/python/demo.py chrome150 https://tls.peet.ws/api/all
 `python/demo.py` uses `ctypes`; copy its wrapper into your project rather than
 shelling out. `python/smoke.py` exercises every function and is what CI runs.
 
-## API (ABI version 2)
+## API (ABI version 3, 22 functions)
+
+The complete per-function reference — prototype, ownership, `options_json`
+keys, callback typedefs, and the JSON keys each call returns — is
+[`docs/native-api.md`](../../docs/native-api.md), generated from `rci.h` and
+kept current by CI. This table is the one-line summary.
 
 | Function | Purpose |
 |---|---|
-| `rci_version()` | ABI version (2) |
+| `rci_version()` | ABI version (3) |
 | `rci_targets()` | the 48 preset names, JSON array |
 | `rci_profiles()` | every selectable name (presets + library records) |
 | `rci_profile_info(profile)` | family/platform/fidelity/http1_only/has_http3/deviation for one name |
 | `rci_client_new(profile)` | create a handle (runtime + client, 30 s timeout) |
-| `rci_client_new_with_options(profile, json)` | same, with timeout/proxy/headers/redirect/split-cookie settings |
+| `rci_client_new_with_options(profile, json)` | same, with timeout/proxy/headers/redirect/split-cookie/`insecure` settings |
 | `rci_request(handle, method, url, body, len)` | send one request |
 | `rci_request_with(handle, method, url, headers_json, body)` | send one request with per-request headers |
 | `rci_get(profile, url)` | one-shot GET |
 | `rci_http3_get(profile, addr, host, path)` | GET over HTTP/3 with a profile that carries an H3 record |
+| `rci_request_stream(handle, method, url, headers_json, body, head, chunk, userdata)` | send one request, report the head once and the body per 64 KiB chunk |
+| `rci_websocket_open(handle, url, headers_json)` | upgrade to a WebSocket with the handle's emulated handshake |
+| `rci_websocket_send(handle, payload, len, binary)` | send one frame |
+| `rci_websocket_recv(handle)` | receive the next frame (blocking) |
+| `rci_websocket_close(handle)` | close the socket |
 | `rci_client_profile(handle)` | the preset whose bytes the handle sends |
 | `rci_client_last_headers(handle)` | headers of the most recent response |
 | `rci_client_activity(handle)` | cookie changes and redirect history |

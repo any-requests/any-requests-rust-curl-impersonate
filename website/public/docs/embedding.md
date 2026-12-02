@@ -50,14 +50,14 @@ C ABI 没有反射，语言侧只能从头文件和导出表得到真相。本�
 解析成 ctypes 的 `argtypes` / `restype`——头文件新增一条函数，Python 侧不改
 代码就跟着出现。解析规则只有两条：`char *` 结果归库所有（用 `c_void_p` 接，
 再 `rci_string_free`），`const char *` 结果归调用方（用 `c_char_p` 直接读）。
-找不到 `rci.h`（例如只复制了 `.so`）时退回内置的 17 条签名表；
+找不到 `rci.h`（例如只复制了 `.so`）时退回内置的 22 条签名表；
 `python/tests/test_rci_bindings.py::test_signatures_match_the_header` 断言
 内置表与解析出的头文件逐条相同。
 
 **`tools/gen_signatures.py` 是命令行版，并且是 CI 门禁**：
 
 ```sh
-python3 tools/gen_signatures.py --check    # Java 的 17 条声明必须与 rci.h 一致
+python3 tools/gen_signatures.py --check    # Java 的 22 条声明必须与 rci.h 一致
 python3 tools/gen_signatures.py --java     # 打印该 Java 接口方法体
 python3 tools/gen_signatures.py --go       # 打印一个可编译的 C 声明块（cgo /* */ 里用）
 python3 tools/gen_signatures.py --list     # 打印全部函数签名与 ABI 版本
@@ -142,30 +142,34 @@ cc main.c -L lib -l:librust_curl_impersonate_ffi.a -lstdc++ -lpthread -ldl -lm
 
 ## 2. native API 全表
 
-ABI 版本 **2**，`rci_version()` 返回它。共 **17 个函数**，全部 `extern "C"`，
+ABI 版本 **3**，`rci_version()` 返回它。共 **22 个函数**，全部 `extern "C"`，
+逐函数的完整参考（原型、所有权、`options_json` 键、回调 typedef、返回 JSON 键）
+见 [native-api.md](native-api.md)；下表是快速摘要，
 签名以 `rci.h` 为准。v1 的全部签名和 JSON 字段在 v2 里保持不变。
 
-下表的「所有权」一列是封装时最容易出错的地方：
+下表的「引入」一列是每个函数进入公共契约的 ABI 版本（与 `rci.h` 的
+`@since` 标记一一对应，完整日期见 [abi-timeline.md](abi-timeline.md)）；
+「所有权」一列是封装时最容易出错的地方：
 
-| 种类 | 签名 | 返回 | 所有权 |
-|---|---|---|---|
-| 值 | `uint32_t rci_version(void)` | `2` | 无 |
-| 字符串 | `char *rci_targets(void)` | JSON 字符串数组，48 个预设名 | 库持有，`rci_string_free` |
-| 字符串 | `char *rci_profiles(void)` | JSON 字符串数组，预置 + 库记录全部名字 | 库持有 |
-| 字符串 | `char *rci_profile_info(const char *name)` | JSON 对象或 `{"error"}` | 库持有 |
-| 句柄 | `RciClient *rci_client_new(const char *profile)` | 句柄或 `NULL` | 调用方持有，`rci_client_free` |
-| 句柄 | `RciClient *rci_client_new_with_options(const char *profile, const char *options_json)` | 同上 | 同上 |
-| 无 | `void rci_client_free(RciClient *h)` | — | 传入 `NULL` 无害 |
-| 字符串 | `char *rci_client_profile(RciClient *h)` | 预设名字符串（裸串，非 JSON） | 库持有 |
-| 字符串 | `char *rci_request(RciClient *h, const char *method, const char *url, const uint8_t *body, size_t body_len)` | 响应 JSON | 库持有 |
-| 字符串 | `char *rci_request_with(RciClient *h, const char *method, const char *url, const char *headers_json, const char *body)` | 响应 JSON | 库持有 |
-| 字符串 | `char *rci_get(const char *profile, const char *url)` | 响应 JSON（一次性建/发/释） | 库持有 |
-| 字符串 | `char *rci_http3_get(const char *profile, const char *addr, const char *host, const char *path)` | 响应 JSON | 库持有 |
-| 字符串 | `char *rci_client_last_headers(RciClient *h)` | JSON `[名,值]` 数组 | 库持有 |
-| 字符串 | `char *rci_client_activity(RciClient *h)` | JSON 对象 | 库持有 |
-| 字符串 | `char *rci_load_fingerprints(const char *json)` | `"{}"` 或 `{"error"}` | 库持有 |
-| 字符串 | `const char *rci_last_error(void)` | 线程最近错误串 | 库持有，**不要释放** |
-| 无 | `void rci_string_free(char *text)` | — | 传入 `NULL` 无害 |
+| 引入 | 种类 | 签名 | 返回 | 所有权 |
+|---|---|---|---|---|
+| ABI 1 | 值 | `uint32_t rci_version(void)` | `2` | 无 |
+| ABI 2 | 字符串 | `char *rci_targets(void)` | JSON 字符串数组，48 个预设名 | 库持有，`rci_string_free` |
+| ABI 2 | 字符串 | `char *rci_profiles(void)` | JSON 字符串数组，预置 + 库记录全部名字 | 库持有 |
+| ABI 2 | 字符串 | `char *rci_profile_info(const char *name)` | JSON 对象或 `{"error"}` | 库持有 |
+| ABI 1 | 句柄 | `RciClient *rci_client_new(const char *profile)` | 句柄或 `NULL` | 调用方持有，`rci_client_free` |
+| ABI 2 | 句柄 | `RciClient *rci_client_new_with_options(const char *profile, const char *options_json)` | 同上 | 同上 |
+| ABI 1 | 无 | `void rci_client_free(RciClient *h)` | — | 传入 `NULL` 无害 |
+| ABI 2 | 字符串 | `char *rci_client_profile(RciClient *h)` | 预设名字符串（裸串，非 JSON） | 库持有 |
+| ABI 1 | 字符串 | `char *rci_request(RciClient *h, const char *method, const char *url, const uint8_t *body, size_t body_len)` | 响应 JSON | 库持有 |
+| ABI 2 | 字符串 | `char *rci_request_with(RciClient *h, const char *method, const char *url, const char *headers_json, const char *body)` | 响应 JSON | 库持有 |
+| ABI 1 | 字符串 | `char *rci_get(const char *profile, const char *url)` | 响应 JSON（一次性建/发/释） | 库持有 |
+| ABI 2 | 字符串 | `char *rci_http3_get(const char *profile, const char *addr, const char *host, const char *path)` | 响应 JSON | 库持有 |
+| ABI 2 | 字符串 | `char *rci_client_last_headers(RciClient *h)` | JSON `[名,值]` 数组 | 库持有 |
+| ABI 2 | 字符串 | `char *rci_client_activity(RciClient *h)` | JSON 对象 | 库持有 |
+| ABI 2 | 字符串 | `char *rci_load_fingerprints(const char *json)` | `"{}"` 或 `{"error"}` | 库持有 |
+| ABI 1 | 字符串 | `const char *rci_last_error(void)` | 线程最近错误串 | 库持有，**不要释放** |
+| ABI 1 | 无 | `void rci_string_free(char *text)` | — | 传入 `NULL` 无害 |
 
 所有 `char *` 返回值**都由库分配**，必须且只能用 `rci_string_free()` 释放；
 `rci_request` 等查询函数**不返回 `NULL`**（出错也返回 `{"error":...}` JSON），
@@ -373,7 +377,7 @@ print(reply["status"], reply["version"])
 ## 4. Java / Kotlin
 
 归档里的 `java/` 是一份**可直接 `mvn package` 的 JNA 封装**：`RciLibrary`
-`RciLibrary` 接口声明 17 个函数，`RustCurlImpersonate` 门面类包出
+`RciLibrary` 接口声明 22 个函数，`RustCurlImpersonate` 门面类包出
 `Profile` / `Settings` / `Client` / `Response`，并带 16 个 JUnit 测试（对本地
 测试服务器跑 HTTP/1.x 与 HTTP/2 请求，另有一条真实 HTTP/3 用例）。
 
@@ -446,7 +450,7 @@ MethodHandle rciGet = linker.downcallHandle(
 - `.so` 放 `src/main/jniLibs/<abi>/librust_curl_impersonate_ffi.so`，
   JNA 在 Android 上同样可用（`Native.load` 会自动从 `jniLibs` 找）。
   Android 共享库运行时需要 NDK 的 `libc++_shared.so`。
-- 更常见的是走 NDK C++ + JNI：include `rci.h`，在 `.cpp` 里调 17 个函数，
+- 更常见的是走 NDK C++ + JNI：include `rci.h`，在 `.cpp` 里调 22 个函数，
   Kotlin 侧只面对你写的 `external fun`。静态库则不必带 `libc++_shared.so`。
 
 ---
@@ -699,14 +703,50 @@ akamai: 1:65536;2:0;4:6291456;6:262144|15597570|0|m,s,a,p
 ## 9. 版本与兼容
 
 - `rci_version()` 是运行时 ABI 版本。两套现成封装（Python、Java）加载后都断言
-  它 >= 2；将来 ABI 3 会新增函数并保持 2 的语义，所以 `>= 2` 的封装不需要改。
-- 改签名/所有权规则要 bump `ABI_VERSION` 并重建 tag。CI 用 `nm -D` 比对头文件与
-  导出表、用 `bindings/ffi/tests/abi.rs` 断言 JSON 形状、用
-  `tools/gen_signatures.py --check` 断言 Java 声明与头文件一致；Python 封装与
-  Java 封装的测试也在 CI 里跑，所以「文档与实现脱节」会被红。
-- 封装作者想加一个新函数（例如 future 的 `rci_*`）：先改 `rci.h` 与 Rust 侧，
-  再跑 `python3 tools/gen_signatures.py --check` 看缺失了哪条 Java 声明，按
-  `--java` 的输出补上即可。Python 封装不用动——它读头文件。
+  它 >= 2；将来 ABI 3 新增了 5 个函数（流式 `rci_request_stream`、WebSocket 四个、`insecure` 选项键）并保持 2 的语义，所以 `>= 2` 的封装不需要改。
+- **ABI 是只增不改的。** 一个函数一旦随某个 `v*` 发布，它的签名和它返回的 JSON
+  形状就冻结：新能力只能作为新函数加入，不能改签名、不能改所有权规则、不能给
+  已返回的对象改名或删字段。JSON 对象**只允许加键**，不允许重命名、改类型或
+  删除——要改名就先加新键、旧键保留。
+- **每个函数都带引入版本。** `rci.h` 里每个原型上方的注释块都有一行
+  `@since ABI n (yyyy-mm-dd)`，Rust 侧对应一行 `/// ABI n, added yyyy-mm-dd.`。
+  两个数字由 CI 对照，改一个就会红。
+- **强制手段不是约定，是编译器与门禁一起堵。** 不是「大家说好别改」，而是改了
+  就构建不过或 CI 红：
+  1. **编译期类型断言（最强的一道）。** `bindings/ffi/src/abi_guard_generated.rs`
+     由 `tools/check_abi.py --add` 从 `abi-lock.json` 生成并纳入版本库，每个已发布
+     函数一行 `const _: extern "C" fn(...) -> ... = crate::rci_x;`，由 `src/lib.rs`
+     用相对路径 `include!`。**函数的返回类型或任一参数类型一变，`cargo build`
+     直接 E0308 编译失败**——不依赖任何脚本、测试或 CI 运行，本地 `cargo check`
+     就拦下。`src/lib.rs` 用 `pub use abi_guard::ABI_GUARD_FUNCTIONS` 重导出生成
+     模块里的常量，所以连「删掉 `include!` 把守卫变成空操作」也是编译错误。
+     （用相对路径 include 而非 build script：build script 会让 llvm-cov 把本包
+     自身的测试归到 cdylib 那份代码上，报出一大片假未覆盖，搞挂覆盖率门禁。）
+  2. **测试期兜底。** `bindings/ffi/tests/shapes.rs`：一个测试核对生成的守卫
+     正好钉住全部 22 个导出（防止守卫被裁或锁文件被抽空），另外几个测试调用真实
+     实现产出 JSON 样本，与 `abi-shapes.json` 冻结的键比对（返回体改名/删键会
+     失败）。这些都在 `cargo test --workspace` 里跑。
+  3. **CI 门禁。** `tools/check_abi.py` 每次提交核对多处一致：锁文件、头文件、
+     Rust 定义、`@since` 标记、**每个已发布 `v*` 标签里的头文件**、生成的守卫
+     文件是否与锁一致（防止有人改了锁却忘了重生成守卫），以及防拆检查（守卫文件
+     在不在、`lib.rs` 有没有 `include!`、有没有重导出 `ABI_GUARD_FUNCTIONS`，任一
+     缺失都红）。它还核对锁文件本身没被改成某个标签从没发布过的形状。
+     `tools/test_check_abi.py` 另有 16 条自测，证明门禁真的会拦。
+  4. `docs/abi-timeline.md` 由 `--render-timeline` 从锁文件生成，是给人看的
+     「哪个接口是哪一版加的」总表；它过期 CI 也红。
+- **加一个新函数的标准流程：**
+  1. 在 `rci.h` 写原型，上方注释块加 `@since ABI n (当前 ABI 版本) (今天的日期)`。
+     **不要**为了加函数而把顶部 `ABI version` 往上抬——只有不兼容的 ABI 才抬版本。
+  2. Rust 侧写 `#[no_mangle] pub extern "C" fn`，文档注释加 `ABI n, added 日期.`。
+  3. 若返回结构化 JSON，在 `abi-shapes.json` 加对应条目。
+  4. `python3 tools/check_abi.py --add` 冻结它（会重写 `abi-lock.json` 并重生成
+     `abi_guard_generated.rs`），再 `--render-timeline` 重生成总表。三个文件一起提交。
+  5. `python3 tools/gen_signatures.py --check` 看缺了哪条 Java 声明，按 `--java`
+     补上。Python 封装不用动——它读头文件。
+  6. 提交。CI 会再核对六处一致。
+
+当前的完整时间线见 [`abi-timeline.md`](abi-timeline.md)（ABI 1 的 7 个函数、
+ABI 2 的 10 个函数、ABI 3 的 5 个函数，共 22 个）。
 
 ---
 

@@ -122,3 +122,37 @@ curl-impersonate 里会改变线上字节的伪装字段，已经接到公开的
 - **测试**：`bindings/ffi/tests/abi.rs` 新增 4 个（head+chunk 顺序、回调中止、
   无回调消费、自签证书默认拒绝/insecure 通过）；`tests/shapes.rs` 新增两个返回形状。
   `cargo test -p rust-curl-impersonate-ffi` 32+9 项全绿。
+
+## 2026-12-03 扩展位回归：五道门禁
+
+缺口不是某一条记录的问题，而是"改动后没有全量核对"。现在五道门禁迭加：
+
+1. `tests/extensions.rs::every_record_reproduces_its_captures_extension_set`
+   —— 逐记录开本地 socket 读真实 ClientHello，逐扩展与 `tools/capture/raw`
+   的抓包比对。负向验证：去掉补丁构建后，它点名 `chrome153–160/chromium157`
+   缺 4832、`utls_chrome58/62/70/360_11_0` 缺 30032，并报告 ML-DSA 记录建不出。
+2. `REQUIRED_EXTENSIONS`（同测试文件）—— 4832/30032/51764 即使 `deviations`
+   说"发不了"也必须上线；清单被断言等于"声明这些 id 的记录集合"
+   （`required_extension_list_covers_every_declaring_record`）。
+3. `tools/check_extensions.py` —— 抓包里有、记录既没声明也没解释的扩展即失败。
+   负向验证：删掉 chrome158 的 4832 声明后它报 `chrome158: [4832]`。
+4. `tools/check_regression_baseline.py` + `tools/regression-baseline.json`
+   （291 条记录 × 18 个字段）—— 任何静默漂移按记录名和字段报出。
+   负向验证：改 chrome160 的扩展集一条，它报 `extensions changed` 并给出前后值。
+5. `tools/capture/check_new_versions.py` —— 实测发现库内缺 Chrome 161
+   （161.0.8196.0 Canary）与 Firefox 163/164，并打印下一步抓包命令。
+
+CI 的 `test` job 与 release 的 `test` job 都接入 2/3/4；1 随 `cargo test` 自动跑。
+另加第 6 道 `tools/check_escape_hatches.py`：豁免清单（REQUIRED_EXTENSIONS 行数、
+抓包差异豁免 21/41、生成器 SUPPORTED_EXTENSIONS 计数）任何增长都必须显式
+`--update`，防止门禁靠偷偷加 skip 变成永远通过。
+文档：`docs/extension-watch.md` 第四节、`docs/testing.md` 新增"扩展位回归"。
+
+端到端：CFT 161 抓包 → `gen_fingerprints.py` → 三道门禁 → 记录入库。
+- 门禁自测 `tools/test_check_extensions.py` + CI 步骤：改坏抓包/基线/计数后
+  三道新门禁都必须失败（3/3 通过）；静默通过的门禁比没有更糟。
+- 端到端验证：`check_new_versions.py` 实测发现 Chrome 161.0.8196.0 Canary 与
+  Firefox 163/164 未入库，正在下载 CFT 161 抓包，走"抓包 → 生成 → 门禁"全流程。
+- 端到端完成：CFT Chrome 161.0.8196.0（Canary）已抓包入库为 `chrome161`
+  （JA4 `t13d1519h2_8daaf6152771_3d1b1b7bef36`，21 扩展含 4832/51764/41），
+  三道门禁各自触发并放行；证据 `goal-evidence/regression-gates/2026-12-03-e2e.txt`。

@@ -51,8 +51,10 @@
 Chrome 156+ 抓包里的扩展 51764（draft-ietf-tls-trust-anchors）现在按原始标识符列表发送：
 `gen_fingerprints.py` 从扩展数据里取出列表，记录写入 `tls.trust_anchors`，emulation
 通过 BoringSSL 的 `SSL_set1_requested_trust_anchors` 发出。扩展 4832（server padding
-request）需要 `SSL_set_server_padding_request`，本仓库内置的 BoringSSL 版本还没有这个
-API，仍保留在记录的 `deviations` 里。
+request）、空负载 ChannelID（30032）、精确长度的 padding（21）与 ML-DSA/签名算法
+GREASE 由 `vendor/btls-sys` 自带的一份 BoringSSL 补丁实现，**每次 `cargo build`
+都会应用**；它们已经在 chrome153–160、chromium157、tlsclient_chrome152 与
+utls_chrome58/62/70 的记录上实测发出，JA4 与抓包一致。
 
 唯一实质缺口是**真实 ECH**：Chromium 119+ 在拿到 DNS HTTPS 记录里的 ECHConfig
 后会发加密的 inner ClientHello；本仓库只能发 ECH grease。对没有配置 ECH 的站点，
@@ -88,7 +90,7 @@ API，仍保留在记录的 `deviations` 里。
 |---|---|---|
 | 库 | libcurl-impersonate（C ABI） | Rust crate（rlib） |
 | 命令行 | `curl-impersonate` + 各浏览器 wrapper 脚本 | 无 bin target；`examples/` 有 8 个演示程序 |
-| C ABI 共享库 | ✅ | ✅ `bindings/ffi`（cdylib + `rci.h`，ABI v2：17 个导出函数，覆盖 profile 查询、带选项建客户端、请求头、二进制响应、HTTP/3、活动记录、运行时指纹注册；CI 校验头文件与导出表一致） |
+| C ABI 共享库 | ✅ | ✅ `bindings/ffi`（cdylib + `rci.h`，ABI v3：22 个导出函数，覆盖 profile 查询、带选项建客户端、请求头、二进制响应、HTTP/3、活动记录、运行时指纹注册；CI 校验头文件与导出表一致） |
 | 预编译二进制 / CI | ✅ 多平台 release | ✅ `.github/workflows/release.yml`，`v*` tag 产出 9 个平台的 cdylib（桌面/服务器目标另附 `echo`）与 `SHA256SUMS` |
 | 官方 Python/Node 绑定 | curl_cffi、impers | ❌ 不内置；C ABI v2 已是可直接封装的完整接口 |
 
@@ -98,7 +100,7 @@ API，仍保留在记录的 `deviations` 里。
 - `cargo build --release --examples`：通过，`echo` 等示例是可执行二进制（约 9.9 MB，
   BoringSSL 静态链接）。
 - `cargo build -p rust-curl-impersonate-ffi --release`：通过，产出
-  `librust_curl_impersonate_ffi.so`（约 9.9 MB），动态导出 17 个 `rci_*` 函数，
+  `librust_curl_impersonate_ffi.so`（约 9.9 MB），动态导出 22 个 `rci_*` 函数，
   与 `rci.h` 声明逐一对应（CI 与 release 都用 `nm -D`/`dumpbin` 校验）。
 - Python `ctypes` 调用 `rci_get("chrome150", "https://tls.peet.ws/api/all")`：
   HTTP 200、`h2`、UA `Chrome/150.0.0.0`、JA4 `t13d1516h2_8daaf6152771_d8a2da3f94cd`、

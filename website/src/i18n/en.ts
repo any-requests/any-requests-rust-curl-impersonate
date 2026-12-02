@@ -107,7 +107,7 @@ export const en: Messages = {
         ["PHP", "FFI"],
         ["Swift / Dart", "FFI, or depend on Rust directly"],
       ],
-      tail: "17 exported functions cover: listing and querying profiles, creating a client with options (timeouts/proxy/default headers/redirects), per-request headers, binary-safe responses, HTTP/3, request activity logging, and runtime registration of fingerprints.",
+      tail: "22 exported functions cover: listing and querying profiles, creating a client with options (timeouts/proxy/default headers/redirects/insecure), per-request headers, streaming responses, WebSockets, binary-safe responses, HTTP/3, request activity logging, and runtime registration of fingerprints.",
       fullTable: "The full table is on the {link}.",
       usageLink: "Usage page",
     },
@@ -480,13 +480,13 @@ export const en: Messages = {
     },
     ffi: {
       kicker: "Calling from non-Rust languages",
-      title: "C ABI: 17 functions, enough for a usable wrapper",
+      title: "C ABI: 22 functions, enough for a usable wrapper",
       lede: "{ffi} exports a C ABI shared library any language that calls C can use. Beyond sending requests it lists available profiles, reads metadata, creates a client with options, adds per-request headers, returns a binary-safe body, sends over HTTP/3 and registers fingerprint records at runtime. Every archive on the download page carries rci.h and a ready python/demo.py.",
       comments: {
         python: "# Python: unzip the archive, point RCI_LIB at the shared library in lib/\n",
         others: "# Other languages: include rci.h and link the same library\n",
       },
-      owned: "The full function table is in the archive's {readme}, along with the binding caveats (blocking calls, string ownership, error JSON). The archive also ships two ready-made wrappers — {python} (parses rci.h and applies all 17 signatures) and {java} (JNA, buildable with mvn package); per-language hookups and measured results are in the archive's {embedding}.",
+      owned: "The complete per-function reference is the archive's {nativeApi}, the summary is in its {readme}, along with the binding caveats (blocking calls, string ownership, error JSON). The archive also ships two ready-made wrappers — {python} (parses rci.h and applies all 22 signatures) and {java} (JNA, buildable with mvn package); per-language hookups and measured results are in the archive's {embedding}.",
     },
     next: {
       kicker: "Next",
@@ -600,12 +600,12 @@ export const en: Messages = {
     },
     patch: {
       kicker: "How to use the patch",
-      title: "Patching is a build option",
+      title: "The patch is already in the default build",
       comments: {
-        build: "# Generate the patched BoringSSL source tree and export the build variables\n",
-        nopatch: "// Without the patch: cfg(chrome_4832) is off, extension 4832 is not sent, nothing else changes\n",
+        build: "# The default build already carries the patch (vendor/btls-sys applies it); no extra step\n",
+        nopatch: "// These variables are only needed when linking an untouched crates.io btls-sys\n",
       },
-      lede: "The patch adds three capabilities in about fifty lines: extension 4832, ML-DSA's three code points, and GREASE on the signature algorithm list. With it, {echo} against tls.peet.ws matches the capture byte for byte: {tls}. Details are in {readme}, the Chinese version {zh}.",
+      lede: "The patch adds five capabilities in about 120 lines: extension 4832, an empty ChannelID (30032), exact-length padding (21), ML-DSA's three code points, and GREASE on the signature algorithm list. vendor/btls-sys applies it on every cargo build, so {echo} against tls.peet.ws matches the capture byte for byte: {tls}. Details are in {readme}, the Chinese version {zh}.",
       readme: "README",
       zhReadme: "here",
     },

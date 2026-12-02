@@ -1,0 +1,46 @@
+# C ABI 时间线
+
+这份表由 `python3 tools/check_abi.py --render-timeline` 从
+`bindings/ffi/abi-lock.json` 生成，**不要手改**；CI 会对照锁文件检查它是否过期。
+它记录每个 `rci_*` 导出函数是在哪个 ABI 版本、哪一天进入公共契约的。
+
+- 当前 ABI 版本：**3**
+- 已冻结函数：**22** 个
+- 规则：已发布的函数签名与返回 JSON 形状不可变更；新能力只能以新函数加入。
+
+## ABI 1 — 2026-11-12（7 个函数）
+
+| 函数 | 返回值 | 参数 |
+|---|---|---|
+| `rci_client_free` | `void` | `RciClient *` |
+| `rci_client_new` | `RciClient *` | `const char *` |
+| `rci_get` | `char *` | `const char *, const char *` |
+| `rci_last_error` | `const char *` | `void` |
+| `rci_request` | `char *` | `RciClient *, const char *, const char *, const uint8_t *, size_t` |
+| `rci_string_free` | `void` | `char *` |
+| `rci_version` | `uint32_t` | `void` |
+
+## ABI 2 — 2026-11-25（10 个函数）
+
+| 函数 | 返回值 | 参数 |
+|---|---|---|
+| `rci_client_activity` | `char *` | `RciClient *` |
+| `rci_client_last_headers` | `char *` | `RciClient *` |
+| `rci_client_new_with_options` | `RciClient *` | `const char *, const char *` |
+| `rci_client_profile` | `char *` | `RciClient *` |
+| `rci_http3_get` | `char *` | `const char *, const char *, const char *, const char *` |
+| `rci_load_fingerprints` | `char *` | `const char *` |
+| `rci_profile_info` | `char *` | `const char *` |
+| `rci_profiles` | `char *` | `void` |
+| `rci_request_with` | `char *` | `RciClient *, const char *, const char *, const char *, const char *` |
+| `rci_targets` | `char *` | `void` |
+
+## ABI 3 — 2026-12-03（5 个函数）
+
+| 函数 | 返回值 | 参数 |
+|---|---|---|
+| `rci_request_stream` | `char *` | `RciClient *, const char *, const char *, const char *, const char *, RciHeadCallback, RciChunkCallback, void *` |
+| `rci_websocket_close` | `char *` | `RciClient *` |
+| `rci_websocket_open` | `char *` | `RciClient *, const char *, const char *` |
+| `rci_websocket_recv` | `char *` | `RciClient *` |
+| `rci_websocket_send` | `char *` | `RciClient *, void *, size_t, int` |

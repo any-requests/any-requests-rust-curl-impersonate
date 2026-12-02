@@ -113,3 +113,20 @@ UDP ASSOCIATE 中继）由 `src/quic/testserver.rs` 的进程内服务端驱动�
 | `refresh_providers` 的序列化失败臂 | 删除 | `Fingerprint` 是纯数据，`to_string` 不可能失败，改成 `expect` |
 | `pseudo_order` 的非伪头字母 | 仍在豁免 | `pseudo_letters` 是唯一生产者且已校验，无法从外部构造 |
 
+## 扩展位回归：五道门禁一起跑
+
+覆盖率管"每一行都跑过"，扩展位门禁管"每条记录发出的握手都等于它的抓包"。
+它们互补：覆盖率抓不到"这行跑了但发错了一个扩展"。
+
+| 门禁 | 位置 | 失败时说明什么 |
+|---|---|---|
+| 线上全量核对 | `tests/extensions.rs`（随 `cargo test`） | 每条记录开本地 socket 读 ClientHello，逐扩展与抓包比对；构建丢了补丁、记录少发扩展，按记录名 + 扩展 id 报出 |
+| 必须能发的 id | `tests/extensions.rs` 的 `REQUIRED_EXTENSIONS` | 4832/30032/51764 即使 `deviations` 想说"发不了"也失败——补丁掉出构建时最容易被放过的一类 |
+| 声明完整性 | `python3 -I tools/check_extensions.py` | 抓包里有、记录既没声明也没解释的扩展 |
+| 形态冻结 | `python3 -I tools/check_regression_baseline.py` | 重新生成记录时任何静默漂移，按记录名和字段报出 |
+| 新版本发现 | `python3 -I tools/capture/check_new_versions.py` | 官方版本列表里比库更新的 Chrome/Firefox 构建 |
+| 豁免不膨胀 | `python3 -I tools/check_escape_hatches.py` | 上面几处"允许的例外"清单计数变化必须显式 `--update`，防止门禁靠加 skip 偷偷失效 |
+| 门禁自测 | `python3 -I tools/test_check_extensions.py` | 用改坏的数据验证每个新门禁确实会失败（静默通过的门禁比没有更糟） |
+
+`tests/extensions.rs` 用 `tokio` 多线程运行时串行建连接，242 条记录在普通
+CI runner 上约几秒；它不联网（peer 只 accept 后读一帧就关），所以离线可跑。

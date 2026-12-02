@@ -115,7 +115,7 @@ export const zh = {
         ["PHP", "FFI"],
         ["Swift / Dart", "FFI 或 Rust 直接依赖"],
       ],
-      tail: "17 个导出函数覆盖：列出与查询 profile、带选项建客户端（超时/代理/默认头/重定向）、逐请求加头、二进制安全的响应、HTTP/3、请求活动记录、运行时注册指纹。",
+      tail: "22 个导出函数覆盖：列出与查询 profile、带选项建客户端（超时/代理/默认头/重定向/insecure）、逐请求加头、流式响应、WebSocket、二进制安全的响应、HTTP/3、请求活动记录、运行时注册指纹。",
       usageLink: "用法页",
       fullTable: "完整表见{link}。",
     },
@@ -488,13 +488,13 @@ export const zh = {
     },
     ffi: {
       kicker: "非 Rust 调用",
-      title: "C ABI：17 个函数，够写一个可用封装",
+      title: "C ABI：22 个函数，够写一个可用封装",
       lede: "{ffi}导出一份 C ABI 共享库，任何能调 C 的语言都能用。除了发请求，它还能列出可选 profile、读元数据、带选项建客户端、逐请求加头、回传二进制 body、发 HTTP/3、以及在运行时注册指纹记录。下载页面上的每个归档都带 rci.h 和一个现成的 python/demo.py。",
       comments: {
         python: "# Python：解压归档后，把 RCI_LIB 指向 lib/ 里的共享库\n",
         others: "# 其它语言：include rci.h，链接同一个库\n",
       },
-      owned: "完整函数表见归档里的 {readme}；封装注意事项（阻塞调用、字符串所有权、错误 JSON）也写在那里。归档另外自带两套现成封装——{python}（读 rci.h 自动套用 17 条签名）和可 mvn package 的 {java}（JNA）；逐语言接法与实测记录见归档里的 {embedding}。",
+      owned: "逐函数完整参考是归档里的 {nativeApi}，摘要在 {readme}；封装注意事项（阻塞调用、字符串所有权、错误 JSON）也写在那里。归档另外自带两套现成封装——{python}（读 rci.h 自动套用 22 条签名）和可 mvn package 的 {java}（JNA）；逐语言接法与实测记录见归档里的 {embedding}。",
     },
     next: {
       kicker: "下一步",
@@ -585,7 +585,7 @@ export const zh = {
     table: {
       kicker: "字段表",
       title: "八个发不出或只能近似发出的字段",
-      lede: "「补丁后能发」指的是编译时带上 scripts/boringssl/chrome4832.patch；不带补丁也能编译，只是那几项自动不发，JA4 会与抓包差一位。",
+      lede: "「补丁后能发」指的是构建时用上 vendor/btls-sys 自带的 scripts/boringssl/chrome4832.patch（同一份 diff）；普通 cargo build、CI 与发布包都会应用它，所以默认构建就能发。换成原版 btls-sys 时这几项自动不发，JA4 会与抓包差一位，记录的 deviations 会写明。",
       headers: { field: "字段", kind: "类别", state: "状态", body: "说明" },
       states: { ok: "补丁后能发", grease: "只能发 GREASE", no: "发不出", resume: "续连时才发", out: "不在范围内", none: "不发" },
       rows: [
@@ -601,12 +601,12 @@ export const zh = {
     },
     patch: {
       kicker: "补丁怎么用",
-      title: "打不打补丁，是编译选项",
+      title: "补丁已经在默认构建里",
       comments: {
-        build: "# 生成带补丁的 BoringSSL 源码树，并导出构建变量\n",
-        nopatch: "// 不打补丁：cfg(chrome_4832) 关闭，扩展 4832 不发送，其余不变\n",
+        build: "# 默认构建就带补丁（vendor/btls-sys 自动应用），无需额外步骤\n",
+        nopatch: "// 只有在链接原版 btls-sys 时才需要手动导出这些变量\n",
       },
-      lede: "补丁只加三项能力，约五十行：扩展 4832、ML-DSA 的三个 code point、签名算法列表上的 GREASE。打完补丁后 {echo} 对 tls.peet.ws 的回显与抓包逐字节一致： {tls}。详情在 {readme}，中文版在 {zh}。",
+      lede: "补丁共五项能力、约 120 行：扩展 4832、空负载 ChannelID（30032）、精确长度 padding（21）、ML-DSA 三个 code point，以及签名算法列表上的 GREASE。它随 vendor/btls-sys 在每次 cargo build 时自动应用，所以 {echo} 对 tls.peet.ws 的回显与抓包逐字节一致： {tls}。详情在 {readme}，中文版在 {zh}。",
       readme: "README",
       zhReadme: "这里",
     },
