@@ -175,3 +175,24 @@ CI 的 `test` job 与 release 的 `test` job 都接入 2/3/4；1 随 `cargo test
   重定向语义，以及 `rci_websocket_send` 的 `payload` 是 `length` 字节而非
   NUL 结尾串。`abi-lock.json`/`abi-shapes.json`/`abi-timeline.md` 全绿不报错，
   说明只有注释在改，契约未动。
+
+## 2026-12-03 ABI 4：对齐 curl_cffi 的 API 面
+
+对照本机安装的 curl_cffi 0.15.0（`~/.local/lib/python3.12/site-packages/curl_cffi`）
+梳理其 `Session`/`RequestParams`/`WebSocket`/`ExtraFingerprints`/`Response` 公开面，
+差距与补齐状态见 `goal-evidence/cffi-api-gap-analysis.md`。
+
+新增两个函数（ABI 4，24 个函数）：
+- `rci_request_with_options(handle, method, url, options_json)`：`headers`、`body`/
+  `body_hex`、`params`（`+`/`%XX` 编码）、`json`、`form`、`auth`（Basic）、
+  `timeout_ms`、`allow_redirects`、`accept_encoding`、`http3{addr,host,path}`；
+  响应在 `rci_request` 形状上增加 `ok`/`reason`/`elapsed_ms`/`download_size`/
+  `redirect_count`/`primary_ip`/`primary_port`。
+- `rci_client_cookies(handle)`：cookie jar 的 `name/value/domain/path/secure/
+  http_only/expires`。Rust 侧 `ChangeLog` 从只存 name/value 改为解析
+  Secure/HttpOnly/Domain/Path/Max-Age/Expires，按 name+domain+path 删除。
+
+同步：`rci.h`/锁/守卫/形状/时间线/`docs/native-api.md` 全部重生成；Java/Go/Node/
+PHP/Ruby/C#/Dart 声明补齐（PHP 此前连 ABI 3 都没声明，一并补上并按 ABI 4 装载通过）；
+Python 增加 `Client.request_options`/`Client.cookies`，`smoke.py` 覆盖新路径；
+PHP 增加 `cookies()`/`requestWithOptions()` 并实测。
