@@ -274,3 +274,210 @@ Python 实测 options 展开正确、multipart 与逐请求 ja3 返回 200。
 状态表 `goal-evidence/cffi-api-gap-analysis.md`：curl_cffi 公开面 **无一项缺 Native
 路径**；仅剩两项传输层近似（HTTP/2 的 header_size 为 HTTP/1.1 尺寸的换算；
 terminate 在 poll 边界生效，不撕断已写一半的记录），均已文档化。
+
+## 2026-12-03 curl_cffi 0.17.1b1 对照：DNS/DoH、头删除、`"safe"` 重定向、PEM 证书
+
+clone curl_cffi 0.17.1b1（commit `46da6d0`）逐项比对后补齐的最后一批：
+
+- **`headers={"Name": None}`**：handle 与逐请求都支持"删除"语义（`""` 仍是发送空值）。
+  wreq 新增 `RequestBuilder::remove_header` 与 `RemovedHeaders` 扩展，
+  `ConfigService` 在合并客户端默认头**之后**再删，因此连预设的 `accept-language`
+  也能删；扩展随重定向请求一起克隆，跳转后仍生效。`json=` 不再补回被显式删除的
+  `Content-Type`。
+- **逐请求 `allow_redirects`**：`true` / `false` / `"safe"`（仅 GET/HEAD 跟随）；
+  显式 `max_redirects` 上限对齐 curl_cffi 的 30。handle 默认当时仍是"不跟随"
+  （本库既有契约，8 套绑定测试锁定；该默认已在同日第二轮改为跟随，见下）。
+- **`response_size`**：选项响应新增 `download_size + header_size`，对齐
+  `Response.response_size`。
+- **`dns` / `doh_url`**：handle 级新键。`src/dns.rs` 自带 DNS 实现：UDP 查询
+  A/AAAA、截断改走 TCP、CNAME 链解析；DoH 走 RFC 8484 POST，内部 wreq 客户端
+  继承 `insecure` 与 `ca_pem`。代理主机同样经该解析器，系统解析器不再被调用。
+- **PEM 客户端证书**：`cert_pem_base64` + `key_pem_base64`（PKCS#8），对齐
+  curl_cffi `cert=(cert, key)`；两者必须成对，和 PKCS#12 同时给出时 PEM 优先。
+- 验证：`cargo test --workspace --release` 全绿（core 310、FFI 69、shapes 12 等）；
+  新增 5 条 `src/dns.rs` 单测（UDP 服务器、TLS DoH 服务器、CNAME 链、SERVFAIL）
+  与 5 条 ABI 集成测试（`dns`/`doh_url` 端到端、非 https 拒绝、非 IP 拒绝、
+  PEM 半对拒绝）；六项门禁全过（ABI 27 函数、结构预算、扩展、来源、回归基线）。
+
+## 2026-12-03 第二轮：自省、绑定便利、逐请求连接器、默认跟随重定向
+
+第一轮列出的四组剩余差异全部处理完毕（绑定语言内部的循环式便利除外）：
+
+- **libcurl 自省有 Native 路径**：`curl_options`（handle 与逐请求）接受一张
+  有文档的数字 `CURLOPT_*` 码表，落到具名选项；不支持的码直接报错，不静默
+  忽略。`curl_infos` 接受数字 `CURLINFO_*` 码，值放在响应的 `infos` 对象里
+  （总耗时/连接耗时、上下行字节与速度、Content-Length、HTTP 版本、有效
+  method/url、重定向次数与目标、主/本地地址与端口、是否走代理、retry-after）。
+  `debug` 在响应里记录 curl 形状的 `>`/`<`/`*` 轨迹。
+- **响应新增 `request` / `request_size` / `redirect_url` / `text` / `encoding` /
+  `cached` / `infos` / `debug`**，对应 `Response.request`、`CURLINFO_REQUEST_SIZE`、
+  `CURLINFO_REDIRECT_URL`、`Response.text`/`encoding`、缓存命中与调试轨迹。
+- **`default_encoding` 与 `cache=`**：解码优先级 Content-Type charset >
+  `default_encoding` > utf-8；缓存键为 method + 规范化 URL + body 哈希，只缓存
+  成功响应（2xx/3xx），命中标 `"cached": true`。`stream_buffer_chunks` 接受并
+  文档化为兼容占位（回调模型没有 Python 侧 chunk 队列）。
+- **逐请求 `dns` / `doh_url` / 客户端证书**：需要时派生第二个连接器，通过
+  `ClientShares` 共享句柄的 cookie jar 与重定向日志；`proxy`/`interface` 本来
+  就逐请求生效。
+- **默认跟随重定向**：`follow_redirects` 默认 `true`，handle 安装带日志的
+  redirect policy，`redirect_count` 与 `rci_client_activity().redirects` 在
+  整包与逐请求两条路径上都准确；`follow_redirects: false` 停在首个 3xx，
+  `follow_safe: true` 拒绝私网/回环目标，`max_redirects` 默认 30。8 套绑定
+  测试同步改为断言"默认跟随 + 显式关闭"。
+- 代码结构：重定向策略/`ClientShares`/`redirect_target_blocked` 抽到
+  `src/redirects.rs`，`proxy_host_name` 移到 `src/dns.rs`，`src/client.rs`
+  回到 900 行预算内。
+- 验证：`cargo test --workspace --release` 全绿（core 310；FFI abi 74、
+  shapes 12）；六项门禁全过；Python smoke + pytest、Node、Go、PHP、Ruby、
+  C#、C++、Java 各套件实跑通过（Dart 本机无 SDK，改动为同构断言）。
+
+
+## 2026-12-03 第三轮：逐请求指纹别名（impersonate / akamai / perk / verify）
+
+收尾 curl_cffi `Session.request()` 签名里仍缺的逐请求参数：
+
+- **`impersonate`**：逐请求切换整条 profile。走派生连接器（`derived_client`），
+  仍共享句柄的 cookie jar 与重定向日志；未知 profile 直接报错。
+- **`akamai` / `perk`**：`akamai` 展开为 `http2_settings`/`http2_window_update`/
+  `http2_pseudo_order`；`perk`（`settings|pseudo_order|quic_transport_parameters`）
+  展开为 `http3_settings`/`http3_pseudo_order`/`quic_transport_parameters`，
+  handle 与逐请求都支持。空片段保留原设置，具名字段优先于别名；伪头顺序里的
+  逗号按 curl-impersonate 约定去掉。
+- **`verify` / `default_headers` / `cookies` / `discard_cookies`**：逐请求
+  `verify:false` 派生关闭证书校验的连接器（`true` 强制打开）；`default_headers`
+  是 `base_headers` 的 curl_cffi 名字；`cookies` 叠加在句柄 jar 之上（同名覆盖，
+  jar 本身不变）；`discard_cookies` 派生不入 jar 的连接器。逐请求 `curl_options`
+  补上 64/81（insecure）两个码。
+- 特殊 HTTP/3 GET 路径也使用派生连接器，因此逐请求 `impersonate`/`perk` 在
+  该路径同样生效。
+- 验证：新增 5 条 FFI 单测与 2 条 ABI 测试（header-echo 服务器比对 UA 确实
+  从 chrome110 换成 firefox162）；`cargo test --workspace` 全绿（FFI abi 76、
+  lib 17）；Python smoke/pytest 通过；六项门禁全过。
+
+## 2026-12-03 第四轮：真实 ECH、proxies 字典、逐请求 cookie 拆分、非 HTTP 边界
+
+收尾与 curl_cffi 的六项残余差异：
+
+- **真实 ECH**：`vendor/wreq` 的 `TlsOptions` 新增 `ech_config_list`，在
+  `setup_ssl2` 里调 BoringSSL `SSL_set1_ech_config_list`；库暴露
+  `ClientBuilder::ech_config` / `Overrides::ech_config`，ABI 接受 base64
+  `ech_config`（句柄与逐请求）。测试验证 outer SNI 变成配置的 public name、
+  持有对应密钥的服务端 `ech_accepted() == true`、坏 base64 在建连前报错。
+  不自动查 DNS HTTPS 记录，HTTP/3 拒绝该键。
+- **非 HTTP 协议**：请求路径校验 scheme，`ftp://`/`smtp://`/`telnet://` 等
+  返回 `{"error":"unsupported scheme ...: this client speaks HTTP/1.1, HTTP/2,
+  HTTP/3 and WebSocket only"}`；WebSocket 只接受 `ws/wss/http/https`。
+- **libcurl 码表**：补 `CURLOPT_SSLVERSION`（32，5=TLS1.2、6=TLS1.3）、
+  `CURLOPT_PROXYUSERPWD`（10006）、`CURLOPT_PROXYUSERNAME/PASSWORD`
+  （10175/10176）；`rci.h` 列出全部支持的 `CURLOPT_*`/`CURLINFO_*`，
+  其余码仍明确报错——这是与 libcurl 的刻意边界。
+- **`proxies` 字典**：句柄与逐请求的 `{"http"/"https"/"all"/"scheme://host"}`
+  映射，选择规则与 curl_cffi 一致（scheme → `all` → 主机专属覆盖）；
+  逐请求映射替换句柄映射，`proxy` 与 `proxies` 同用报错。新增
+  `proxy_auth`（两级），整包/流式/WebSocket 路径都套用。
+- **逐请求 cookie 拆分**：新增 `OverlayCookies`，把逐请求 cookie 在 wreq 的
+  cookie 层合并进句柄 jar，拆分按协商后的 HTTP 版本执行；`https://` 最终
+  走 HTTP/1.1 也只发一条 `Cookie`，`Set-Cookie` 仍回写句柄 jar。
+- **重定向默认**：`rci.h`/`docs/embedding.md` 写明这是 ABI 4 的可观察变化，
+  ABI 3 封装需显式 `follow_redirects:false` / `allow_redirects:false` /
+  `CURLOPT 52 = 0`。
+- 结构：新增 `src/client/jar.rs`（cookie/会话访问器）与 `src/prepare/quic_tls.rs`
+  （QUIC 侧 TLS 覆盖与版本拼写），`src/client.rs`、`src/prepare.rs` 回到预算内。
+- 验证：`cargo test --workspace` 全绿——lib 314、api 11、extensions 2、
+  fingerprints 24、providers 16、version_pool 17、wire 26、ffi lib 17、
+  abi 85、shapes 12、doc 3；`cargo clippy --workspace --all-targets --
+  -D warnings` 无告警；门禁全过：`check_abi.py`（ABI 4、27 函数签名与
+  abi-lock 一致）、`check_structure.py`（38 模块、无环、全部 ≤900 行）、
+  `audit_provenance.py`（243 条记录 0 问题）、`check_extensions.py`
+  （243 条抓包扩展全部复现）、`check_regression_baseline.py`（312 行基线
+  0 问题）、`gen_signatures.py --check`（rci.h 与 Java 绑定 27 函数一致）。
+
+## 2026-12-03 第五轮：HTTP/3 走代理、绑定透传与 ABI 4 文档收口
+
+第四轮之后剩下的「小尾巴」一次清完：
+
+- **HTTP/3 经 SOCKS5**：`Client::http3_get_via` 把句柄/逐请求选中的代理接到
+  QUIC 路径——只有 `socks5://`/`socks5h://` 且主机是 IP 时可行（UDP ASSOCIATE，
+  `socks::udp_associate` + 本地 UDP 网关转发）；`http(s)://` 代理与
+  `proxy_auth`/URL userinfo 明确报错，不再静默直连。ABI 的
+  `rci_request_with_options` 的 `http3` 分支同步套用句柄与逐请求代理选择。
+  新增 ABI 测试 `http3_rejects_an_http_proxy_and_socks_credentials`。
+- **动态绑定不再维护选项白名单**：Node/Ruby/PHP 把未知键原样交给库，由 serde
+  `deny_unknown_fields` 报 `unknown field ...`，拼写错误当场暴露；已识别的
+  `proxies`/`proxy_auth`/`no_system_proxy`/`default_headers`/`base_headers`/
+  `ech_config` 映射到 JSON 键。Ruby 的 `last_error` 还修了 Fiddle 把指针当整数
+  打印的问题（`Fiddle::Pointer.new`）。
+- **静态绑定补齐新字段并留逃生口**：Go/C#/Dart/Java 的 Options/Settings 增加
+  `proxies`、`proxy_auth`、`no_system_proxy`、`default_headers`、
+  `base_headers`、`ech_config` 与 `Extra`（重复键报错），将来 ABI 加键无需
+  重新发版；四处 `requiredAbiVersion`/`ABI_VERSION` 由 2/3 统一为 4。
+- **文档与镜像收口**：`rci.h` 补 `base_url` 键；`docs/embedding.md` 的 ABI 版本
+  段改为「封装断言 >= 4，ABI 3 加 5 个函数，ABI 4 加 5 个函数并改默认跟随
+  重定向」；`docs/wrapper-guide.md`、两份 README、`website/public/agent.md`
+  的记录/函数/测试数字按本轮实测刷新（48 预置 + 312 条记录 = 360 个可选名，
+  ABI 4/27 函数，9 套绑定）；skill 源仓库与站点镜像同步（api.md 重写为 ABI 4
+  逐函数契约、verify_abi.py 检查 ABI 4 的 27 个导出、ABI 3 库按 22 个导出的下限放行、assets 换成当前绑定）。
+- 验证：`cargo test --workspace` 528 项全绿（lib 314、api 11、extensions 2、
+  fingerprints 24、providers 16、version_pool 17、wire 26、ffi lib 17、
+  abi 86、shapes 12、doc 3）；`cargo clippy --workspace --all-targets --
+  -D warnings` 与 `cargo fmt --check` 干净；门禁全过（ABI 4/27、
+  38 模块无环、243 条记录 0 问题、312 行基线 0 问题、签名一致）。
+  绑定实测：Python 21+1skip + smoke 全过、Java 18（17 跑 1 skip）、
+  Go 16、Node 17（16 跑 1 skip）、PHP 33、Ruby 38、C++ 37、C# 41、
+  Dart 32（31 跑 1 skip；SDK 3.14.2 本地实测，修掉 ABI 3/4 查询函数返回类型
+  写成裸 `Pointer` 的编译错误，`dart analyze` 零告警，测试从仓库根、绑定目录
+  与解包归档三种布局都能跑）。skill 的 `verify_abi.py` 对本机 ABI 4 库 18 项
+  全过，另用一个导出了 22 个符号、`rci_version()==3` 的 C 替身验证 ABI 3
+  分支 15 项全过；`check_agent_entry.py` 确认镜像 30 个文件与归档一致。
+
+## 2026-12-03 第六轮：按 curl_cffi 0.17.1b1 审查逐项补齐
+
+对照 `goal-evidence/curl-cffi-capability-audit-2026-12-03.md` 的缺口表逐项实现：
+
+- **Cookie 作用域（4.1）**：`ChangeLog::cookies_with` 按 RFC 6265 过滤
+  domain-match（host-only/IP 子域）、path-match、Secure 与过期项；`Set-Cookie`
+  的默认 Path 与 Domain 校验同步收紧。
+- **逐响应 `history`（4.2）**：`FetchedResponse` 记录本请求跟随的重定向，
+  JSON 输出 `[{"status","url"}]`；不再复用句柄累计日志。
+- **逐请求 `extra_fp`（4.6）**：`RequestOptions` 补齐 16 个字段（`permute_extensions`、
+  `sigalgs`、`pre_shared_key`、`trust_anchors`、`delegated_credentials`、
+  `key_shares_limit`、`key_usage_no_check`、`form_boundary`、`split_cookies`、
+  以及 7 个 `http3_*`/QUIC 键），逐请求覆盖与句柄同源。
+- **HTTP 版本控制（4.7）**：句柄与逐请求新增 `http_version`（`1.1`/`2.0`/`2tls`/
+  `2_prior_knowledge`）；明文 `2.0` 实测发出 h2c prior-knowledge preface；
+  `2tls` 拒绝 `http://`；`1.0`/`3` 明确报错。
+- **重试延迟（4.8）**：`wreq::retry::Policy` 增加 `delay`/`jitter`/`backoff`
+  （linear/exponential），重试层返回可 sleep 的 future；ABI 增加
+  `retry_delay_ms`/`retry_jitter_ms`/`retry_backoff`，Python 绑定加
+  `RetryStrategy`。
+- **缓存文件后端（4.9）**：`cache.dir` 用 FNV-1a 文件名落盘，跨句柄/进程复用，
+  原子写（临时文件 + rename）。
+- **HTTP/3 请求面（4.4）**：新增 `Client::http3_request(_via)` 与
+  `H3Endpoint::request_with(method, headers, cookies, body)`；调用方头覆盖/
+  删除预设头，body 写成 DATA 帧，cookie 按 jar 作用域与预设拆分规则生成。
+  FFI 的逐请求 `http3` 接受 method/headers/body/json/form/cookies/auth/
+  accept_encoding/referer，响应补齐 `version:"HTTP/3.0"`、`url`、`headers`
+  与详细尺寸键，`Set-Cookie` 回写 jar；只拒绝 multipart `files` 与逐请求
+  `ech_config`。核心新增 `src/client/http3.rs`（client.rs 回到 900 行内）。
+- 验证：`cargo test --workspace --no-fail-fast` 541 项全绿（lib 321、api 11、
+  extensions 2、fingerprints 24、providers 16、version_pool 17、wire 26、
+  ffi lib 19、abi 90、shapes 12、doc 3）；`cargo clippy --workspace
+  --all-targets -- -D warnings`、`cargo fmt --check` 干净；门禁全过
+  （`check_abi.py` ABI 4/27、`check_structure.py` 39 模块无环、provenance/
+  extensions/baseline/escape-hatches 均为 0 问题、`gen_signatures.py --check`、
+  `render_api_reference.py` 27 函数）。新增端到端 QUIC 测试
+  `a_post_with_headers_cookies_and_a_body_reaches_the_server`，在真实
+  握手上验证 POST、头覆盖/删除、cookie 与 body 到达服务端。
+
+## 2026-12-03 并行会话协调：ABI 5 归 rust-curl-impersonate-9f
+
+另一个会话（uds `/run/user/1000/cc-socks/471043.sock`，名称 `rust-curl-impersonate-9f`）
+在 `bindings/ffi/src/lib.rs` 写 ABI 5（`rci_request_start/poll/job_free`，
+随即 `rci_request_upload`），并且顺带重写了本会话在 ABI 4 提交的部分结构
+（`multipart_form` 签名、`rci_request_with_options` 内部）。已通过 SendMessage
+声明：本会话的改动止于 `3109ee1`，ABI 5 及其后续（upload、curl_options、
+trust_env/no_system_proxy、async job）全归对方；并指出对方踩到的
+`check_abi.py rust_type()` 未映射 `RciRequestJob` 导致 guard E0308 的问题。
+
+本会话在对方在途代码上复验：`cargo build -p rust-curl-impersonate-ffi` 通过，
+FFI 测试 92 + 19 + 12 全绿，说明 ABI 4 功能未因其重写而回归。
