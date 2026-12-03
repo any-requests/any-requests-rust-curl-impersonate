@@ -628,11 +628,15 @@ class Response:
 
     @property
     def ok(self) -> bool:
-        # The ABI's `ok` is authoritative when present (it is `status < 400`,
-        # the `requests` rule); otherwise fall back to the 2xx range.
+        """curl_cffi's `Response.ok`: 200 <= status < 400."""
         if "ok" in self.raw:
             return bool(self.raw["ok"])
-        return 200 <= int(self.raw.get("status", 0)) < 300
+        return 200 <= int(self.raw.get("status", 0)) < 400
+
+    @property
+    def reason(self) -> str:
+        """The status reason phrase; "" when the ABI did not report one."""
+        return str(self.raw.get("reason", ""))
 
     @property
     def body_is_text(self) -> bool:
@@ -667,6 +671,25 @@ class Response:
     def json(self) -> Any:
         """Parse the body as JSON (text bodies only)."""
         return json.loads(self.text)
+
+    def raise_for_status(self) -> "Response":
+        """Raise `RciError` unless 200 <= status < 400 (curl_cffi's rule)."""
+        if not self.ok:
+            raise RciError(f"HTTP Error {self.raw.get('status')}: {self.reason}")
+        return self
+
+    @property
+    def cookies(self) -> dict[str, str]:
+        """The `Set-Cookie` name/value pairs this response carried."""
+        out: dict[str, str] = {}
+        for key, value in self.raw.get("headers", []):
+            if key.lower() != "set-cookie":
+                continue
+            pair = value.split(";", 1)[0]
+            name, _, val = pair.partition("=")
+            if name.strip():
+                out[name.strip()] = val.strip()
+        return out
 
 
 # ---------------------------------------------------------------------------
