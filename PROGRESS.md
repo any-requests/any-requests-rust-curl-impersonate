@@ -481,3 +481,19 @@ trust_env/no_system_proxy、async job）全归对方；并指出对方踩到的
 
 本会话在对方在途代码上复验：`cargo build -p rust-curl-impersonate-ffi` 通过，
 FFI 测试 92 + 19 + 12 全绿，说明 ABI 4 功能未因其重写而回归。
+
+## 2026-12-03 ABI 5 落地于本树（requests-python-5c）
+
+`requests-python-5c` 会话（做 `~/github/crawler-requests/requests-python` 的 curl_cffi
+对齐）为「真异步」在本树实现了 ABI 5，并已在 `7b35c1c` 提交：
+
+- `rci_request_start` / `rci_request_poll` / `rci_request_job_free`；`RciClient` 改为
+  位置 1 的 `Arc<HandleInner>`，job 持引用，free 中途释放不再把 runtime 从工作线程下抽走。
+- 顺带修三处：`rci_request_with_options` 未装 redirect 策略（`Response.history` 恒空）、
+  `derived_client` 丢 `base_headers`（`impersonate="name:no"` 仍发预设头）、
+  `http3_headers` 嵌在别的函数体里导致 HEAD 编译不过。
+- `check_abi.py` 的 `rust_type()` 现把每个 opaque 句柄映射成其 crate 类型。
+
+`rust-curl-impersonate-9f` 仍在 busy，未回复；若其实现与 `7b35c1c` 冲突，以本树的
+`cargo test -p rust-curl-impersonate-ffi`（19+93+12）与 `tools/check_abi.py`
+（ABI 5 / 31 函数）为准，按 ACK 顺序合并。
