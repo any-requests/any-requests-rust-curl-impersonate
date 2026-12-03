@@ -63,7 +63,7 @@ KEY_MEANING = {
     "elapsed_ms": "wall-clock time of the request, in milliseconds.",
     "download_size": "response body size in bytes.",
     "upload_size": "request body size in bytes, including a multipart form's encoded length; 0 only for a body streamed from a reader.",
-    "header_size": "the status line, each header field and the terminating blank line, in bytes.",
+    "header_size": "the status line, each header field and the terminating blank line, in bytes; exact for HTTP/1.x, and the same fields' HTTP/1.1 size over HTTP/2 (curl's convention).",
     "redirect_count": "how many redirects the handle had followed when the response arrived.",
     "primary_ip": "the address the request reached; null when the transport does not report it.",
     "primary_port": "the port of `primary_ip`; null when `primary_ip` is null.",

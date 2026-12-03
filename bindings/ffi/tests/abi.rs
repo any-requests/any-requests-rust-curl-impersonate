@@ -332,9 +332,21 @@ fn terminate_stops_a_request_while_the_body_is_arriving() {
         let _ = unsafe { take(rci_client_terminate(handle)) };
     });
     let started = std::time::Instant::now();
-    let reply = unsafe { take(rci_request(handle, c"GET".as_ptr(), cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(), std::ptr::null(), 0)) };
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
     assert_eq!(reply["error"], "terminated", "{reply}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(3), "took {:?}", started.elapsed());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "took {:?}",
+        started.elapsed()
+    );
     terminator.join().unwrap();
     rci_client_free(handle);
 }
@@ -380,6 +392,10 @@ fn request_sizes_are_reported() {
     };
     assert_eq!(reply["status"], 200, "{reply}");
     assert_eq!(reply["upload_size"], 3, "the three bytes of the body");
+    // `header_size` is the exact wire bytes of the status line, each field and
+    // the terminating blank line, verified against the server's own string.
+    let expected = LOCAL_SERVER_HEAD.replace("{len}", "3");
+    assert_eq!(reply["header_size"], expected.len(), "header_size vs wire: {reply}");
     // A multipart form's encoded length is known, so it is reported too.
     let multipart = serde_json::json!({"files": [["a", "text", null]]}).to_string();
     let reply = unsafe {
@@ -551,6 +567,11 @@ fn calls_from_inside_a_runtime_do_not_abort() {
     });
     assert!(created["error"].is_string());
 }
+
+/// The exact header block `local_server` writes for a plain GET, so a test can
+/// assert `header_size` against the wire bytes rather than a decoded field map.
+const LOCAL_SERVER_HEAD: &str =
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {len}\r\nSet-Cookie: id=1; Path=/\r\nConnection: close\r\n\r\n";
 
 /// A tiny HTTP/1.1 server that answers one request per connection, so the
 /// request paths can be exercised without the Python test server.

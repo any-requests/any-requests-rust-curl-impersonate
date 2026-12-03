@@ -609,7 +609,12 @@ class Response:
         if "error" in reply:
             raise RciError(str(reply["error"]))
 
-    _FIELDS = ("status", "version", "url", "headers", "body", "body_is_text")
+    _FIELDS = (
+        "status", "version", "url", "headers", "body", "body_is_text",
+        # Present on the rci_request_with_options response.
+        "ok", "reason", "elapsed_ms", "download_size", "upload_size",
+        "header_size", "redirect_count", "primary_ip", "primary_port",
+    )
 
     def __getattr__(self, item: str) -> Any:
         if item in Response._FIELDS:
@@ -623,6 +628,10 @@ class Response:
 
     @property
     def ok(self) -> bool:
+        # The ABI's `ok` is authoritative when present (it is `status < 400`,
+        # the `requests` rule); otherwise fall back to the 2xx range.
+        if "ok" in self.raw:
+            return bool(self.raw["ok"])
         return 200 <= int(self.raw.get("status", 0)) < 300
 
     @property

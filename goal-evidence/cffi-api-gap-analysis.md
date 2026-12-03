@@ -59,8 +59,10 @@ underlying transport, not a missing call:
 1. **`upload_size`** is the request body's byte count, including a multipart
    form's real encoded length (the form computes it before sending). A body the
    transport streams from a reader has no count and reports 0.
-2. **`header_size`** is reconstructed from the decoded header fields rather than
-   read from the wire (the transport does not expose the raw status line).
+2. **`header_size`** is reconstructed from the status and the decoded fields.
+   That is exact for HTTP/1.x — asserted against a server whose header block is
+   a known string, 65 bytes both ways — and for HTTP/2 it is the size of the
+   same headers in HTTP/1.1 form, which is the convention curl reports.
 3. **`Session.terminate`** stops the exchange, not just the handshake: the
    guard covers the send and every body read (whole-body and streaming), so a
    terminate while the body is still arriving returns `{"error":"terminated"}`
