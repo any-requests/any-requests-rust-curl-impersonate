@@ -74,7 +74,7 @@ namespace RciTests
                 Check("every function rci.h declares is imported",
                       declared.Except(bound).Any() == false,
                       string.Join(", ", declared.Except(bound)));
-                Check("rci.h exposes 22 functions", declared.Count == 22, declared.Count.ToString());
+                Check("rci.h exposes 27 functions", declared.Count == 27, declared.Count.ToString());
             }
             else
             {
@@ -169,6 +169,22 @@ namespace RciTests
                           cookieEcho.GetProperty("headers").GetProperty("cookie").GetString()?.Contains("sid=abc123") == true,
                           cookieEcho.GetProperty("headers").GetProperty("cookie").GetString() ?? "");
                     Check("the cookie change is recorded", persistent.Activity()["cookies"].Count > 0);
+                }
+
+                // -- ABI 4: options, cookies, terminate ----------------------
+                using (var modern = library.Client("chrome150"))
+                {
+                    var optionsReply = modern.RequestWithOptions("POST", Base + "/echo",
+                        new Dictionary<string, object> { ["json"] = new Dictionary<string, object> { ["a"] = 1 } });
+                    Check("request_with_options reaches the server", optionsReply.Status == 200, optionsReply.Text);
+                    Check("the handle reports its options", modern.Options().Contains("\"options\""));
+                    modern.Get(Base + "/cookie");
+                    Check("the cookie jar carries attributes", modern.Cookies().Contains("\"domain\""));
+                    modern.Terminate();
+                    Expect<RciException>("a terminated handle refuses the next call", "terminated",
+                        () => modern.Get(Base + "/index.html"));
+                    modern.ResetTerminate();
+                    Check("reset lets the handle send again", modern.Get(Base + "/index.html").Status == 200);
                 }
 
                 Check("wire profile", client.WireProfile() == "chrome150", client.WireProfile());

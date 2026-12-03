@@ -162,6 +162,42 @@ class RciClient
     @rci.response(text, 'request_with')
   end
 
+  # One request with the per-request options object (rci_request_with_options).
+  def request_with_options(method, url, options = {})
+    check
+    encoded = options.nil? || options.empty? ? nil : JSON.generate(options)
+    text = @rci.take_string(
+      @rci.functions[:rci_request_with_options].call(@handle, method, url, encoded)
+    )
+    @rci.response(text, 'request_with_options')
+  end
+
+  # The options the handle was built from (rci_client_options).
+  def options
+    check
+    @rci.json(@rci.take_string(@rci.functions[:rci_client_options].call(@handle)), 'options')['options']
+  end
+
+  # The cookie jar with attributes (rci_client_cookies).
+  def cookies
+    check
+    @rci.json(@rci.take_string(@rci.functions[:rci_client_cookies].call(@handle)), 'cookies')['cookies']
+  end
+
+  # Stop an in-flight request on another thread (rci_client_terminate).
+  def terminate
+    check
+    reply = @rci.json(@rci.take_string(@rci.functions[:rci_client_terminate].call(@handle)), 'terminate')
+    raise RciSupport::Error, reply['error'] if reply['error']
+  end
+
+  # Clear the terminate flag (rci_client_reset_terminate).
+  def reset_terminate
+    check
+    reply = @rci.json(@rci.take_string(@rci.functions[:rci_client_reset_terminate].call(@handle)), 'reset_terminate')
+    raise RciSupport::Error, reply['error'] if reply['error']
+  end
+
   def get(url)
     request('GET', url)
   end

@@ -220,6 +220,57 @@ class Client {
     }
   }
 
+  /// One request with the per-request options object (rci_request_with_options).
+  Reply requestWithOptions(String method, String url, Map<String, dynamic> options) {
+    _check();
+    final methodPointer = method.toNativeUtf8();
+    final urlPointer = url.toNativeUtf8();
+    final optionsPointer = options.isEmpty ? nullptr.cast<Utf8>() : jsonEncode(options).toNativeUtf8();
+    try {
+      final reply = _library.takeString(
+          _library._requestWithOptions(_handle, methodPointer, urlPointer, optionsPointer));
+      return _library.decodeReply(reply, 'request_with_options');
+    } finally {
+      malloc.free(methodPointer);
+      malloc.free(urlPointer);
+      if (optionsPointer != nullptr) malloc.free(optionsPointer);
+    }
+  }
+
+  /// The options the handle was built from (rci_client_options).
+  Map<String, dynamic> options() {
+    _check();
+    final decoded = _library.decodeJson(
+        _library.takeString(_library._clientOptions(_handle)), 'options');
+    return ((decoded['options'] as Map?) ?? const {}).cast<String, dynamic>();
+  }
+
+  /// The cookie jar with attributes (rci_client_cookies).
+  List<Map<String, dynamic>> cookies() {
+    _check();
+    final decoded = _library.decodeJson(
+        _library.takeString(_library._cookies(_handle)), 'cookies');
+    return (((decoded['cookies'] as List?) ?? const []) as List)
+        .map((row) => (row as Map).cast<String, dynamic>())
+        .toList();
+  }
+
+  /// Stop an in-flight request on another thread (rci_client_terminate).
+  void terminate() {
+    _check();
+    final reply = _library.decodeJson(
+        _library.takeString(_library._terminate(_handle)), 'terminate');
+    if (reply['error'] != null) throw RciException(reply['error'].toString());
+  }
+
+  /// Clear the terminate flag (rci_client_reset_terminate).
+  void resetTerminate() {
+    _check();
+    final reply = _library.decodeJson(
+        _library.takeString(_library._resetTerminate(_handle)), 'reset_terminate');
+    if (reply['error'] != null) throw RciException(reply['error'].toString());
+  }
+
   Reply get(String url) => request('GET', url, null);
 
   Reply post(String url, String body) => requestWithHeaders('POST', url, body: body);

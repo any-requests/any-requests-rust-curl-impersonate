@@ -46,7 +46,7 @@ if File.exist?(HEADER)
   bound = Rci::DECLARATIONS.keys.map(&:to_s).uniq
   check('the binding declares every function rci.h declares', (declared - bound).empty?,
         (declared - bound).join(', '))
-  check('rci.h exposes 22 functions', declared.size == 22, declared.size.to_s)
+  check('rci.h exposes 27 functions', declared.size == 27, declared.size.to_s)
 else
   check('rci.h is available to compare against', false, HEADER)
 end
@@ -120,6 +120,24 @@ cookie_echo = JSON.parse(persistent.get("#{BASE}/echo").text)
 check('the cookie jar carried to the next request',
       cookie_echo['headers']['cookie'].to_s.include?('sid=abc123'), cookie_echo['headers']['cookie'].to_s)
 check('the cookie change is recorded', !persistent.activity['cookies'].to_a.empty?)
+
+# -- ABI 4: options, cookies, terminate ---------------------------------------
+modern = rci.client('chrome150')
+reply = modern.request_with_options('POST', "#{BASE}/echo", { 'json' => { 'a' => 1 }, 'params' => [['q', 'x']] })
+check('request_with_options reaches the server', reply.status == 200, reply.text.to_s)
+check('the handle reports its options', modern.options.empty?, modern.options.to_s)
+modern.get("#{BASE}/cookie")
+check('the cookie jar carries attributes', !modern.cookies.empty? && !modern.cookies.first['domain'].to_s.empty?)
+modern.terminate
+begin
+  modern.get("#{BASE}/index.html")
+  check('a terminated handle refuses the next call', false, 'no error was raised')
+rescue RciSupport::Error => error
+  check('a terminated handle refuses the next call', error.message.match?(/terminated/), error.message)
+end
+modern.reset_terminate
+check('reset lets the handle send again', modern.get("#{BASE}/index.html").status == 200)
+modern.close
 persistent.close
 
 check('wire profile', client.wire_profile == 'chrome150', client.wire_profile)

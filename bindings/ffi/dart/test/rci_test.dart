@@ -58,7 +58,7 @@ void main() {
         .toSet();
     check('every function rci.h declares is looked up', declared.difference(bound).isEmpty,
         declared.difference(bound).join(', '));
-    check('rci.h exposes 22 functions', declared.length == 22, declared.length.toString());
+    check('rci.h exposes 27 functions', declared.length == 27, declared.length.toString());
   } else {
     check('rci.h is available to compare against', false, headerPath);
   }

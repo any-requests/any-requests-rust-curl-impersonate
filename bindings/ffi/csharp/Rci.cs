@@ -127,6 +127,50 @@ namespace Rci
             return Library.Decode(Library.TakeString(pointer), "request_with");
         }
 
+        /// <summary>One request with the per-request options object.</summary>
+        public Reply RequestWithOptions(string method, string url, object? options = null)
+        {
+            Check();
+            var optionsJson = options is null ? null : JsonSerializer.Serialize(options);
+            var pointer = Native.WithUtf8(method, m => Native.WithUtf8(url, u =>
+                Native.WithUtf8(optionsJson, o => Native.rci_request_with_options(_handle, m, u, o))));
+            return Library.Decode(Library.TakeString(pointer), "request_with_options");
+        }
+
+        /// <summary>The options the handle was built from, as the raw JSON.</summary>
+        public string Options()
+        {
+            Check();
+            // `rci_client_options` returns {"options": {...}}; the JSON is handed
+            // back so a caller deserializes it with the shape it expects.
+            return Library.TakeString(Native.rci_client_options(_handle));
+        }
+
+        /// <summary>The cookie jar with attributes, as the raw JSON.</summary>
+        public string Cookies()
+        {
+            Check();
+            // `{"cookies": [{name, value, domain, path, secure, http_only,
+            // expires}]}` is nested, which `DecodeObject` (a flat string list)
+            // cannot read; the JSON is returned for the caller to deserialize.
+            return Library.TakeString(Native.rci_client_cookies(_handle));
+        }
+
+        /// <summary>Stops an in-flight request on another thread. Throws on {"error": ...}.</summary>
+        public void Terminate()
+        {
+            Check();
+            var reply = Library.TakeString(Native.rci_client_terminate(_handle));
+            Library.DecodeObject(reply, "terminate");
+        }
+
+        /// <summary>Clears the terminate flag.</summary>
+        public void ResetTerminate()
+        {
+            Check();
+            Library.DecodeObject(Library.TakeString(Native.rci_client_reset_terminate(_handle)), "reset_terminate");
+        }
+
         public Reply Get(string url) => Request("GET", url);
 
         public Reply Post(string url, string body) => RequestWithHeaders("POST", url, null, body);

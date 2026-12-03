@@ -50,7 +50,7 @@ if (is_file($header)) {
     $inlineFunctions = array_values(array_unique($inline[1]));
     $missing = array_diff($headerFunctions, $inlineFunctions);
     check('rci.php declares every function rci.h declares', $missing === [], implode(', ', $missing));
-    check('rci.h exposes 25 functions', count($headerFunctions) === 27, (string) count($headerFunctions));
+    check('rci.h exposes 27 functions', count($headerFunctions) === 27, (string) count($headerFunctions));
 } else {
     check('rci.h is available to compare against', false, $header);
 }
