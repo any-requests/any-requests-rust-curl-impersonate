@@ -238,3 +238,16 @@ Python 实测 options 展开正确、multipart 与逐请求 ja3 返回 200。
 - 响应新增 `upload_size`、`header_size`。
 - 全部 8 套绑定现在声明全部 27 个函数（Go/Node 补齐了此前缺的 ABI 3
   stream/WebSocket 五个）。
+
+## 2026-12-03 绑定收尾：Go/Node/C++/Ruby/C#/Dart/PHP 全部可调 ABI 4
+
+此前 Go 的 `rci.go`、C++ 的 `rci.hpp` 没有任何 ABI 3/4 封装方法，Node/Ruby/C#/Dart 只有声明没有门面方法。
+
+- **Go**：`RequestWithOptions`/`Options`/`Cookies`/`Terminate`/`ResetTerminate` + cgo 包装；新增 `TestOptionsCookiesAndTerminate`。
+- **Node**：`requestWithOptions`/`options`/`cookies`/`terminate`/`resetTerminate` + `http3Get`；测试 14/14。
+- **C++**：`Client::requestWithOptions/options/cookies/terminate/resetTerminate`、`Library::http3Get`；`tests.cpp` 35/35。
+- **Ruby**：同名方法 + 测试（35/35）。
+- **C#**：`RequestWithOptions/Options/Cookies/Terminate/ResetTerminate`；`Cookies`/`Options` 返回原始 JSON（`DecodeObject` 只支持平铺字符串列表）；34/34。
+- **Dart**：`requestWithOptions/options/cookies/terminate/resetTerminate`（无 SDK，静态核对 lookup + 方法）。
+- 所有绑定的「rci.h 暴露 N 个函数」门禁统一到 **27**（此前 Ruby/C#/Dart 写死 22，PHP 文案 25 实值 27，逻辑本就错）。
+- **PHP** 30/30。
