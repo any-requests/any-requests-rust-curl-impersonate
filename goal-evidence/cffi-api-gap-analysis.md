@@ -58,6 +58,7 @@ ABI has no path for it.
 | `max_recv_speed=` | `max_recv_speed` per-request key (average pacing on the whole-body call) |
 | `quote=` | no native key needed: this ABI sends the URL as given, which is what `quote=""` (curl's default) asks for |
 | `Response.ok` / `reason` / `raise_for_status` | `ok` follows `200 <= status < 400`; `reason` is in the options response |
+| `Response.iter_content` / `iter_lines` / `bool(response)` | Python binding helpers over the buffered body (the ABI returns it whole) |
 
 ## What is genuinely left
 

@@ -40,6 +40,17 @@ def test_signatures_match_the_header(lib):
         assert owned == expected[2], name
 
 
+def test_response_iteration_and_truthiness(lib):
+    """curl_cffi's Response helpers over a buffered body."""
+    import rci_bindings
+
+    reply = {"status": 200, "headers": [], "body": "a\nb\nc", "body_is_text": True}
+    response = rci_bindings.Response(reply, lib)
+    assert list(response.iter_lines()) == [b"a", b"b", b"c"]
+    assert list(response.iter_content(1)) == [b"a", b"\n", b"b", b"\n", b"c"]
+    assert bool(response) is True
+
+
 def test_abi_version(lib):
     assert lib.version == rci_bindings.ABI_VERSION
 

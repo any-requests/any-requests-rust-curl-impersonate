@@ -27,7 +27,7 @@ import json
 import os
 import re
 import sys
-from typing import Any, Iterable, Mapping, Sequence, Optional
+from typing import Any, Iterable, Iterator, Mapping, Sequence, Optional
 
 ABI_VERSION = 4
 
@@ -671,9 +671,36 @@ class Response:
     def header_names(self) -> list[str]:
         return [key for key, _ in self.raw.get("headers", [])]
 
-    def json(self) -> Any:
-        """Parse the body as JSON (text bodies only)."""
-        return json.loads(self.text)
+    def json(self, **kw: Any) -> Any:
+        """Parse the body as JSON (curl_cffi's `Response.json(**kw)`)."""
+        return json.loads(self.text, **kw)
+
+    def iter_content(self, chunk_size: int = 0, decode_unicode: bool = False) -> "Iterator[bytes]":
+        """Iterate the body in bytes (curl_cffi's `Response.iter_content`).
+
+        The body is already in memory (the ABI returns it whole), so chunking
+        here is a slice of it; `chunk_size` of 0 yields one chunk.
+        """
+        data = self.content
+        if chunk_size <= 0:
+            yield data
+            return
+        for start in range(0, len(data), chunk_size):
+            yield data[start:start + chunk_size]
+
+    def iter_lines(self, chunk_size: int = 0, decode_unicode: bool = False, delimiter: Optional[bytes] = None) -> "Iterator[Any]":
+        """Iterate the body lines, split on `delimiter` (default `\n`).
+
+        curl_cffi's `Response.iter_lines`; the body is buffered, so this is a
+        split over `content`, not an incremental read.
+        """
+        separator = delimiter if delimiter is not None else b"\n"
+        for line in self.content.split(separator):
+            yield line.decode("utf-8", "replace") if decode_unicode else line
+
+    def __bool__(self) -> bool:
+        """curl_cffi's `bool(Response)`: true when `ok`."""
+        return self.ok
 
     def raise_for_status(self) -> "Response":
         """Raise `RciError` unless 200 <= status < 400 (curl_cffi's rule)."""
