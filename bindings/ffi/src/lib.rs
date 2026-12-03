@@ -2954,6 +2954,11 @@ struct RequestHttp3 {
     host: Option<String>,
     #[serde(default)]
     path: Option<String>,
+    /// `true` (curl's CURL_HTTP_VERSION_V3, curl_cffi's `v3`) falls back to
+    /// the handle's normal HTTP/1.1-or-2 path when QUIC fails to connect;
+    /// unset/false is the strict form (`v3only`, CURL_HTTP_VERSION_V3ONLY).
+    #[serde(default)]
+    fallback: bool,
 }
 
 /// Parse the `options_json` of [`rci_request_with_options`].
@@ -3913,19 +3918,32 @@ fn request_with_options_inner(
                     // own cookies laid over it, split the preset's way.
                     let cookies = client.http3_cookie_headers(&request_url, &options.cookies.clone().unwrap_or_default())?;
                     let started = std::time::Instant::now();
-                    let socket = resolve_addr(&handle.runtime, &addr)?;
-                    let response = client
-                        .http3_request_via(
-                            socket,
-                            method.as_str(),
-                            &host,
-                            &path,
-                            &h3_headers,
-                            &cookies,
-                            &body,
-                            proxy.as_deref(),
-                        )
-                        .await?;
+                    let fallback = options.http3.as_ref().is_some_and(|http3| http3.fallback);
+                    let carried = match resolve_addr(&handle.runtime, &addr) {
+                        Ok(socket) => client
+                            .http3_request_via(
+                                socket,
+                                method.as_str(),
+                                &host,
+                                &path,
+                                &h3_headers,
+                                &cookies,
+                                &body,
+                                proxy.as_deref(),
+                            )
+                            .await
+                            .map(|response| (socket, response)),
+                        Err(error) => Err(error),
+                    };
+                    let carried = match carried {
+                        Ok(ok) => Some(ok),
+                        // `v3` falls back the way curl's CURL_HTTP_VERSION_V3
+                        // does: a QUIC failure is not an error, it is a reason
+                        // to use the handle's HTTP/2 or HTTP/1.1 path below.
+                        Err(_) if fallback => None,
+                        Err(error) => return Err(error),
+                    };
+                    if let Some((socket, response)) = carried {
                     // HTTP/3 does not go through the wreq request path, so the
                     // status, headers and body come back from the QUIC
                     // response itself. Pseudo-headers leave `headers`.
@@ -3990,7 +4008,8 @@ fn request_with_options_inner(
                             object.insert(key.clone(), value.clone());
                         }
                     }
-                    return Ok(object.to_string());
+                        return Ok(object.to_string());
+                    }
                 }
 
                 // A per-request connector-level shape is a different emulation
@@ -4016,13 +4035,6 @@ fn request_with_options_inner(
                 if !overrides_is_empty(&overrides) {
                     request = request.emulation(client.request_emulation_over(&overrides)?);
                 }
-                // Every per-request policy records its hops in the handle log,
-                // so `rci_client_activity` and `redirect_count` see them.
-                request = request.redirect(if follow {
-                    logging_redirect_policy(client.redirect_log(), redirect_limit, block_private)
-                } else {
-                    redirect::Policy::none()
-                });
                 // curl_cffi's redirect policy: the handle's own unless this
                 // request named one. The logging policy is what makes the
                 // response's `history` and `redirect_count` see the hops, so

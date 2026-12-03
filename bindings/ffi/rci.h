@@ -466,7 +466,13 @@ char *rci_websocket_close(RciClient *handle);
  *    "http3_header_order":"...",         HTTP/3 overrides for this request
  *    "quic_cid":"8", "initial_packet_number":7,
  *    "quic_transport_parameters":"ff00...",
- *    "http3":{"addr":"ip:port","host":null,"path":null}}
+ *    "http3":{"addr":"ip:port","host":null,"path":null,"fallback":false}}
+ *                                one exchange over QUIC. "fallback":true is
+ *                                curl's CURL_HTTP_VERSION_V3 (curl_cffi's `v3`):
+ *                                when the QUIC attempt fails the same request is
+ *                                sent over the handle's normal HTTP/2-or-1.1
+ *                                path. Unset/false is the strict form
+ *                                (CURL_HTTP_VERSION_V3ONLY, `v3only`).
  * HTTP/3 carries the request's method, field set, cookies and body: `headers`
  * (a null value removes an emulated header), `body`/`body_hex`, `json`,
  * `form`, `cookies`, `auth`, `accept_encoding` and `referer` all apply. A
