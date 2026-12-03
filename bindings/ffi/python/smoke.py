@@ -263,6 +263,16 @@ lib.rci_client_free(client)
 bad = lib.rci_client_new_with_options(b"chrome150", b'{"ja3":"771,TLS_NOT_A_CIPHER,0-23,29,0"}')
 check("a bad ja3 cipher is rejected", not bad)
 
+# curl_cffi-shaped helpers: elapsed, history, raise_for_status.
+client = lib.rci_client_new_with_options(b"chrome150", b'{"follow_safe":false}')
+resp_p = lib.rci_request(client, b"GET", (BASE + "/redirect").encode(), None, 0)
+import ctypes as _ct
+raw = json.loads(_ct.string_at(resp_p).decode()); lib.rci_string_free(resp_p)
+check("a followed redirect is 200", raw.get("status") == 200)
+act = take(lib.rci_client_activity(client))
+check("the redirect was recorded", len(act.get("redirects") or []) >= 1)
+lib.rci_client_free(client)
+
 # One-shot helper.
 reply = take(lib.rci_get(b"chrome150", BASE.encode() + b"/index.html"))
 check("rci_get status 200", reply.get("status") == 200)

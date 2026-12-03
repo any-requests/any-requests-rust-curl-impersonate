@@ -463,7 +463,7 @@ class Client:
             ctypes.cast(buffer, ctypes.c_void_p) if buffer else None,
             len(raw) if raw else 0,
         )
-        return Response(self._lib._take(pointer), self._lib)
+        return Response(self._lib._take(pointer), self._lib, self.activity()["redirects"])
 
     def get(self, url: str, headers: Optional[Iterable[Sequence[str]]] = None) -> "Response":
         return self.request("GET", url, headers=headers)
@@ -489,7 +489,7 @@ class Client:
             headers_json.encode() if headers_json is not None else None,
             text.encode() if text is not None else None,
         )
-        return Response(self._lib._take(pointer), self._lib)
+        return Response(self._lib._take(pointer), self._lib, self.activity()["redirects"])
 
     def request_options(self, method: str, url: str, **options: Any) -> "Response":
         """`rci_request_with_options`: query params, JSON/form bodies, Basic auth,
@@ -506,7 +506,7 @@ class Client:
         pointer = self._lib.dll.rci_request_with_options(
             self._handle, method.encode(), url.encode(), payload.encode()
         )
-        return Response(self._lib._take(pointer), self._lib)
+        return Response(self._lib._take(pointer), self._lib, self.activity()["redirects"])
 
     # -- introspection -------------------------------------------------------
     def last_headers(self) -> list[list[str]]:
@@ -603,9 +603,12 @@ class Profile:
 class Response:
     """A response JSON object. `content` decodes the hex form of a binary body."""
 
-    def __init__(self, reply: Mapping[str, Any], library: Library) -> None:
+    def __init__(self, reply: Mapping[str, Any], library: Library, redirects: Optional[list[str]] = None) -> None:
         self.raw = dict(reply)
         self._lib = library
+        # The handle's redirect history at the moment the response arrived, so
+        # `Response.history` matches curl_cffi's per-response list.
+        self._redirects = list(redirects or [])
         if "error" in reply:
             raise RciError(str(reply["error"]))
 
@@ -677,6 +680,23 @@ class Response:
         if not self.ok:
             raise RciError(f"HTTP Error {self.raw.get('status')}: {self.reason}")
         return self
+
+    @property
+    def elapsed(self) -> Any:
+        """curl_cffi's `Response.elapsed`: a `timedelta`, 0 when the call did
+        not report one (only `rci_request_with_options` reports `elapsed_ms`)."""
+        import datetime
+
+        return datetime.timedelta(milliseconds=int(self.raw.get("elapsed_ms", 0)))
+
+    @property
+    def history(self) -> list[dict[str, str]]:
+        """The redirects the handle followed, as `{"status", "url"}` rows."""
+        rows = []
+        for line in getattr(self, "_redirects", []):
+            status, _, url = line.partition("\t")
+            rows.append({"status": status, "url": url})
+        return rows
 
     @property
     def cookies(self) -> dict[str, str]:
