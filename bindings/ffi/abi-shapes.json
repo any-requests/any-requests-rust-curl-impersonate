@@ -18,13 +18,17 @@
    "url": "string",
    "headers": "array",
    "body": "string",
-   "body_is_text": "boolean"
+   "body_is_text": "boolean",
+   "ok": "boolean",
+   "reason": "string"
   },
   "rci_http3_get": {
    "status": "number",
    "headers": "array",
    "body": "string",
-   "body_is_text": "boolean"
+   "body_is_text": "boolean",
+   "ok": "boolean",
+   "reason": "string"
   },
   "rci_client_activity": {
    "cookies": "array",

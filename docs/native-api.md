@@ -52,7 +52,7 @@ by hand; CI fails when it is stale.
 | `redirects` | one `status\turl` line per followed redirect. |
 | `aborted` | true only when a chunk callback returned non-zero. |
 | `kind` | "text", "binary", "ping", "pong" or "close". |
-| `ok` | true when `200 <= status < 400` (curl_cffi's `Response.ok`). |
+| `ok` | true when `200 <= status < 400` (curl_cffi's `Response.ok`), on every response. |
 | `reason` | the canonical reason phrase for `status` (`"OK"`, `"Not Found"`, ...); `""` for a code this table does not know. |
 | `elapsed_ms` | wall-clock time of the request, in milliseconds. |
 | `download_size` | response body size in bytes. |
@@ -417,6 +417,8 @@ Response keys:
 | `headers` | `array` |
 | `body` | `string` |
 | `body_is_text` | `boolean` |
+| `ok` | `boolean` |
+| `reason` | `string` |
 
 
 ### `rci_request_with`
@@ -501,6 +503,8 @@ Response keys:
 | `headers` | `array` |
 | `body` | `string` |
 | `body_is_text` | `boolean` |
+| `ok` | `boolean` |
+| `reason` | `string` |
 
 
 ### `rci_websocket_open`

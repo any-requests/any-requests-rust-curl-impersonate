@@ -67,8 +67,8 @@ approximations rather than exact equivalents, and each is the limit of the
 underlying transport, not a missing call:
 
 1. **`upload_size`** is the request body's byte count, including a multipart
-   form's real encoded length (the form computes it before sending). A body the
-   transport streams from a reader has no count and reports 0.
+   form's real encoded length (the form computes it before sending). Every
+   body this ABI accepts is an in-memory buffer, so the count is always exact.
 2. **`header_size`** is reconstructed from the status and the decoded fields.
    That is exact for HTTP/1.x — asserted against a server whose header block is
    a known string, 65 bytes both ways — and for HTTP/2 it is the size of the

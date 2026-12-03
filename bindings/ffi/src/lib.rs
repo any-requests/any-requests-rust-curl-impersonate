@@ -1099,6 +1099,8 @@ pub fn response_json(status: u16, version: Version, final_url: &str, headers: &[
         "version": version_name(version),
         "url": final_url,
         "headers": headers,
+        "ok": (200..400).contains(&status),
+        "reason": status_reason(status),
     });
     if let (Some(object), Some(fields)) = (object.as_object_mut(), body_fields(bytes).as_object()) {
         for (key, value) in fields {
@@ -1214,7 +1216,12 @@ pub fn http3_json(headers: &[(String, String)], body: &[u8]) -> Result<String, S
         }
         pairs.push((name.clone(), value.clone()));
     }
-    let mut object = serde_json::json!({ "status": status, "headers": pairs });
+    let mut object = serde_json::json!({
+        "status": status,
+        "headers": pairs,
+        "ok": (200..400).contains(&status),
+        "reason": status_reason(status),
+    });
     if let (Some(object), Some(fields)) = (object.as_object_mut(), body_fields(body).as_object()) {
         for (key, value) in fields {
             object.insert(key.clone(), value.clone());
