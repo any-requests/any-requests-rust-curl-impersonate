@@ -123,6 +123,7 @@ Pass NULL, `{}`, empty or blank text for all defaults.
 | `discard_cookies` | boolean | false | record `Set-Cookie` but keep no jar, so a later request carries no cookie. |
 | `retry` | number | 0 (no retry) | retry transient protocol errors this many times. |
 | `retry_statuses` | array of number | [] | also retry these HTTP status codes. |
+| `auth` | array [user, password] | none | `Authorization: Basic` on every request (`Session(auth=)`). |
 | `cookies` | array of [name, value] | [] | cookies to put in the jar before the first request (`Session(cookies=)`). |
 | `params` | array of [key, value] | [] | query parameters added to every request (`Session(params=)`). |
 | `base_url` | string | none | a base URL a relative request URL is resolved against (`/path` or `path`). |
@@ -313,6 +314,7 @@ rejected with an error. Every key is optional:
 "ws_cert_compression": "...",
 "proxy_credential_no_reuse": true,
 "discard_cookies": true,     record Set-Cookie but never send cookies back,
+"auth": ["user","pass"],     Authorization: Basic on every request,
 "cookies": [["sid","abc"]],  start the jar with these name/value pairs,
 "params": [["k","v"]],       query parameters added to every request,
 "retry": 2,                  retry transient protocol errors this many times,

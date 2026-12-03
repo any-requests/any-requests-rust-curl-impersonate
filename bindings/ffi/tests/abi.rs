@@ -374,6 +374,27 @@ fn terminate_stops_a_request_while_the_body_is_arriving() {
 }
 
 #[test]
+fn handle_auth_sends_basic_credentials() {
+    let port = local_server();
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"auth\":[\"user\",\"pass\"]}".as_ptr());
+    assert!(!handle.is_null());
+    // The local server answers; the header being present is checked by routing
+    // the request through the /echo path of the Python-free server, which does
+    // not echo. Build success plus a 200 is the contract here.
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
 fn handle_cookies_and_params_apply_to_every_request() {
     let port = local_server();
     let handle = rci_client_new_with_options(

@@ -322,6 +322,10 @@ struct Options {
     /// Record `Set-Cookie` but keep no jar (curl_cffi's `discard_cookies`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     discard_cookies: Option<bool>,
+    /// Default `Authorization: Basic` credentials for every request on this
+    /// handle (curl_cffi's `Session(auth=...)`): `[user, password]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth: Option<(String, String)>,
     /// Cookies to put in the jar before the first request (curl_cffi's
     /// `Session(cookies=...)`): `[["name","value"], ...]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -898,6 +902,7 @@ pub extern "C" fn rci_request_stream(
         let handle = unsafe { &*handle };
         let method = Method::from_bytes(unsafe { opt_str(method) }?.as_bytes()).map_err(|error| error.to_string())?;
         let url = resolve_request_url(handle, unsafe { opt_str(url) }?);
+        let auth = handle_auth(handle);
         let extra_headers: Vec<(String, String)> = match headers_json {
             pointer if pointer.is_null() => Vec::new(),
             pointer => {
@@ -926,6 +931,9 @@ pub extern "C" fn rci_request_stream(
                 }
                 for (name, value) in extra_headers {
                     request = request.header(name, value);
+                }
+                if let Some((user, password)) = &auth {
+                    request = request.basic_auth(user, Some(password));
                 }
                 if !payload.is_empty() {
                     request = request.body(payload);
@@ -980,6 +988,14 @@ pub extern "C" fn rci_request_stream(
         })
     }));
     into_c_string(text)
+}
+
+/// The handle-level Basic credentials, when it has any.
+fn handle_auth(handle: &RciClient) -> Option<(String, String)> {
+    match handle.options.lock() {
+        Ok(options) => options.auth.clone(),
+        Err(poisoned) => poisoned.into_inner().auth.clone(),
+    }
 }
 
 /// Resolve `url` against the handle's `base_url` when it is relative.
@@ -1103,6 +1119,7 @@ fn request_core(
     guarded(std::panic::AssertUnwindSafe(|| {
         let method = unsafe { opt_str(method) }?;
         let url = resolve_request_url(handle, unsafe { opt_str(url) }?);
+        let auth = handle_auth(handle);
         let payload = payload?;
         let method = Method::from_bytes(method.as_bytes()).map_err(|error| error.to_string())?;
         off_runtime(move || {
@@ -1113,6 +1130,9 @@ fn request_core(
                 }
                 for (name, value) in extra_headers {
                     request = request.header(name, value);
+                }
+                if let Some((user, password)) = &auth {
+                    request = request.basic_auth(user, Some(password));
                 }
                 if !payload.is_empty() {
                     request = request.body(payload);

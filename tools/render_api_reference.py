@@ -139,6 +139,7 @@ OPTIONS = [
     ("discard_cookies", "boolean", "false", "record `Set-Cookie` but keep no jar, so a later request carries no cookie."),
     ("retry", "number", "0 (no retry)", "retry transient protocol errors this many times."),
     ("retry_statuses", "array of number", "[]", "also retry these HTTP status codes."),
+    ("auth", "array [user, password]", "none", "`Authorization: Basic` on every request (`Session(auth=)`)."),
     ("cookies", "array of [name, value]", "[]", "cookies to put in the jar before the first request (`Session(cookies=)`)."),
     ("params", "array of [key, value]", "[]", "query parameters added to every request (`Session(params=)`)."),
     ("base_url", "string", "none", "a base URL a relative request URL is resolved against (`/path` or `path`)."),
