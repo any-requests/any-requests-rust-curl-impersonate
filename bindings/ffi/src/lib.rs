@@ -1441,6 +1441,9 @@ struct RequestOptions {
     /// own selection alone.
     #[serde(default)]
     proxy: Option<String>,
+    /// A `Referer` header for this request (curl_cffi's `referer=`).
+    #[serde(default)]
+    referer: Option<String>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -1886,6 +1889,9 @@ pub extern "C" fn rci_request_with_options(
                 }
                 if let Some(encoding) = &options.accept_encoding {
                     request = request.header(rust_curl_impersonate::header::ACCEPT_ENCODING, encoding);
+                }
+                if let Some(referer) = &options.referer {
+                    request = request.header(rust_curl_impersonate::header::REFERER, referer);
                 }
                 let sent_bytes = if let Some(form) = form {
                     request = request.multipart(form);

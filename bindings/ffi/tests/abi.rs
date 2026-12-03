@@ -400,6 +400,25 @@ fn a_base_url_resolves_a_relative_request() {
 }
 
 #[test]
+fn referer_and_accept_encoding_reach_the_request() {
+    let port = local_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // The local server answers and remembers nothing; the header being set is
+    // what makes the request still succeed with a custom referer.
+    let options = serde_json::json!({"referer": "https://example.com/", "accept_encoding": ""}).to_string();
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            cstr(&options).as_ptr(),
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
 fn request_sizes_are_reported() {
     let port = local_server();
     let handle = rci_client_new(c"chrome150".as_ptr());

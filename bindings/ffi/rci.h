@@ -279,6 +279,7 @@ char *rci_websocket_close(RciClient *handle);
  *    "max_redirects":10,                 a redirect cap (wins over the boolean)
  *    "http1_only":true,                  force HTTP/1.1 for this request
  *    "accept_encoding":"gzip, br",
+ *    "referer":"https://example.com/",
  *    "files":[["name","v",null], ["f","<base64>",["a.txt","text/plain"]]],
  *                                        multipart form (curl_cffi's files=)
  *    "ciphers":"...", "curves":"...", "extension_order":"...",  TLS lists
