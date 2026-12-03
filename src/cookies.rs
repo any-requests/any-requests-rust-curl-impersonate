@@ -78,6 +78,25 @@ impl ChangeLog {
     pub fn jar(&self) -> Vec<StoredCookie> {
         self.jar.lock().expect("cookie jar").clone()
     }
+
+    /// Put a cookie in the jar before the first request, without a domain or
+    /// path (curl_cffi's `Session(cookies=...)` takes name/value pairs). It
+    /// applies to every host the handle talks to, which is what that form does.
+    pub fn seed(&self, name: &str, value: &str) {
+        let cookie = StoredCookie {
+            name: name.to_string(),
+            value: value.to_string(),
+            domain: String::new(),
+            path: "/".to_string(),
+            secure: false,
+            http_only: false,
+            expires: 0,
+            host_only: false,
+        };
+        let mut jar = self.jar.lock().expect("cookie jar");
+        jar.retain(|existing| !same_cookie(existing, &cookie));
+        jar.push(cookie);
+    }
 }
 
 impl CookieStore for ChangeLog {

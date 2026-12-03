@@ -125,6 +125,8 @@ RciClient *rci_client_new(const char *profile);
  *     "proxy_credential_no_reuse": true,
  *
  *     "discard_cookies": true,     record Set-Cookie but never send cookies back,
+ *     "cookies": [["sid","abc"]],  start the jar with these name/value pairs,
+ *     "params": [["k","v"]],       query parameters added to every request,
  *     "retry": 2,                  retry transient protocol errors this many times,
  *     "retry_statuses": [429,503], also retry these status codes,
  *     "ca_pem": "<PEM>",           extra trust roots (curl_cffi verify=<path>),

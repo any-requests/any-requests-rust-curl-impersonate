@@ -322,6 +322,14 @@ struct Options {
     /// Record `Set-Cookie` but keep no jar (curl_cffi's `discard_cookies`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     discard_cookies: Option<bool>,
+    /// Cookies to put in the jar before the first request (curl_cffi's
+    /// `Session(cookies=...)`): `[["name","value"], ...]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cookies: Option<Vec<(String, String)>>,
+    /// Query parameters added to every request on this handle, as
+    /// `[["k","v"], ...]` in order (curl_cffi's `Session(params=...)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    params: Option<Vec<(String, String)>>,
     /// A base URL: a relative request URL (`/path`, `path`) is resolved
     /// against it before the request is sent (curl_cffi's `base_url=`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -558,6 +566,10 @@ fn build_handle(name: &str, mut options: Options) -> Result<Box<RciClient>, Stri
         builder = builder.identity(identity);
     }
     let client = builder.build().map_err(|error| error.to_string())?;
+    // Seed the jar with the handle-level cookies before any request runs.
+    for (name, value) in options.cookies.iter().flatten() {
+        client.seed_cookie(name, value);
+    }
     // A current-thread runtime, not a multi-thread one: every ABI call blocks
     // the caller, so extra worker threads would only sit idle. A multi-thread
     // runtime spawns one worker per core per handle, which made ten handles
@@ -976,21 +988,28 @@ pub extern "C" fn rci_request_stream(
 /// port; `path` (no leading slash) is joined onto the base's directory, the
 /// way `urljoin` does.
 fn resolve_request_url(handle: &RciClient, url: &str) -> String {
-    let base = match handle.options.lock() {
-        Ok(options) => options.base_url.clone(),
-        Err(poisoned) => poisoned.into_inner().base_url.clone(),
+    let (base, params) = match handle.options.lock() {
+        Ok(options) => (options.base_url.clone(), options.params.clone()),
+        Err(poisoned) => {
+            let options = poisoned.into_inner();
+            (options.base_url.clone(), options.params.clone())
+        }
     };
-    let Some(base) = base else { return url.to_string() };
+    let with_params = |url: String| match params.as_deref().filter(|params| !params.is_empty()) {
+        Some(params) => append_query(&url, params),
+        None => url,
+    };
+    let Some(base) = base else { return with_params(url.to_string()) };
     if url.contains("://") || url.starts_with("//") {
         return url.to_string();
     }
     let base = base.trim_end_matches('/');
     if url.starts_with('/') {
-        return format!("{base}{url}");
+        return with_params(format!("{base}{url}"));
     }
     // A relative path joins onto the base's directory, of which `base` with
     // one trailing slash added is the whole of it.
-    format!("{base}/{url}")
+    with_params(format!("{base}/{url}"))
 }
 
 /// Run a request future, but stop it when the handle is terminated.

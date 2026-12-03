@@ -139,6 +139,8 @@ OPTIONS = [
     ("discard_cookies", "boolean", "false", "record `Set-Cookie` but keep no jar, so a later request carries no cookie."),
     ("retry", "number", "0 (no retry)", "retry transient protocol errors this many times."),
     ("retry_statuses", "array of number", "[]", "also retry these HTTP status codes."),
+    ("cookies", "array of [name, value]", "[]", "cookies to put in the jar before the first request (`Session(cookies=)`)."),
+    ("params", "array of [key, value]", "[]", "query parameters added to every request (`Session(params=)`)."),
     ("base_url", "string", "none", "a base URL a relative request URL is resolved against (`/path` or `path`)."),
     ("ca_pem", "string", "system roots", "extra PEM trust roots, the system roots are kept (curl_cffi `verify=<path>`)."),
     ("akamai", "string", "none", "`settings|window_update|pseudo_order`; expands into `http2_settings`, `http2_window_update` and `http2_pseudo_order`."),

@@ -327,6 +327,11 @@ impl Client {
         self.cookies.jar()
     }
 
+    /// Put a name/value cookie in the jar before the first request.
+    pub fn seed_cookie(&self, name: &str, value: &str) {
+        self.cookies.seed(name, value);
+    }
+
     /// `CURLINFO_REDIRECT_HISTORY` lines recorded by the installed redirect policy.
     pub fn redirect_history(&self) -> Vec<String> {
         self.redirects.lock().expect("redirect history").clone()

@@ -16,7 +16,7 @@ ABI has no path for it.
 | `allow_redirects=` / `max_redirects=` | `options_json.follow_safe` (handle policy); per request `allow_redirects` / `max_redirects` on `rci_request_with_options` |
 | `timeout=` | `options_json.timeout_ms` |
 | `headers=` (session + per request) | `options_json.headers`, `rci_request_with` |
-| `cookies=` (session) / response cookies | state kept on the handle; `rci_client_activity` lists `SET`/`DELETE` |
+| `cookies=` (session) / response cookies | `cookies` seeds the handle's jar; `rci_client_cookies` reads it back |
 | `stream=True` / `content_callback=` | `rci_request_stream` (head + 64 KiB chunks) |
 | `http_version=` (h1/h2/h3) | `rci_http3_get` for h3; `http1_only` on the handle and per request; an explicit version via `rci_request_with_options` `http1_only` |
 | `WebSocket` (open/send/recv/close) | `rci_websocket_*` |
@@ -26,7 +26,7 @@ ABI has no path for it.
 | `curl_options=` / `extra_fp=` (per-request fingerprint tuning) | `options_json` knobs (`ciphers`, `http2_*`, `grease`, ...) and per-request TLS lists |
 | `default_headers=False` | `base_headers` |
 | `ja3=` / `akamai=` (custom fingerprint) | `ja3` / `akamai` strings, handle and per request |
-| `params=` / `json=` / `files=` | `rci_request_with_options`: `params`, `json`, `form`, `files` (multipart) |
+| `params=` / `json=` / `files=` | handle-level `params`; per request `params`, `json`, `form`, `files` (multipart) |
 | `verify=<path>` / `retry=` / `discard_cookies=` | `ca_pem` / `retry`+`retry_statuses` / `discard_cookies` |
 | `Response.cookies` as a dict/jar | `rci_client_cookies` with the full attributes |
 | `Response.elapsed/download_size` | `elapsed_ms`, `download_size` in the options response |

@@ -374,6 +374,33 @@ fn terminate_stops_a_request_while_the_body_is_arriving() {
 }
 
 #[test]
+fn handle_cookies_and_params_apply_to_every_request() {
+    let port = local_server();
+    let handle = rci_client_new_with_options(
+        c"chrome150".as_ptr(),
+        cstr("{\"cookies\":[[\"seed\",\"1\"]],\"params\":[[\"k\",\"v\"]]}").as_ptr(),
+    );
+    assert!(!handle.is_null());
+    // The seeded cookie is in the jar before any request.
+    let jar = unsafe { take(rci_client_cookies(handle)) };
+    let seeded = jar["cookies"].as_array().unwrap();
+    assert!(seeded.iter().any(|cookie| cookie["name"] == "seed"), "{jar}");
+    // The handle-level params reach every request's URL.
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/echo")).as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    assert!(reply["url"].as_str().unwrap_or("").contains("?k=v"), "params missing: {reply}");
+    rci_client_free(handle);
+}
+
+#[test]
 fn a_base_url_resolves_a_relative_request() {
     let port = local_server();
     let handle = rci_client_new_with_options(

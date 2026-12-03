@@ -123,6 +123,8 @@ Pass NULL, `{}`, empty or blank text for all defaults.
 | `discard_cookies` | boolean | false | record `Set-Cookie` but keep no jar, so a later request carries no cookie. |
 | `retry` | number | 0 (no retry) | retry transient protocol errors this many times. |
 | `retry_statuses` | array of number | [] | also retry these HTTP status codes. |
+| `cookies` | array of [name, value] | [] | cookies to put in the jar before the first request (`Session(cookies=)`). |
+| `params` | array of [key, value] | [] | query parameters added to every request (`Session(params=)`). |
 | `base_url` | string | none | a base URL a relative request URL is resolved against (`/path` or `path`). |
 | `ca_pem` | string | system roots | extra PEM trust roots, the system roots are kept (curl_cffi `verify=<path>`). |
 | `akamai` | string | none | `settings|window_update|pseudo_order`; expands into `http2_settings`, `http2_window_update` and `http2_pseudo_order`. |
@@ -311,6 +313,8 @@ rejected with an error. Every key is optional:
 "ws_cert_compression": "...",
 "proxy_credential_no_reuse": true,
 "discard_cookies": true,     record Set-Cookie but never send cookies back,
+"cookies": [["sid","abc"]],  start the jar with these name/value pairs,
+"params": [["k","v"]],       query parameters added to every request,
 "retry": 2,                  retry transient protocol errors this many times,
 "retry_statuses": [429,503], also retry these status codes,
 "ca_pem": "<PEM>",           extra trust roots (curl_cffi verify=<path>),
