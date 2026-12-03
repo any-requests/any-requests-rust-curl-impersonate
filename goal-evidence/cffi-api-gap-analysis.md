@@ -50,6 +50,15 @@ ABI has no path for it.
 | 9 | `verify=<CA path>` / `REQUESTS_CA_BUNDLE` | **closed** — `ca_pem` adds PEM roots on top of the system store. |
 | 10 | `discard_cookies` | **closed** — an `options_json` key; the change log still records `SET`/`DELETE` lines, the jar stays empty. |
 
+## Also closed after the checklist
+
+| curl_cffi | Native path |
+|---|---|
+| `referer=` | `referer` per-request key |
+| `max_recv_speed=` | `max_recv_speed` per-request key (average pacing on the whole-body call) |
+| `quote=` | no native key needed: this ABI sends the URL as given, which is what `quote=""` (curl's default) asks for |
+| `Response.ok` / `reason` / `raise_for_status` | `ok` follows `200 <= status < 400`; `reason` is in the options response |
+
 ## What is genuinely left
 
 Nothing on curl_cffi's public surface lacks a native path. Three items are

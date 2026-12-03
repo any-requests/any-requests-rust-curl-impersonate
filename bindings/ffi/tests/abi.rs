@@ -419,6 +419,30 @@ fn referer_and_accept_encoding_reach_the_request() {
 }
 
 #[test]
+fn max_recv_speed_paces_the_body() {
+    let port = local_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // The local server sends 5 bytes; at 5 bytes/s the call takes about 1 s.
+    let options = serde_json::json!({"max_recv_speed": 5}).to_string();
+    let started = std::time::Instant::now();
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            cstr(&options).as_ptr(),
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(700),
+        "paced: {:?}",
+        started.elapsed()
+    );
+    rci_client_free(handle);
+}
+
+#[test]
 fn request_sizes_are_reported() {
     let port = local_server();
     let handle = rci_client_new(c"chrome150".as_ptr());

@@ -585,6 +585,7 @@ keys are all optional; an unknown key is an error:
 "http1_only":true,                  force HTTP/1.1 for this request
 "accept_encoding":"gzip, br",
 "referer":"https://example.com/",
+"max_recv_speed":1024,      cap the download rate in bytes per second,
 "files":[["name","v",null], ["f","<base64>",["a.txt","text/plain"]]],
 multipart form (curl_cffi's files=)
 "ciphers":"...", "curves":"...", "extension_order":"...",  TLS lists

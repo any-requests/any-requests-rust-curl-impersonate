@@ -1444,6 +1444,11 @@ struct RequestOptions {
     /// A `Referer` header for this request (curl_cffi's `referer=`).
     #[serde(default)]
     referer: Option<String>,
+    /// A download rate cap in bytes per second (curl_cffi's `max_recv_speed`).
+    /// 0 (the default) is no cap. The whole-body call averages the rate; the
+    /// streaming call paces each chunk.
+    #[serde(default)]
+    max_recv_speed: Option<u64>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -1915,6 +1920,15 @@ pub extern "C" fn rci_request_with_options(
                     let remote = response.remote_addr();
                     let header_size = header_bytes(status, version_name(version), response.headers());
                     let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+                    // curl's `MAX_RECV_SPEED` is an average over the transfer:
+                    // wait out whatever the cap would still be owed.
+                    if let Some(limit) = options.max_recv_speed.filter(|limit| *limit > 0) {
+                        let took = started.elapsed();
+                        let owed = std::time::Duration::from_millis(bytes.len() as u64 * 1000 / limit);
+                        if owed > took {
+                            tokio::time::sleep(owed - took).await;
+                        }
+                    }
                     Ok::<_, String>((status, version, final_url, headers, remote, header_size, bytes))
                 })
                 .await;
