@@ -251,3 +251,26 @@ Python 实测 options 展开正确、multipart 与逐请求 ja3 返回 200。
 - **Dart**：`requestWithOptions/options/cookies/terminate/resetTerminate`（无 SDK，静态核对 lookup + 方法）。
 - 所有绑定的「rci.h 暴露 N 个函数」门禁统一到 **27**（此前 Ruby/C#/Dart 写死 22，PHP 文案 25 实值 27，逻辑本就错）。
 - **PHP** 30/30。
+
+## 2026-12-03 curl_cffi 面全部有 Native 路径（收尾）
+
+逐项核对 curl_cffi 0.15.0（`Session`/`RequestParams`/`Response`/`WebSocket`）
+后补齐的最后一批：
+
+- **handle 级**：`cookies`（预置 jar，`ChangeLog::seed`）、`params`（每个请求追加
+  查询串）、`auth`（每个请求 Basic，逐请求 auth 仍覆盖）、`default_headers`
+  （`base_headers` 的 curl_cffi 别名）。
+- **逐请求**：`referer`、`max_recv_speed`（按平均速率 sleep）。
+- **响应**：`ok`/`reason` 现在在 **所有** 响应（`rci_request`/`rci_http3_get`/
+  选项响应）上，`ok` 统一为 curl_cffi 的 `200 <= status < 400`；`upload_size`
+  对 multipart 也精确（`Form::compute_length` 公开）；`header_size` 对 HTTP/1.x
+  与线上字节逐字节核对（65 == 65），HTTP/2 为该组头的 HTTP/1.1 尺寸。
+- **terminate**：守卫覆盖 send + 整个响应体读取（含流式），慢响应实测 0.6s
+  返回 `terminated`（原本要等 5s）；注册 waiter 先于读 flag，无丢唤醒窗口。
+- **绑定**：Python 加 `iter_content`/`iter_lines`/`__bool__`/`elapsed`/`history`；
+  Go/Node/C++/Ruby/C#/Dart/PHP 的门面方法与测试补齐，各绑定「暴露 N 个函数」
+  门禁统一到 27。
+
+状态表 `goal-evidence/cffi-api-gap-analysis.md`：curl_cffi 公开面 **无一项缺 Native
+路径**；仅剩两项传输层近似（HTTP/2 的 header_size 为 HTTP/1.1 尺寸的换算；
+terminate 在 poll 边界生效，不撕断已写一半的记录），均已文档化。
