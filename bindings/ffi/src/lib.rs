@@ -343,6 +343,10 @@ struct Options {
     /// against it before the request is sent (curl_cffi's `base_url=`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_url: Option<String>,
+    /// Ignore the process's proxy environment variables (curl_cffi's
+    /// `trust_env=False`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    no_system_proxy: Option<bool>,
 }
 
 /// Build a handle from a profile name and parsed options.
@@ -350,6 +354,9 @@ fn build_handle(name: &str, mut options: Options) -> Result<Box<RciClient>, Stri
     let profile = Profile::find(name).ok_or_else(|| format!("unknown profile {name}"))?;
     let mut builder =
         rust_curl_impersonate::Client::builder(profile).timeout(options.timeout_ms.map_or(DEFAULT_TIMEOUT, Duration::from_millis));
+    if let Some(ignore) = options.no_system_proxy {
+        builder = builder.no_system_proxy(ignore);
+    }
     if let Some(proxy) = options.proxy.as_deref() {
         builder = builder.proxy_url(proxy).map_err(|error| error.to_string())?;
     }
@@ -592,7 +599,10 @@ fn build_handle(name: &str, mut options: Options) -> Result<Box<RciClient>, Stri
         follow_redirects: options.follow_redirects.unwrap_or(true),
         last_headers: Mutex::new(Vec::new()),
         socket: Mutex::new(None),
-        profile: name.to_string(),
+        // The preset whose bytes this handle sends: an alias resolves to its
+        // base, so `rci_client_profile` can be compared with what is on the
+        // wire rather than with the name the caller happened to pass.
+        profile: profile.target().to_string(),
         options: Mutex::new(options),
         terminated,
         terminate_notify,
@@ -1151,19 +1161,20 @@ fn request_core(
                 let fetched = terminate_guard(handle, async {
                     let response = request.send().await.map_err(|error| error.to_string())?;
                     let status = response.status().as_u16();
+                    let version = response.version();
                     let final_url = response.uri().to_string();
                     let headers = collect_headers(response.headers());
                     let bytes = response.bytes().await.map_err(|error| error.to_string())?;
-                    Ok::<_, String>((status, final_url, headers, bytes))
+                    Ok::<_, String>((status, version, final_url, headers, bytes))
                 })
                 .await;
-                let (status, final_url, headers, bytes) = match fetched {
+                let (status, version, final_url, headers, bytes) = match fetched {
                     Ok(Ok(value)) => value,
                     Ok(Err(error)) => return Err(error),
                     Err(terminated) => return Err(terminated),
                 };
                 *handle.last_headers.lock().expect("last headers") = headers.clone();
-                Ok(response_json(status, Version::HTTP_11, &final_url, &headers, &bytes))
+                Ok(response_json(status, version, &final_url, &headers, &bytes))
             })
         })
     }))

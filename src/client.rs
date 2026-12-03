@@ -83,6 +83,7 @@ impl Client {
             connect_timeout: None,
             overrides: Overrides::default(),
             insecure: false,
+            no_system_proxy: false,
             interface: None,
             identity: None,
             retry_policy: None,
@@ -358,6 +359,8 @@ pub struct ClientBuilder {
     pool_max_idle_per_host: Option<usize>,
     overrides: Overrides,
     insecure: bool,
+    /// `true` ignores the process's proxy environment variables.
+    no_system_proxy: bool,
     interface: Option<String>,
     identity: Option<wreq::tls::trust::Identity>,
     /// A retry policy for transient protocol errors, if the caller set one.
@@ -394,6 +397,13 @@ impl ClientBuilder {
 
     pub fn proxy(mut self, proxy: Proxy) -> Self {
         self.proxy = Some(proxy);
+        self
+    }
+
+    /// Ignore `HTTP(S)_PROXY` / `ALL_PROXY` / `NO_PROXY`: only an explicit proxy
+    /// applies. This is curl_cffi's `trust_env=False`.
+    pub fn no_system_proxy(mut self, ignore: bool) -> Self {
+        self.no_system_proxy = ignore;
         self
     }
 
@@ -730,6 +740,9 @@ impl ClientBuilder {
         let advertises_encoding = emulation.headers.contains_key(wreq::header::ACCEPT_ENCODING);
         let mut builder =
             WreqClient::builder().emulation(emulation).dns_resolver(Arc::clone(&resolver)).cookie_provider(Arc::clone(&cookies));
+        if self.no_system_proxy {
+            builder = builder.no_proxy();
+        }
         if insecure {
             builder = builder.tls_cert_verification(false).tls_verify_hostname(false);
         }
