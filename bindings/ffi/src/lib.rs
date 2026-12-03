@@ -1673,7 +1673,7 @@ pub fn detailed_response_json(
         "version": version_name(version),
         "url": final_url,
         "headers": headers,
-        "ok": status < 400,
+        "ok": (200..400).contains(&status),
         "reason": status_reason(status),
         "elapsed_ms": elapsed_ms,
         "download_size": bytes.len(),
@@ -1834,7 +1834,7 @@ pub extern "C" fn rci_request_with_options(
                     }
                     let mut object = serde_json::json!({
                         "status": status,
-                        "ok": status < 400,
+                        "ok": (200..400).contains(&status),
                         "reason": status_reason(status),
                         "elapsed_ms": started.elapsed().as_millis() as u64,
                         "download_size": response.body.len(),

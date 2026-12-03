@@ -204,6 +204,28 @@ fn request_options_set_the_query_body_and_auth() {
     };
     assert_eq!(reply["status"], 200, "{reply}");
     assert_eq!(reply["ok"], true);
+    // The rule is `200 <= status < 400`: a 3xx is not a failure, a 1xx is not
+    // a success. A redirect that is not followed reports `ok` true.
+    let not_followed = serde_json::json!({"allow_redirects": false}).to_string();
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/go")).as_ptr(),
+            cstr(&not_followed).as_ptr(),
+        ))
+    };
+    assert_eq!(reply["status"], 302, "{reply}");
+    assert_eq!(reply["ok"], true, "a 3xx is ok by curl_cffi's rule: {reply}");
+    let ok_with_reason = serde_json::json!({"timeout_ms": 3000}).to_string();
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            cstr(&ok_with_reason).as_ptr(),
+        ))
+    };
     assert_eq!(reply["reason"], "OK");
     assert!(reply["download_size"].as_u64().is_some());
     assert!(reply["elapsed_ms"].is_u64());
