@@ -24,7 +24,7 @@ ABI has no path for it.
 | `response.status_code/headers/url/content/text/http_version/redirect_as url` | the response JSON (`status`, `headers`, `url`, `body`, `version`) |
 | `response.history` (redirects) | `rci_client_activity().redirects` |
 | `curl_options=` / `extra_fp=` (per-request fingerprint tuning) | `options_json` knobs (`ciphers`, `http2_*`, `grease`, ...) and per-request TLS lists |
-| `default_headers=False` | `base_headers` |
+| `default_headers=False` | `base_headers` and the `default_headers` alias |
 | `ja3=` / `akamai=` (custom fingerprint) | `ja3` / `akamai` strings, handle and per request |
 | `params=` / `json=` / `files=` | handle-level `params`; per request `params`, `json`, `form`, `files` (multipart) |
 | `verify=<path>` / `retry=` / `discard_cookies=` | `ca_pem` / `retry`+`retry_statuses` / `discard_cookies` |

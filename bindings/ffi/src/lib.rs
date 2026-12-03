@@ -215,6 +215,11 @@ struct Options {
     /// `false` drops the preset's own headers before the caller's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_headers: Option<bool>,
+    /// curl_cffi's `default_headers`: `false` drops the preset's own headers,
+    /// the same thing as `base_headers: false`. When both are given,
+    /// `base_headers` wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_headers: Option<bool>,
     /// Replace the preset's TLS cipher list (BoringSSL names, `:` separated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ciphers: Option<String>,
@@ -427,7 +432,7 @@ fn build_handle(name: &str, mut options: Options) -> Result<Box<RciClient>, Stri
             builder = builder.http2_pseudo_order(order);
         }
     }
-    if let Some(install) = options.base_headers {
+    if let Some(install) = options.base_headers.or(options.default_headers) {
         builder = builder.base_headers(install);
     }
     if let Some(list) = options.ciphers.as_deref() {

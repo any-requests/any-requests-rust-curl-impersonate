@@ -97,6 +97,7 @@ OPTIONS = [
     ("http1_only", "boolean", "unset", "force HTTP/1.1 instead of negotiating HTTP/2."),
     ("insecure", "boolean", "false", "skip TLS certificate and hostname checks (curl `-k`); the ClientHello is unchanged."),
     ("base_headers", "boolean", "true", "false drops the preset's own headers before the caller's."),
+    ("default_headers", "boolean", "true", "curl_cffi's `default_headers`; `false` is the same as `base_headers: false`."),
     ("ciphers", "string", "preset's", "replace the TLS cipher list (`:` separated BoringSSL names)."),
     ("curves", "string", "preset's", "replace the key-exchange groups (`:` separated names)."),
     ("sigalgs", "string", "preset's", "replace the signature algorithm list (`:` separated names)."),

@@ -81,6 +81,7 @@ Pass NULL, `{}`, empty or blank text for all defaults.
 | `http1_only` | boolean | unset | force HTTP/1.1 instead of negotiating HTTP/2. |
 | `insecure` | boolean | false | skip TLS certificate and hostname checks (curl `-k`); the ClientHello is unchanged. |
 | `base_headers` | boolean | true | false drops the preset's own headers before the caller's. |
+| `default_headers` | boolean | true | curl_cffi's `default_headers`; `false` is the same as `base_headers: false`. |
 | `ciphers` | string | preset's | replace the TLS cipher list (`:` separated BoringSSL names). |
 | `curves` | string | preset's | replace the key-exchange groups (`:` separated names). |
 | `sigalgs` | string | preset's | replace the signature algorithm list (`:` separated names). |
@@ -280,6 +281,7 @@ rejected with an error. Every key is optional:
 "pkcs12_password": "...",    as standard base64, with this passphrase
 // fingerprint knobs, the ClientBuilder setters curl_cffi's extra_fp tunes:
 "base_headers": false,       drop the preset's own headers,
+"default_headers": false,    curl_cffi's name for the same switch,
 "ciphers": "TLS_AES_128_GCM_SHA256:...",   replace the cipher list,
 "curves": "X25519:P-256",                  replace the groups,
 "sigalgs": "ecdsa_secp256r1_sha256:...",   replace the sigalgs,
