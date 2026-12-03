@@ -146,10 +146,24 @@ public:
         const std::string& body);
     Reply get(const std::string& url) { return request("GET", url); }
 
+    /** One request with the per-request options object (rci_request_with_options). */
+    Reply requestWithOptions(
+        const std::string& method,
+        const std::string& url,
+        const std::string& options_json);
+
     /** The raw JSON of the handle's introspection functions. */
     std::string lastHeaders() const;
     std::string activity() const;
     std::string wireProfile() const;
+    /** The options the handle was built from (rci_client_options). */
+    std::string options() const;
+    /** The cookie jar with attributes (rci_client_cookies). */
+    std::string cookies() const;
+    /** Stop an in-flight request on another thread (rci_client_terminate). */
+    void terminate();
+    /** Clear the terminate flag (rci_client_reset_terminate). */
+    void resetTerminate();
 
 private:
     void reset() {
@@ -196,6 +210,11 @@ public:
     /** One-shot GET; it keeps no cookie or connection between calls. */
     Reply get(const std::string& profile, const std::string& url) {
         return decode(Owned(rci_get(profile.c_str(), url.c_str())).take());
+    }
+
+    /** A GET over HTTP/3; the profile must carry a QUIC record. */
+    Reply http3Get(const std::string& profile, const std::string& addr, const std::string& host, const std::string& path) {
+        return decode(Owned(rci_http3_get(profile.c_str(), addr.c_str(), host.c_str(), path.c_str())).take());
     }
 
     /** Registers a library-schema JSON document for this process. */
@@ -386,6 +405,42 @@ inline std::string Client::activity() const {
 inline std::string Client::wireProfile() const {
     if (handle_ == nullptr) throw Error("rci: client is closed");
     return Owned(rci_client_profile(handle_)).take();
+}
+
+inline Reply Client::requestWithOptions(
+    const std::string& method,
+    const std::string& url,
+    const std::string& options_json) {
+    if (handle_ == nullptr) throw Error("rci: client is closed");
+    std::string text = Owned(rci_request_with_options(
+                                 handle_,
+                                 method.c_str(),
+                                 url.c_str(),
+                                 options_json.empty() ? nullptr : options_json.c_str()))
+                           .take();
+    return Library::decode(text);
+}
+
+inline std::string Client::options() const {
+    if (handle_ == nullptr) throw Error("rci: client is closed");
+    return Owned(rci_client_options(handle_)).take();
+}
+
+inline std::string Client::cookies() const {
+    if (handle_ == nullptr) throw Error("rci: client is closed");
+    return Owned(rci_client_cookies(handle_)).take();
+}
+
+inline void Client::terminate() {
+    if (handle_ == nullptr) throw Error("rci: client is closed");
+    std::string text = Owned(rci_client_terminate(handle_)).take();
+    if (detail::hasError(text)) throw Error(detail::flatField(text, "error"));
+}
+
+inline void Client::resetTerminate() {
+    if (handle_ == nullptr) throw Error("rci: client is closed");
+    std::string text = Owned(rci_client_reset_terminate(handle_)).take();
+    if (detail::hasError(text)) throw Error(detail::flatField(text, "error"));
 }
 
 }  // namespace rci

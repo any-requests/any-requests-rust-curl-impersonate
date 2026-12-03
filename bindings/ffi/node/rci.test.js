@@ -115,6 +115,27 @@ test('wire profile and last headers are introspectable', () => {
   }
 });
 
+test('request options, cookie jar and terminate', () => {
+  const client = rci.client('chrome150');
+  const reply = client.requestWithOptions('POST', `${BASE}/echo`, {
+    json: { a: 1 },
+    params: [['q', 'x']],
+  });
+  assert.strictEqual(reply.status, 200);
+  assert.deepStrictEqual(client.options().options, {});
+
+  client.get(`${BASE}/cookie`);
+  const jar = client.cookies();
+  assert.ok(jar.cookies.length >= 1, JSON.stringify(jar));
+  assert.ok(jar.cookies[0].domain && jar.cookies[0].path, 'attributes kept');
+
+  client.terminate();
+  assert.throws(() => client.get(`${BASE}/index.html`), /terminated/);
+  client.resetTerminate();
+  assert.strictEqual(client.get(`${BASE}/index.html`).status, 200);
+  client.close();
+});
+
 test('a closed client refuses further requests', () => {
   const client = rci.client('chrome150');
   client.close();

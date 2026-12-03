@@ -125,6 +125,25 @@ int main() {
         check("the cookie change is recorded",
               cookies.activity().find("\"cookies\":[]") == std::string::npos);
 
+        // -- ABI 3/4 surface ----------------------------------------------------
+        auto modern = lib.client("chrome150");
+        const rci::Reply opts = modern.requestWithOptions(
+            "POST", base + "/echo", "{\"json\":{\"a\":1},\"params\":[[\"q\",\"x\"]]}");
+        check("request_with_options reaches the server", opts.status == 200, opts.json);
+        check("the handle reports its options", modern.options().find("\"options\"") != std::string::npos);
+        modern.get(base + "/cookie");
+        check("the cookie jar carries attributes",
+              modern.cookies().find("\"domain\"") != std::string::npos, modern.cookies());
+        expectThrows("an http3-less profile throws", "HTTP/3", [&]() {
+            lib.http3Get("chrome99", "127.0.0.1:1", "example.com", "/");
+        });
+        modern.terminate();
+        expectThrows("a terminated handle refuses the next call", "terminated", [&]() {
+            modern.get(base + "/index.html");
+        });
+        modern.resetTerminate();
+        check("reset lets the handle send again", modern.get(base + "/index.html").status == 200);
+
         check("wire profile", client.wireProfile() == "chrome150", client.wireProfile());
         check("last headers are introspectable", client.lastHeaders().size() > 2);
 

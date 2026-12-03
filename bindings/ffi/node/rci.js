@@ -260,6 +260,40 @@ class Client {
     );
   }
 
+  // requestWithOptions sends one request with the per-request options object
+  // (rci_request_with_options): query params, JSON/form bodies, Basic auth,
+  // multipart files, per-request TLS lists and HTTP/3.
+  requestWithOptions(method, url, options) {
+    this.check();
+    const encoded = options ? JSON.stringify(options) : null;
+    return this.rci.decodeJSON(
+      this.rci.fn.rci_request_with_options(this.handle, method, url, encoded),
+      'request_with_options',
+    );
+  }
+
+  options() {
+    this.check();
+    return this.rci.decodeJSON(this.rci.fn.rci_client_options(this.handle), 'options');
+  }
+
+  cookies() {
+    this.check();
+    return this.rci.decodeJSON(this.rci.fn.rci_client_cookies(this.handle), 'cookies');
+  }
+
+  terminate() {
+    this.check();
+    const reply = this.rci.decodeJSON(this.rci.fn.rci_client_terminate(this.handle), 'terminate');
+    if (reply.error) throw new Error(reply.error);
+  }
+
+  resetTerminate() {
+    this.check();
+    const reply = this.rci.decodeJSON(this.rci.fn.rci_client_reset_terminate(this.handle), 'reset_terminate');
+    if (reply.error) throw new Error(reply.error);
+  }
+
   get(url) {
     return this.request('GET', url, null);
   }

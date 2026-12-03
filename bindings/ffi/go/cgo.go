@@ -188,6 +188,21 @@ func cHTTP3Get(profile, addr, host, path string) string {
 	return takeString(C.rci_http3_get(name, address, authority, resource))
 }
 
+func cRequestWithOptions(handle cHandle, method, url, options string) string {
+	name, doneName := cstring(method)
+	defer doneName()
+	target, doneTarget := cstring(url)
+	defer doneTarget()
+	encoded, doneOptions := cstring(options)
+	defer doneOptions()
+	return takeString(C.rci_request_with_options(handle, name, target, encoded))
+}
+
+func cClientOptions(handle cHandle) string { return takeString(C.rci_client_options(handle)) }
+func cClientCookies(handle cHandle) string { return takeString(C.rci_client_cookies(handle)) }
+func cTerminate(handle cHandle) string     { return takeString(C.rci_client_terminate(handle)) }
+func cResetTerminate(handle cHandle) string { return takeString(C.rci_client_reset_terminate(handle)) }
+
 func cLastHeaders(handle cHandle) string { return takeString(C.rci_client_last_headers(handle)) }
 func cActivity(handle cHandle) string    { return takeString(C.rci_client_activity(handle)) }
 

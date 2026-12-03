@@ -114,6 +114,64 @@ func TestBinaryBodyDecodes(t *testing.T) {
 	}
 }
 
+func TestOptionsCookiesAndTerminate(t *testing.T) {
+	c, err := NewClient("chrome150", nil)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	// A request with the options object reaches the server.
+	reply, err := c.RequestWithOptions("POST", base()+"/echo", map[string]any{
+		"json":   map[string]any{"a": 1},
+		"params": [][2]string{{"q", "two words"}},
+	})
+	if err != nil {
+		t.Fatalf("RequestWithOptions: %v", err)
+	}
+	if reply.Status != 200 {
+		t.Fatalf("status %d", reply.Status)
+	}
+
+	// The handle records the options it was built from (here: none).
+	recorded, err := c.Options()
+	if err != nil {
+		t.Fatalf("Options: %v", err)
+	}
+	if len(recorded) != 0 {
+		t.Fatalf("default handle recorded %v", recorded)
+	}
+
+	// A /cookie request fills the jar with its attributes.
+	if _, err := c.Get(base() + "/cookie"); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	jar, err := c.Cookies()
+	if err != nil {
+		t.Fatalf("Cookies: %v", err)
+	}
+	if len(jar) == 0 {
+		t.Fatalf("no cookies after /cookie")
+	}
+	if jar[0].Domain == "" || jar[0].Path == "" {
+		t.Fatalf("cookie lost attributes: %+v", jar[0])
+	}
+
+	// Terminate makes the next call fail and ResetTerminate restores it.
+	if err := c.Terminate(); err != nil {
+		t.Fatalf("Terminate: %v", err)
+	}
+	if _, err := c.Get(base() + "/index.html"); err == nil || !strings.Contains(err.Error(), "terminated") {
+		t.Fatalf("after Terminate: %v", err)
+	}
+	if err := c.ResetTerminate(); err != nil {
+		t.Fatalf("ResetTerminate: %v", err)
+	}
+	if _, err := c.Get(base() + "/index.html"); err != nil {
+		t.Fatalf("after ResetTerminate: %v", err)
+	}
+}
+
 func TestPerRequestHeaders(t *testing.T) {
 	client, err := NewClient("chrome150", nil)
 	if err != nil {

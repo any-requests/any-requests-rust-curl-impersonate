@@ -209,6 +209,88 @@ func (c *Client) RequestWithHeaders(
 	return decodeResponse(cRequestWithHeaders(c.handle, method, url, headersJSON, body))
 }
 
+// RequestWithOptions sends one request with the per-request options object
+// (`rci_request_with_options`): query params, JSON/form bodies, Basic auth, a
+// timeout, a redirect override, multipart `files`, per-request TLS lists and
+// HTTP/3. `options` is any value JSON-marshalable into that object.
+func (c *Client) RequestWithOptions(method, url string, options any) (*Response, error) {
+	if err := c.check(); err != nil {
+		return nil, err
+	}
+	encoded := ""
+	if options != nil {
+		text, err := jsonMarshal(options)
+		if err != nil {
+			return nil, err
+		}
+		encoded = text
+	}
+	return decodeResponse(cRequestWithOptions(c.handle, method, url, encoded))
+}
+
+// Options is the options the handle was built from (rci_client_options).
+func (c *Client) Options() (map[string]any, error) {
+	if err := c.check(); err != nil {
+		return nil, err
+	}
+	text := cClientOptions(c.handle)
+	var reply struct {
+		Options map[string]any `json:"options"`
+	}
+	if err := jsonUnmarshal(text, &reply); err != nil {
+		return nil, fmt.Errorf("options: %w (%s)", err, text)
+	}
+	return reply.Options, nil
+}
+
+// Cookies is the handle's cookie jar with every attribute (rci_client_cookies).
+type StoredCookie struct {
+	Name     string `json:"name"`
+	Value    string `json:"value"`
+	Domain   string `json:"domain"`
+	Path     string `json:"path"`
+	Secure   bool   `json:"secure"`
+	HTTPOnly bool   `json:"http_only"`
+	Expires  int64  `json:"expires"`
+}
+
+// Cookies reads rci_client_cookies.
+func (c *Client) Cookies() ([]StoredCookie, error) {
+	if err := c.check(); err != nil {
+		return nil, err
+	}
+	text := cClientCookies(c.handle)
+	var reply struct {
+		Cookies []StoredCookie `json:"cookies"`
+	}
+	if err := jsonUnmarshal(text, &reply); err != nil {
+		return nil, fmt.Errorf("cookies: %w (%s)", err, text)
+	}
+	return reply.Cookies, nil
+}
+
+// Terminate stops an in-flight request on another goroutine
+// (rci_client_terminate). The call in progress returns a "terminated" error.
+func (c *Client) Terminate() error { return c.terminateCall(cTerminate) }
+
+// ResetTerminate clears the flag so the handle sends again.
+func (c *Client) ResetTerminate() error { return c.terminateCall(cResetTerminate) }
+
+func (c *Client) terminateCall(call func(cHandle) string) error {
+	if err := c.check(); err != nil {
+		return err
+	}
+	text := call(c.handle)
+	var reply map[string]any
+	if err := jsonUnmarshal(text, &reply); err != nil {
+		return fmt.Errorf("%w (%s)", err, text)
+	}
+	if message, ok := reply["error"].(string); ok {
+		return fmt.Errorf("%s", message)
+	}
+	return nil
+}
+
 // Get is Request("GET", url, nil).
 func (c *Client) Get(url string) (*Response, error) {
 	return c.Request("GET", url, nil)
