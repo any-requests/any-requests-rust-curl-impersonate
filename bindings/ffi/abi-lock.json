@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "abi": 4,
+  "abi": 5,
   "functions": {
     "rci_client_activity": {
       "returns": "char *",
@@ -143,6 +143,33 @@
       "since": 1,
       "added": "2026-11-12"
     },
+    "rci_request_job_free": {
+      "returns": "void",
+      "params": [
+        "RciRequestJob *"
+      ],
+      "since": 5,
+      "added": "2026-12-03"
+    },
+    "rci_request_poll": {
+      "returns": "char *",
+      "params": [
+        "RciRequestJob *"
+      ],
+      "since": 5,
+      "added": "2026-12-03"
+    },
+    "rci_request_start": {
+      "returns": "RciRequestJob *",
+      "params": [
+        "RciClient *",
+        "const char *",
+        "const char *",
+        "const char *"
+      ],
+      "since": 5,
+      "added": "2026-12-03"
+    },
     "rci_request_stream": {
       "returns": "char *",
       "params": [
@@ -156,6 +183,19 @@
         "void *"
       ],
       "since": 3,
+      "added": "2026-12-03"
+    },
+    "rci_request_upload": {
+      "returns": "char *",
+      "params": [
+        "RciClient *",
+        "const char *",
+        "const char *",
+        "const char *",
+        "RciReadCallback",
+        "void *"
+      ],
+      "since": 5,
       "added": "2026-12-03"
     },
     "rci_request_with": {

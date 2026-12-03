@@ -20,8 +20,9 @@
 // caller obligation, same as libc.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::BTreeMap;
 use std::ffi::{c_char, CStr, CString};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -31,7 +32,7 @@ use rust_curl_impersonate::{redirect, Method, Profile, Version};
 
 /// ABI version reported by [`rci_version`]. Bump when a signature or an
 /// ownership rule changes.
-const ABI_VERSION: u32 = 4;
+const ABI_VERSION: u32 = 5;
 
 // The C ABI is append-only, and these pins make that a compile-time fact.
 //
@@ -59,6 +60,13 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Opaque client handle. Created by [`rci_client_new`], freed by
 /// [`rci_client_free`].
 pub struct RciClient {
+    /// An `Arc` so a job still running when the caller frees the handle keeps
+    /// the state alive until its request finishes; freeing drops one reference.
+    __inner: std::sync::Arc<HandleInner>,
+}
+
+/// The handle's state; shared with any job that is still running.
+pub struct HandleInner {
     client: rust_curl_impersonate::Client,
     runtime: tokio::runtime::Runtime,
     /// `false` makes every request stop at the first response.
@@ -76,6 +84,171 @@ pub struct RciClient {
     terminated: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Wakes a running request when `terminated` is set.
     terminate_notify: std::sync::Arc<tokio::sync::Notify>,
+    /// curl_cffi's `cache=`: responses kept by method + normalized URL + body.
+    cache: Mutex<Option<CacheStore>>,
+}
+
+impl RciClient {
+    fn arc(&self) -> std::sync::Arc<HandleInner> {
+        std::sync::Arc::clone(&self.__inner)
+    }
+}
+
+impl std::ops::Deref for RciClient {
+    type Target = HandleInner;
+    fn deref(&self) -> &HandleInner {
+        &self.__inner
+    }
+}
+
+/// A resolved `cache=` setting: the entries live on the handle.
+struct CacheStore {
+    /// `None` keeps an entry until it is evicted (curl_cffi's `0`).
+    expires: Option<Duration>,
+    methods: Vec<String>,
+    ignored: Vec<String>,
+    max_entries: usize,
+    entries: std::collections::HashMap<String, (std::time::Instant, serde_json::Value)>,
+    /// curl_cffi's `FileCacheBackend(dir)`: when set, entries are also written
+    /// to `<dir>/<hash>.json` and read back on a miss, so the cache survives a
+    /// process and is shared by every handle pointed at the same directory.
+    dir: Option<std::path::PathBuf>,
+}
+
+/// The on-disk form of one cache entry.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CacheFile {
+    key: String,
+    /// Unix seconds; 0 means no expiry.
+    expires_at: u64,
+    value: serde_json::Value,
+}
+
+/// FNV-1a, so the file name is stable across processes (unlike `DefaultHasher`
+/// whose output is not a documented contract).
+fn cache_file_name(key: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}.json")
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or(0)
+}
+
+impl CacheStore {
+    /// `None` when the spec disables the cache (`cache: false`).
+    fn from_spec(spec: &CacheSpec) -> Option<Self> {
+        let (expires, methods, ignored, max_entries, dir) = match spec {
+            CacheSpec::Enabled(false) => return None,
+            // Python's `True` is `1` second in curl_cffi's int branch.
+            CacheSpec::Enabled(true) => (Some(Duration::from_secs(1)), vec!["GET".to_string()], Vec::new(), 128, None),
+            // `0` means no expiry, as curl_cffi's `CacheBackend(expire_after=0)`
+            // does; a positive number is a TTL in seconds.
+            CacheSpec::Seconds(seconds) => (
+                (*seconds > 0).then(|| Duration::from_secs(*seconds)),
+                vec!["GET".to_string()],
+                Vec::new(),
+                128,
+                None,
+            ),
+            CacheSpec::Config(config) => (
+                config.expires_seconds.filter(|seconds| *seconds > 0).map(Duration::from_secs),
+                config.methods.clone().unwrap_or_else(|| vec!["GET".to_string()]),
+                config.ignored.clone().unwrap_or_default(),
+                config.max_entries.unwrap_or(128),
+                config.dir.clone(),
+            ),
+        };
+        Some(Self {
+            expires,
+            methods,
+            ignored,
+            max_entries: max_entries.max(1),
+            entries: std::collections::HashMap::new(),
+            dir: dir.map(std::path::PathBuf::from),
+        })
+    }
+
+    fn caches(&self, method: &Method) -> bool {
+        self.methods.iter().any(|candidate| candidate.eq_ignore_ascii_case(method.as_str()))
+    }
+
+    /// Method + URL (with the ignored query parameters dropped, fragment
+    /// removed) + a hash of the body, as curl_cffi keys its cache.
+    fn key(&self, method: &Method, url: &str, body: &[u8]) -> String {
+        use std::hash::{Hash, Hasher};
+        let normalized = url::Url::parse(url)
+            .map(|mut parsed| {
+                parsed.set_fragment(None);
+                if !self.ignored.is_empty() {
+                    let kept: Vec<(String, String)> = parsed
+                        .query_pairs()
+                        .filter(|(name, _)| !self.ignored.iter().any(|ignored| ignored == name.as_ref()))
+                        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+                        .collect();
+                    parsed.query_pairs_mut().clear().extend_pairs(kept);
+                }
+                parsed.to_string()
+            })
+            .unwrap_or_else(|_| url.to_string());
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        body.hash(&mut hasher);
+        format!("{}\t{normalized}\t{:016x}", method.as_str(), hasher.finish())
+    }
+
+    fn get(&mut self, key: &str) -> Option<serde_json::Value> {
+        let expires = self.expires;
+        if let Some((stored_at, value)) = self.entries.get(key) {
+            if expires.is_some_and(|expires| stored_at.elapsed() > expires) {
+                self.entries.remove(key);
+            } else {
+                return Some(value.clone());
+            }
+        }
+        // A miss reaches the file backend, if the handle has one.
+        let dir = self.dir.clone()?;
+        let path = dir.join(cache_file_name(key));
+        let text = std::fs::read_to_string(&path).ok()?;
+        let file: CacheFile = serde_json::from_str(&text).ok()?;
+        if file.key != key {
+            return None;
+        }
+        if file.expires_at != 0 && file.expires_at <= unix_now() {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        self.entries.insert(key.to_string(), (std::time::Instant::now(), file.value.clone()));
+        Some(file.value)
+    }
+
+    fn put(&mut self, key: String, value: serde_json::Value) {
+        if self.entries.len() >= self.max_entries && !self.entries.contains_key(&key) {
+            if let Some(oldest) = self.entries.iter().min_by_key(|(_, (at, _))| *at).map(|(key, _)| key.clone()) {
+                self.entries.remove(&oldest);
+            }
+        }
+        let expires_at = self.expires.map(|expires| unix_now().saturating_add(expires.as_secs())).unwrap_or(0);
+        self.entries.insert(key.clone(), (std::time::Instant::now(), value.clone()));
+        let Some(dir) = self.dir.clone() else { return };
+        // The cache is a convenience: a filesystem error must not fail the
+        // request that was already completed.
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let file = CacheFile { key, expires_at, value };
+        let Ok(text) = serde_json::to_string(&file) else { return };
+        let path = dir.join(cache_file_name(&file.key));
+        let temporary = dir.join(format!(".{}.{}.tmp", cache_file_name(&file.key), std::process::id()));
+        if std::fs::write(&temporary, text).is_ok() {
+            let _ = std::fs::rename(&temporary, &path);
+        } else {
+            let _ = std::fs::remove_file(&temporary);
+        }
+    }
 }
 
 /// The error returned when a WebSocket call runs on a handle with no socket.
@@ -176,6 +349,57 @@ fn collect_headers(headers: &rust_curl_impersonate::header::HeaderMap) -> Vec<(S
     headers.iter().map(|(name, value)| (name.as_str().to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned())).collect()
 }
 
+/// `dns` accepts curl_cffi's two spellings: one comma-separated string, or an
+/// array of strings (each may itself be comma-separated).
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+enum DnsServers {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl DnsServers {
+    fn list(&self) -> Vec<String> {
+        let entries: Vec<&str> = match self {
+            DnsServers::One(text) => text.split(',').collect(),
+            DnsServers::Many(list) => list.iter().flat_map(|entry| entry.split(',')).collect(),
+        };
+        entries.into_iter().map(str::trim).filter(|entry| !entry.is_empty()).map(str::to_string).collect()
+    }
+}
+
+/// curl_cffi's `cache=`: `True` (one second, because a bool is an int in
+/// Python), a number of seconds, or an object with the same knobs as
+/// `CacheBackend`.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+enum CacheSpec {
+    Enabled(bool),
+    Seconds(u64),
+    Config(CacheConfig),
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize, Default)]
+#[serde(deny_unknown_fields)]
+struct CacheConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_seconds: Option<u64>,
+    /// Methods to cache; `["GET"]` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    methods: Option<Vec<String>>,
+    /// Query parameters ignored when matching a URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ignored: Option<Vec<String>>,
+    /// Entries kept before the oldest is evicted. 128 when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_entries: Option<usize>,
+    /// curl_cffi's `FileCacheBackend(dir)`: persist entries under this
+    /// directory, so they survive the process and are shared by every handle
+    /// using the same directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dir: Option<String>,
+}
+
 /// Settings read from the `options_json` argument of
 /// [`rci_client_new_with_options`]. Unknown keys are rejected so a typo is an
 /// error rather than a silently ignored setting.
@@ -186,18 +410,36 @@ struct Options {
     timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proxy: Option<String>,
+    /// curl_cffi's `proxies=`: a map from scheme (`http`, `https`, `all`) or
+    /// `scheme://host` / `all://host` to a proxy URL. A request selects its
+    /// entry from its own URL. Mutually exclusive with `proxy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxies: Option<BTreeMap<String, String>>,
+    /// curl_cffi's `proxy_auth=`: `[user, password]` for the selected proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy_auth: Option<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     follow_redirects: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     follow_safe: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pool_max_idle_per_host: Option<usize>,
+    /// Added to every request. A `null` value (`["Content-Type", null]`) removes
+    /// that preset header — curl_cffi's `headers={"Name": None}`; the empty
+    /// string does the same, as it always has here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    headers: Option<Vec<(String, String)>>,
+    headers: Option<Vec<(String, Option<String>)>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     split_cookies: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     http1_only: Option<bool>,
+    /// curl_cffi's `http_version`: `"1.1"`, `"2.0"`, `"2tls"`,
+    /// `"2_prior_knowledge"`. HTTP/1.0 and HTTP/3 are not accepted here
+    /// (the transport cannot write a 1.0 request line; HTTP/3 uses
+    /// `rci_http3_get` or a per-request `http3` object). Overrides
+    /// `http1_only` when both are given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     insecure: Option<bool>,
     /// Bound the connection-establishment phase alone, in milliseconds.
@@ -206,11 +448,27 @@ struct Options {
     /// Bind outbound sockets to this interface (`eth0`, `lo`, ...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     interface: Option<String>,
+    /// DNS servers for this handle's lookups (curl_cffi's `dns=`): a
+    /// comma-separated string or an array of them. An `ip:port` entry uses
+    /// that port; a bare IP uses 53.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dns: Option<DnsServers>,
+    /// Resolve through this DNS-over-HTTPS endpoint (curl_cffi's `doh_url=`).
+    /// Must be an `https://` URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    doh_url: Option<String>,
     /// A client certificate for mTLS: PKCS#12 bytes, base64, with its passphrase.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pkcs12_base64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pkcs12_password: Option<String>,
+    /// A client certificate chain (PEM, base64) and its PKCS#8 private key,
+    /// for curl_cffi's `cert=(cert, key)` with PEM files. Both keys are
+    /// required together; they win over `pkcs12_base64` when both are given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cert_pem_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_pem_base64: Option<String>,
     // -- fingerprint knobs (the `ClientBuilder` setters curl_cffi tunes) ------
     /// `false` drops the preset's own headers before the caller's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -252,6 +510,10 @@ struct Options {
     permute_extensions: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grease: Option<bool>,
+    /// A serialized `ECHConfigList`, base64 (the `ech=` value of an HTTPS DNS
+    /// record). Offers real Encrypted ClientHello instead of ECH grease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ech_config: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     alps: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -270,6 +532,18 @@ struct Options {
     trust_anchors: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     record_size_limit: Option<u16>,
+    /// The lowest TLS version the handshake may negotiate (`"1.2"`, `"1.3"`,
+    /// `"tls1_2"`, ...), curl_cffi's `extra_fp.tls_min_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tls_min_version: Option<String>,
+    /// The weight of the outgoing HEADERS stream (`1..=256`), curl_cffi's
+    /// `extra_fp.http2_stream_weight`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http2_stream_weight: Option<u16>,
+    /// curl_cffi's `extra_fp.http2_stream_exclusive`: `0` or `1` on the
+    /// outgoing HEADERS dependency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http2_stream_exclusive: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delegated_credentials: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,6 +563,10 @@ struct Options {
     http3_pseudo_order: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     http3_header_order: Option<String>,
+    /// curl_cffi's `extra_fp.http3_tls_extension_order`: the QUIC-TLS
+    /// extension permutation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http3_extension_order: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quic_cid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -313,6 +591,12 @@ struct Options {
     /// `http2_settings`, `http2_window_update` and `http2_pseudo_order`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     akamai: Option<String>,
+    /// curl_cffi's `perk`: `settings|pseudo_order|quic_transport_parameters`.
+    /// Sets `http3_settings`, `http3_pseudo_order` and
+    /// `quic_transport_parameters`; an explicit field wins over it, and an
+    /// empty part leaves that setting alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    perk: Option<String>,
     /// Retry transient protocol errors this many times (curl_cffi's `retry=`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retry: Option<u32>,
@@ -320,6 +604,18 @@ struct Options {
     /// `retry_statuses` empty, only protocol errors are retried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retry_statuses: Option<Vec<u16>>,
+    /// Base wait before a retry, in milliseconds (curl_cffi's
+    /// `RetryStrategy.delay`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_delay_ms: Option<u64>,
+    /// Add a random wait in `0..=retry_jitter_ms` on top of the backoff
+    /// (curl_cffi's `RetryStrategy.jitter`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_jitter_ms: Option<u64>,
+    /// `"linear"` (delay * attempt, the default) or `"exponential"`
+    /// (delay * 2^(attempt-1)), curl_cffi's `RetryStrategy.backoff`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_backoff: Option<String>,
     /// Extra PEM trust roots for this client (curl_cffi's `verify=<path>` /
     /// `REQUESTS_CA_BUNDLE`); the system roots are kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -347,21 +643,190 @@ struct Options {
     /// `trust_env=False`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     no_system_proxy: Option<bool>,
+    /// Charset for responses whose Content-Type names none (curl_cffi's
+    /// `default_encoding`); UTF-8 when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_encoding: Option<String>,
+    /// Cap a followed redirect chain at this many hops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_redirects: Option<usize>,
+    /// In-memory response cache (curl_cffi's `cache=`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache: Option<CacheSpec>,
+    /// Accepted for curl_cffi's `stream_buffer_chunks`; the callback model has
+    /// no Python-side queue, so chunking is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stream_buffer_chunks: Option<u32>,
+    /// Record a verbose request/response trace in the response's `debug` array
+    /// (curl_cffi's `debug=`, libcurl's `CURLOPT_VERBOSE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    debug: Option<bool>,
+    /// Raw libcurl option numbers (curl_cffi's `curl_options=`), keyed by the
+    /// decimal `CURLOPT_*` value. The supported codes are listed in `rci.h`;
+    /// an unsupported code is an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    curl_options: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// Build a handle from a profile name and parsed options.
 fn build_handle(name: &str, mut options: Options) -> Result<Box<RciClient>, String> {
+    options.apply_curl_options()?;
+    let client = build_client(name, &mut options, None)?;
+    // Seed the jar with the handle-level cookies before any request runs.
+    for (name, value) in options.cookies.iter().flatten() {
+        client.seed_cookie(name, value);
+    }
+    // A current-thread runtime, not a multi-thread one: every ABI call blocks
+    // the caller, so extra worker threads would only sit idle. A multi-thread
+    // runtime spawns one worker per core per handle, which made ten handles
+    // cost 320 threads.
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a tokio runtime builds");
+    let terminated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let terminate_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+    let cache = options.cache.as_ref().and_then(CacheStore::from_spec);
+    let follow = options.follow_redirects.unwrap_or(true);
+    let profile = Profile::find(name).ok_or_else(|| format!("unknown profile {name}"))?;
+    Ok(Box::new(RciClient {
+        __inner: std::sync::Arc::new(HandleInner {
+            client,
+            runtime,
+            follow_redirects: follow,
+            last_headers: Mutex::new(Vec::new()),
+            socket: Mutex::new(None),
+            // The preset whose bytes this handle sends: an alias resolves to its
+            // base, so `rci_client_profile` can be compared with what is on the
+            // wire rather than with the name the caller happened to pass.
+            profile: profile.target().to_string(),
+            options: Mutex::new(options),
+            terminated,
+            terminate_notify,
+            cache: Mutex::new(cache),
+        }),
+    }))
+}
+
+/// The three settings a `perk` string names, in order: HTTP/3 SETTINGS,
+/// pseudo-header order and QUIC transport parameters.
+type PerkParts = (Option<String>, Option<String>, Option<String>);
+
+/// Split curl_cffi's `perk` string
+/// (`settings|pseudo_order|quic_transport_parameters`) into the three settings
+/// it names. An empty part leaves that setting alone.
+fn expand_perk(perk: &str) -> Result<PerkParts, String> {
+    let parts: Vec<&str> = perk.split('|').collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "perk needs settings|header_order|quic_transport_parameters, got {} fields",
+            parts.len()
+        ));
+    }
+    let settings = (!parts[0].is_empty()).then(|| parts[0].to_string());
+    // curl-impersonate takes the pseudo order without commas (`masp`).
+    let order = {
+        let order = parts[1].replace(',', "");
+        (!order.is_empty()).then_some(order)
+    };
+    let parameters = (!parts[2].is_empty()).then(|| parts[2].to_string());
+    Ok((settings, order, parameters))
+}
+
+/// Map curl_cffi's `http_version` onto the transport's version preference.
+///
+/// `V1_0` and the HTTP/3 values are refused here: the transport always writes
+/// an HTTP/1.1 request line, and QUIC requests go through `rci_http3_get` or a
+/// per-request `http3` object.
+fn apply_client_http_version(
+    builder: rust_curl_impersonate::ClientBuilder,
+    spec: &str,
+) -> Result<rust_curl_impersonate::ClientBuilder, String> {
+    let normalized = spec.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "1.1" | "http/1.1" | "v1_1" => Ok(builder.http1_only(true)),
+        "2.0" | "2" | "http/2" | "http2" | "h2" | "v2_0" => Ok(builder.http2_only(true)),
+        "2tls" | "2_tls" | "v2tls" => Ok(builder.http2_only(true).https_only(true)),
+        "2_prior_knowledge" | "2-prior-knowledge" | "h2c" => Ok(builder.http2_only(true)),
+        "1.0" | "http/1.0" | "v1_0" => {
+            Err("http_version 1.0 is not supported: the transport always writes an HTTP/1.1 request line".to_string())
+        }
+        "3" | "http/3" | "h3" | "v3" | "3only" | "v3only" => {
+            Err("http_version 3 is not supported by a regular request: use rci_http3_get or the per-request http3 object".to_string())
+        }
+        other => Err(format!("http_version must be 1.1, 2.0, 2tls or 2_prior_knowledge, not {other:?}")),
+    }
+}
+
+/// The per-request form of [`apply_client_http_version`]. The transport reads
+/// the version off the request, so no client is rebuilt.
+fn apply_request_http_version(
+    request: rust_curl_impersonate::RequestBuilder,
+    spec: &str,
+    https: bool,
+) -> Result<rust_curl_impersonate::RequestBuilder, String> {
+    use rust_curl_impersonate::Version;
+    let normalized = spec.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "1.1" | "http/1.1" | "v1_1" => Ok(request.set_version(Version::HTTP_11)),
+        "2.0" | "2" | "http/2" | "http2" | "h2" | "v2_0" | "2_prior_knowledge" | "2-prior-knowledge" | "h2c" => {
+            Ok(request.set_version(Version::HTTP_2))
+        }
+        "2tls" | "2_tls" | "v2tls" if https => Ok(request.set_version(Version::HTTP_2)),
+        "2tls" | "2_tls" | "v2tls" => Err("http_version 2tls only applies to https URLs".to_string()),
+        "1.0" | "http/1.0" | "v1_0" => {
+            Err("http_version 1.0 is not supported: the transport always writes an HTTP/1.1 request line".to_string())
+        }
+        "3" | "http/3" | "h3" | "v3" | "3only" | "v3only" => {
+            Err("http_version 3 is not supported by a regular request: use the per-request http3 object".to_string())
+        }
+        other => Err(format!("http_version must be 1.1, 2.0, 2tls or 2_prior_knowledge, not {other:?}")),
+    }
+}
+
+/// Build the transport client alone, so a per-request connector override
+/// (`dns`, `doh_url`, a client certificate) can make a derived client that
+/// shares the handle's cookies and redirect log.
+///
+/// `options` is `&mut` because a `ja3`/`akamai` string is expanded into the
+/// structured fields, and the handle records what it expanded.
+fn build_client(
+    name: &str,
+    options: &mut Options,
+    shares: Option<rust_curl_impersonate::ClientShares>,
+) -> Result<rust_curl_impersonate::Client, String> {
+    if options.proxy.is_some() && options.proxies.is_some() {
+        // curl_cffi's rule: `proxy` is shorthand for `proxies={"all": proxy}`,
+        // so accepting both would leave which one wins undefined.
+        return Err("proxy and proxies cannot be used together".to_string());
+    }
+    if let Some(perk) = options.perk.clone() {
+        let (settings, order, parameters) = expand_perk(&perk)?;
+        options.http3_settings = options.http3_settings.take().or(settings);
+        options.http3_pseudo_order = options.http3_pseudo_order.take().or(order);
+        options.quic_transport_parameters = options.quic_transport_parameters.take().or(parameters);
+    }
     let profile = Profile::find(name).ok_or_else(|| format!("unknown profile {name}"))?;
     let mut builder =
         rust_curl_impersonate::Client::builder(profile).timeout(options.timeout_ms.map_or(DEFAULT_TIMEOUT, Duration::from_millis));
+    if let Some(shares) = shares {
+        builder = builder.shares(shares);
+    }
     if let Some(ignore) = options.no_system_proxy {
         builder = builder.no_system_proxy(ignore);
     }
     if let Some(proxy) = options.proxy.as_deref() {
         builder = builder.proxy_url(proxy).map_err(|error| error.to_string())?;
+        if let Some(auth) = options.proxy_auth.as_ref() {
+            builder = builder.proxy(proxy_with_auth(proxy, Some(auth))?);
+        }
     }
-    if let Some(safe) = options.follow_safe {
-        builder = builder.follow_safe(safe);
+    // curl_cffi follows redirects by default (`allow_redirects=True`); the
+    // no-follow policy is opt-in through `follow_redirects: false` or a
+    // per-request `allow_redirects`.
+    let follow = options.follow_redirects.unwrap_or(true);
+    if follow {
+        builder = builder.follow_safe(options.follow_safe.unwrap_or(false));
+    }
+    if let Some(max) = options.max_redirects {
+        builder = builder.follow_max_redirects(max);
     }
     if let Some(split) = options.split_cookies {
         builder = builder.split_cookies(split);
@@ -372,11 +837,15 @@ fn build_handle(name: &str, mut options: Options) -> Result<Box<RciClient>, Stri
     if let Some(http1_only) = options.http1_only {
         builder = builder.http1_only(http1_only);
     }
+    if let Some(spec) = options.http_version.as_deref() {
+        builder = apply_client_http_version(builder, spec)?;
+    }
     if let Some(max) = options.pool_max_idle_per_host {
         builder = builder.pool_max_idle_per_host(max);
     }
     for (name, value) in options.headers.clone().unwrap_or_default() {
-        builder = builder.header(name, value);
+        // A null value removes it, which the prepare layer spells as "".
+        builder = builder.header(name, value.unwrap_or_default());
     }
     if let Some(insecure) = options.insecure {
         builder = builder.insecure(insecure);
@@ -386,6 +855,12 @@ fn build_handle(name: &str, mut options: Options) -> Result<Box<RciClient>, Stri
     }
     if let Some(interface) = options.interface.as_deref() {
         builder = builder.interface(interface.to_string());
+    }
+    if let Some(dns) = options.dns.as_ref() {
+        builder = builder.dns_servers(parse_dns_servers(&dns.list())?);
+    }
+    if let Some(url) = options.doh_url.as_deref().filter(|url| !url.trim().is_empty()) {
+        builder = builder.doh_url(url);
     }
     // The fingerprint knobs curl_cffi's `extra_fp`/`curl_options` tune. Each is
     // a `ClientBuilder` setter the Rust API already has; without these keys a
@@ -481,6 +956,9 @@ fn build_handle(name: &str, mut options: Options) -> Result<Box<RciClient>, Stri
     if let Some(enabled) = options.grease {
         builder = builder.grease(enabled);
     }
+    if let Some(encoded) = options.ech_config.as_deref() {
+        builder = builder.ech_config(decode_base64(encoded)?);
+    }
     if let Some(enabled) = options.alps {
         builder = builder.enable_alps(enabled);
     }
@@ -517,6 +995,15 @@ fn build_handle(name: &str, mut options: Options) -> Result<Box<RciClient>, Stri
     if let Some(style) = options.form_boundary.as_deref() {
         builder = builder.form_boundary(style);
     }
+    if let Some(version) = options.tls_min_version.as_deref() {
+        builder = builder.min_tls_version(version);
+    }
+    if let Some(weight) = options.http2_stream_weight {
+        builder = builder.stream_weight(weight);
+    }
+    if let Some(exclusive) = options.http2_stream_exclusive {
+        builder = builder.stream_exclusive(exclusive);
+    }
     if let Some(order) = options.header_order.as_deref() {
         builder = builder.header_order(order);
     }
@@ -534,6 +1021,9 @@ fn build_handle(name: &str, mut options: Options) -> Result<Box<RciClient>, Stri
     }
     if let Some(order) = options.http3_header_order.as_deref() {
         builder = builder.http3_header_order(order);
+    }
+    if let Some(order) = options.http3_extension_order.as_deref() {
+        builder = builder.http3_extension_order(order);
     }
     if let Some(profile) = options.quic_cid.as_deref() {
         builder = builder.quic_cid(profile);
@@ -557,7 +1047,15 @@ fn build_handle(name: &str, mut options: Options) -> Result<Box<RciClient>, Stri
         builder = builder.proxy_credential_no_reuse(enabled);
     }
     if let Some(times) = options.retry {
-        let mut policy = rust_curl_impersonate::RetryPolicy::default().max_retries_per_request(times);
+        let mut policy = rust_curl_impersonate::RetryPolicy::default()
+            .max_retries_per_request(times)
+            .delay(std::time::Duration::from_millis(options.retry_delay_ms.unwrap_or(0)))
+            .jitter(std::time::Duration::from_millis(options.retry_jitter_ms.unwrap_or(0)));
+        policy = match options.retry_backoff.as_deref() {
+            None | Some("linear") => policy,
+            Some("exponential") => policy.backoff(rust_curl_impersonate::RetryBackoff::Exponential),
+            Some(other) => return Err(format!("retry_backoff must be \"linear\" or \"exponential\", not {other:?}")),
+        };
         if let Some(statuses) = options.retry_statuses.as_deref().filter(|statuses| !statuses.is_empty()) {
             let wanted: Vec<u16> = statuses.to_vec();
             policy = policy.classify_fn(move |call| {
@@ -581,32 +1079,271 @@ fn build_handle(name: &str, mut options: Options) -> Result<Box<RciClient>, Stri
             .map_err(|error| format!("client certificate: {error}"))?;
         builder = builder.identity(identity);
     }
-    let client = builder.build().map_err(|error| error.to_string())?;
-    // Seed the jar with the handle-level cookies before any request runs.
-    for (name, value) in options.cookies.iter().flatten() {
-        client.seed_cookie(name, value);
+    match (options.cert_pem_base64.as_deref(), options.key_pem_base64.as_deref()) {
+        (Some(cert), Some(key)) => {
+            let cert = decode_base64(cert)?;
+            let key = decode_base64(key)?;
+            let identity =
+                rust_curl_impersonate::Identity::from_pkcs8_pem(&cert, &key).map_err(|error| format!("client certificate: {error}"))?;
+            builder = builder.identity(identity);
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err("cert_pem_base64 and key_pem_base64 must be given together".to_string());
+        }
+        (None, None) => {}
     }
-    // A current-thread runtime, not a multi-thread one: every ABI call blocks
-    // the caller, so extra worker threads would only sit idle. A multi-thread
-    // runtime spawns one worker per core per handle, which made ten handles
-    // cost 320 threads.
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a tokio runtime builds");
-    let terminated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let terminate_notify = std::sync::Arc::new(tokio::sync::Notify::new());
-    Ok(Box::new(RciClient {
-        client,
-        runtime,
-        follow_redirects: options.follow_redirects.unwrap_or(true),
-        last_headers: Mutex::new(Vec::new()),
-        socket: Mutex::new(None),
-        // The preset whose bytes this handle sends: an alias resolves to its
-        // base, so `rci_client_profile` can be compared with what is on the
-        // wire rather than with the name the caller happened to pass.
-        profile: profile.target().to_string(),
-        options: Mutex::new(options),
-        terminated,
-        terminate_notify,
-    }))
+    builder.build().map_err(|error| error.to_string())
+}
+
+/// Parse `dns` entries: `1.1.1.1`, `1.1.1.1:5353`, `2606:4700:4700::1111`,
+/// `[2606:4700:4700::1111]:5353`. A bare address uses port 53; an empty list
+/// means "no override", as curl_cffi's falsy `dns` does.
+fn parse_dns_servers(entries: &[String]) -> Result<Vec<SocketAddr>, String> {
+    entries.iter().map(|entry| parse_dns_server(entry)).collect()
+}
+
+fn curl_option_code(key: &str) -> Result<u32, String> {
+    key.trim().parse().map_err(|_| format!("curl_options key {key:?} is not a CURLOPT number"))
+}
+
+fn curl_option_bool(value: &serde_json::Value, code: u32) -> Result<bool, String> {
+    match value {
+        serde_json::Value::Bool(value) => Ok(*value),
+        serde_json::Value::Number(number) => Ok(number.as_i64().unwrap_or(0) != 0),
+        serde_json::Value::String(text) => Ok(!text.is_empty() && text != "0"),
+        _ => Err(format!("CURLOPT {code} expects a boolean or an integer")),
+    }
+}
+
+/// `CURLOPT_SSLVERSION`: curl's numeric floor for the handshake. `0` (default)
+/// leaves the preset's bounds alone; 5/6 are TLS 1.2/1.3. Older versions are
+/// not offered by the emulation presets, so they are an error rather than a
+/// silently different ClientHello.
+fn curl_ssl_version(value: &serde_json::Value, code: u32) -> Result<Option<String>, String> {
+    match curl_option_i64(value, code)? {
+        0 => Ok(None),
+        5 => Ok(Some("1.2".to_string())),
+        6 => Ok(Some("1.3".to_string())),
+        other => Err(format!(
+            "CURLOPT {code}: SSL version {other} is not supported (0, 5 = TLS 1.2, 6 = TLS 1.3)"
+        )),
+    }
+}
+
+fn curl_option_i64(value: &serde_json::Value, code: u32) -> Result<i64, String> {
+    match value {
+        serde_json::Value::Number(number) => number.as_i64().ok_or_else(|| format!("CURLOPT {code} expects an integer")),
+        serde_json::Value::Bool(value) => Ok(i64::from(*value)),
+        serde_json::Value::String(text) => text.parse().map_err(|_| format!("CURLOPT {code} expects an integer, not {text:?}")),
+        _ => Err(format!("CURLOPT {code} expects an integer")),
+    }
+}
+
+fn curl_option_str(value: &serde_json::Value, code: u32) -> Result<String, String> {
+    match value {
+        serde_json::Value::String(text) => Ok(text.clone()),
+        serde_json::Value::Number(number) => Ok(number.to_string()),
+        _ => Err(format!("CURLOPT {code} expects a string")),
+    }
+}
+
+/// `CURLOPT_HTTPHEADER`: `["Name: value", ...]`; `"Name:"` removes the header,
+/// as libcurl's empty value does.
+fn curl_option_headers(value: &serde_json::Value, code: u32) -> Result<Vec<(String, Option<String>)>, String> {
+    let list = value.as_array().ok_or_else(|| format!("CURLOPT {code} expects an array of \"Name: value\" strings"))?;
+    let mut headers = Vec::with_capacity(list.len());
+    for entry in list {
+        let line = entry.as_str().ok_or_else(|| format!("CURLOPT {code} expects an array of strings"))?;
+        let (name, value) = line.split_once(':').ok_or_else(|| format!("CURLOPT {code}: {line:?} has no ':'"))?;
+        let value = value.trim_start();
+        headers.push((name.trim().to_string(), (!value.is_empty()).then(|| value.to_string())));
+    }
+    Ok(headers)
+}
+
+/// Read a `CURLOPT_SSLCERT`/`SSLKEY` path and hand it to the PEM path as
+/// base64, so the same `Identity` code builds the certificate.
+fn read_certificate_file(path: &str, code: u32) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("CURLOPT {code}: {path}: {error}"))?;
+    Ok(encode_base64(&bytes))
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let triple = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(ALPHABET[(triple >> 18) as usize & 0x3f] as char);
+        out.push(ALPHABET[(triple >> 12) as usize & 0x3f] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(triple >> 6) as usize & 0x3f] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[triple as usize & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// `"user:pass"` as the `(user, password)` the Basic-auth path takes.
+fn split_user_password(text: &str) -> (String, String) {
+    let (user, password) = text.split_once(':').unwrap_or((text, ""));
+    (user.to_string(), password.to_string())
+}
+
+/// `"a=1; b=2"` as cookie pairs (curl's `CURLOPT_COOKIE`).
+fn split_cookie_header(text: &str) -> Vec<(String, String)> {
+    text.split(';')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+        .collect()
+}
+
+impl Options {
+    fn apply_curl_options(&mut self) -> Result<(), String> {
+        if self.stream_buffer_chunks == Some(0) {
+            return Err("stream_buffer_chunks must be a positive integer".to_string());
+        }
+        let Some(options) = self.curl_options.clone() else { return Ok(()) };
+        for (key, value) in options {
+            let code = curl_option_code(&key)?;
+            match code {
+                13 => self.timeout_ms = Some(curl_option_i64(&value, code)?.max(0) as u64 * 1000),
+                155 => self.timeout_ms = Some(curl_option_i64(&value, code)?.max(0) as u64),
+                78 => self.connect_timeout_ms = Some(curl_option_i64(&value, code)?.max(0) as u64 * 1000),
+                156 => self.connect_timeout_ms = Some(curl_option_i64(&value, code)?.max(0) as u64),
+                52 => self.follow_redirects = Some(curl_option_bool(&value, code)?),
+                68 => self.max_redirects = Some(curl_option_i64(&value, code)?.max(0) as usize),
+                64 => {
+                    if !curl_option_bool(&value, code)? {
+                        self.insecure = Some(true);
+                    }
+                }
+                81 => {
+                    if curl_option_i64(&value, code)? == 0 {
+                        self.insecure = Some(true);
+                    }
+                }
+                84 => match curl_option_i64(&value, code)? {
+                    1 | 2 => self.http1_only = Some(true),
+                    3 | 4 => self.http1_only = Some(false),
+                    other => return Err(format!("CURLOPT 84: HTTP version {other} is not supported")),
+                },
+                10004 => self.proxy = Some(curl_option_str(&value, code)?),
+                10006 => self.proxy_auth = Some(split_user_password(&curl_option_str(&value, code)?)),
+                10175 => {
+                    let password = self.proxy_auth.take().map(|(_, password)| password).unwrap_or_default();
+                    self.proxy_auth = Some((curl_option_str(&value, code)?, password));
+                }
+                10176 => {
+                    let user = self.proxy_auth.take().map(|(user, _)| user).unwrap_or_default();
+                    self.proxy_auth = Some((user, curl_option_str(&value, code)?));
+                }
+                32 => {
+                    if let Some(version) = curl_ssl_version(&value, code)? {
+                        self.tls_min_version = Some(version);
+                    }
+                }
+                10062 => self.interface = Some(curl_option_str(&value, code)?),
+                10211 => self.dns = Some(DnsServers::One(curl_option_str(&value, code)?)),
+                10279 => self.doh_url = Some(curl_option_str(&value, code)?),
+                10083 => self.ciphers = Some(curl_option_str(&value, code)?),
+                10018 => push_option_header(&mut self.headers, "User-Agent", curl_option_str(&value, code)?),
+                10016 => push_option_header(&mut self.headers, "Referer", curl_option_str(&value, code)?),
+                10102 => push_option_header(&mut self.headers, "Accept-Encoding", curl_option_str(&value, code)?),
+                10005 => self.auth = Some(split_user_password(&curl_option_str(&value, code)?)),
+                10023 => self.headers.get_or_insert_with(Vec::new).extend(curl_option_headers(&value, code)?),
+                10022 => self.cookies.get_or_insert_with(Vec::new).extend(split_cookie_header(&curl_option_str(&value, code)?)),
+                10025 => self.cert_pem_base64 = Some(read_certificate_file(&curl_option_str(&value, code)?, code)?),
+                10087 => self.key_pem_base64 = Some(read_certificate_file(&curl_option_str(&value, code)?, code)?),
+                41 => self.debug = Some(curl_option_bool(&value, code)?),
+                // Accepted, no analogue here: signal handling, socket tuning
+                // and connection reuse hints do not change the wire bytes.
+                99 | 121 | 213 | 237 | 61 => {}
+                _ => return Err(format!("CURLOPT {code} is not supported by this ABI")),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn push_option_header(headers: &mut Option<Vec<(String, Option<String>)>>, name: &str, value: String) {
+    headers.get_or_insert_with(Vec::new).push((name.to_string(), Some(value)));
+}
+
+impl RequestOptions {
+    fn apply_curl_options(&mut self) -> Result<(), String> {
+        if self.stream_buffer_chunks == Some(0) {
+            return Err("stream_buffer_chunks must be a positive integer".to_string());
+        }
+        let Some(options) = self.curl_options.clone() else { return Ok(()) };
+        for (key, value) in options {
+            let code = curl_option_code(&key)?;
+            match code {
+                13 => self.timeout_ms = Some(curl_option_i64(&value, code)?.max(0) as u64 * 1000),
+                155 => self.timeout_ms = Some(curl_option_i64(&value, code)?.max(0) as u64),
+                52 => self.allow_redirects = Some(AllowRedirects::Bool(curl_option_bool(&value, code)?)),
+                68 => self.max_redirects = Some(curl_option_i64(&value, code)?.max(0) as usize),
+                84 => match curl_option_i64(&value, code)? {
+                    1 | 2 => self.http1_only = Some(true),
+                    3 | 4 => self.http1_only = Some(false),
+                    other => return Err(format!("CURLOPT 84: HTTP version {other} is not supported")),
+                },
+                10004 => self.proxy = Some(curl_option_str(&value, code)?),
+                10006 => self.proxy_auth = Some(split_user_password(&curl_option_str(&value, code)?)),
+                10175 => {
+                    let password = self.proxy_auth.take().map(|(_, password)| password).unwrap_or_default();
+                    self.proxy_auth = Some((curl_option_str(&value, code)?, password));
+                }
+                10176 => {
+                    let user = self.proxy_auth.take().map(|(user, _)| user).unwrap_or_default();
+                    self.proxy_auth = Some((user, curl_option_str(&value, code)?));
+                }
+                32 => {
+                    if let Some(version) = curl_ssl_version(&value, code)? {
+                        self.tls_min_version = Some(version);
+                    }
+                }
+                10062 => self.interface = Some(curl_option_str(&value, code)?),
+                10211 => self.dns = Some(DnsServers::One(curl_option_str(&value, code)?)),
+                10279 => self.doh_url = Some(curl_option_str(&value, code)?),
+                10083 => self.ciphers = Some(curl_option_str(&value, code)?),
+                10018 => push_request_header(&mut self.headers, "User-Agent", curl_option_str(&value, code)?),
+                10016 => push_request_header(&mut self.headers, "Referer", curl_option_str(&value, code)?),
+                10102 => push_request_header(&mut self.headers, "Accept-Encoding", curl_option_str(&value, code)?),
+                10022 => push_request_header(&mut self.headers, "Cookie", curl_option_str(&value, code)?),
+                10005 => self.auth = Some(split_user_password(&curl_option_str(&value, code)?)),
+                10023 => self.headers.get_or_insert_with(Vec::new).extend(curl_option_headers(&value, code)?),
+                10025 => self.cert_pem_base64 = Some(read_certificate_file(&curl_option_str(&value, code)?, code)?),
+                10087 => self.key_pem_base64 = Some(read_certificate_file(&curl_option_str(&value, code)?, code)?),
+                41 => self.debug = Some(curl_option_bool(&value, code)?),
+                64 | 81 => self.verify = Some(!curl_option_bool(&value, code)?),
+                30146 => self.max_recv_speed = Some(curl_option_i64(&value, code)?.max(0) as u64),
+                99 | 121 | 213 | 237 | 61 => {}
+                _ => return Err(format!("CURLOPT {code} is not supported by this ABI")),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn push_request_header(headers: &mut Option<Vec<(String, Option<String>)>>, name: &str, value: String) {
+    headers.get_or_insert_with(Vec::new).push((name.to_string(), Some(value)));
+}
+
+fn parse_dns_server(entry: &str) -> Result<SocketAddr, String> {
+    if let Ok(addr) = entry.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    let bare = entry.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).unwrap_or(entry);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, 53));
+    }
+    Err(format!("dns: {entry:?} is not an IP address"))
 }
 
 /// Decode standard base64 (alphabet `A-Za-z0-9+/`, padding optional).
@@ -801,11 +1538,16 @@ pub extern "C" fn rci_client_new_with_options(profile: *const c_char, options_js
 pub extern "C" fn rci_client_free(handle: *mut RciClient) {
     if !handle.is_null() {
         // SAFETY: the pointer came from `Box::into_raw` in this library.
-        // The drop releases the handle's runtime, and dropping a runtime
-        // blocks, so it cannot happen on a thread that drives async tasks.
+        // Dropping the wrapper releases one reference to the state; a job
+        // still running holds another, so the runtime (whose drop blocks) is
+        // only dropped once every request using it finished.
         unsafe {
             let boxed = Box::from_raw(handle);
+            let inner = std::sync::Arc::clone(&boxed.__inner);
             off_runtime(move || drop(boxed));
+            if std::sync::Arc::strong_count(&inner) == 1 {
+                off_runtime(move || drop(inner));
+            }
         }
     }
 }
@@ -917,6 +1659,7 @@ pub extern "C" fn rci_request_stream(
         let handle = unsafe { &*handle };
         let method = Method::from_bytes(unsafe { opt_str(method) }?.as_bytes()).map_err(|error| error.to_string())?;
         let url = resolve_request_url(handle, unsafe { opt_str(url) }?);
+        ensure_http_scheme(&url)?;
         let auth = handle_auth(handle);
         let extra_headers: Vec<(String, String)> = match headers_json {
             pointer if pointer.is_null() => Vec::new(),
@@ -934,6 +1677,9 @@ pub extern "C" fn rci_request_stream(
             // SAFETY: the caller guarantees a valid NUL-terminated string.
             pointer => unsafe { CStr::from_ptr(pointer) }.to_bytes().to_vec(),
         };
+        let snapshot = handle_option_snapshot(handle);
+        let proxy = snapshot.proxies.as_ref().and_then(|proxies| select_proxy(proxies, &url).map(str::to_string));
+        let proxy_auth = snapshot.proxy_auth;
         // A raw pointer is not `Send`; its address is. The callbacks receive
         // the address back and no other thread touches it, so carrying it as
         // `usize` keeps the future `Send` without an unsafe marker.
@@ -943,6 +1689,9 @@ pub extern "C" fn rci_request_stream(
                 let mut request = handle.client.request(method, url);
                 if !handle.follow_redirects {
                     request = request.redirect(redirect::Policy::none());
+                }
+                if let Some(proxy) = proxy.as_deref() {
+                    request = request.proxy(proxy_with_auth(proxy, proxy_auth.as_ref())?);
                 }
                 for (name, value) in extra_headers {
                     request = request.header(name, value);
@@ -1013,12 +1762,20 @@ fn handle_auth(handle: &RciClient) -> Option<(String, String)> {
     }
 }
 
+/// curl_cffi's `allow_redirects`: a boolean, or `"safe"` for GET/HEAD only.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum AllowRedirects {
+    Bool(bool),
+    Named(String),
+}
+
 /// Resolve `url` against the handle's `base_url` when it is relative.
 ///
 /// A URL with a scheme is sent as-is. `/path` keeps the base's scheme, host and
 /// port; `path` (no leading slash) is joined onto the base's directory, the
 /// way `urljoin` does.
-fn resolve_request_url(handle: &RciClient, url: &str) -> String {
+fn resolve_request_url(handle: &HandleInner, url: &str) -> String {
     let (base, params) = match handle.options.lock() {
         Ok(options) => (options.base_url.clone(), options.params.clone()),
         Err(poisoned) => {
@@ -1048,7 +1805,7 @@ fn resolve_request_url(handle: &RciClient, url: &str) -> String {
 /// `rci_client_terminate` is meant to be called from another thread while a
 /// request is in flight: it sets the flag and wakes this future. A handle that
 /// was terminated before the call returns `Err("terminated")` at once.
-async fn terminate_guard<F>(handle: &RciClient, future: F) -> Result<F::Output, String>
+async fn terminate_guard<F>(handle: &HandleInner, future: F) -> Result<F::Output, String>
 where
     F: std::future::Future,
 {
@@ -1101,23 +1858,483 @@ pub extern "C" fn rci_client_reset_terminate(handle: *mut RciClient) -> *mut c_c
     into_c_string("{}".to_string())
 }
 
+/// Everything a finished HTTP response records, so the two response shapes
+/// (`rci_request` and `rci_request_with_options`) are built from one place.
+struct FetchedResponse {
+    status: u16,
+    version: Version,
+    final_url: String,
+    headers: Vec<(String, String)>,
+    bytes: Vec<u8>,
+    elapsed_ms: u64,
+    redirect_count: usize,
+    /// The redirects this exchange followed, sliced out of the handle's
+    /// cumulative log. curl_cffi's `Response.history` is per response, so a
+    /// later request must not inherit the redirects an earlier one followed.
+    history: Vec<String>,
+    remote: Option<std::net::SocketAddr>,
+    local: Option<std::net::SocketAddr>,
+    header_size: usize,
+    upload_size: usize,
+    /// The request as sent, for curl_cffi's `Response.request` and
+    /// `CURLINFO_REQUEST_SIZE`.
+    request: Option<rust_curl_impersonate::SentRequest>,
+    request_size: usize,
+    /// The `Location` target a response that was not followed would take.
+    redirect_url: Option<String>,
+    /// The verbose trace when the caller asked for one (`debug=True`).
+    debug: Vec<String>,
+}
+
+/// The knobs that change how [`FetchedResponse`] is reported.
+struct ResponseMeta<'a> {
+    /// curl_cffi's `default_encoding`: used when Content-Type names no charset.
+    default_encoding: Option<&'a str>,
+    /// Numeric `CURLINFO_*` codes to report in `infos`.
+    curl_infos: &'a [u32],
+    /// Whether this handle sends through a proxy (`CURLINFO_USED_PROXY`).
+    used_proxy: bool,
+    /// Include the `rci_request_with_options` timing/address keys.
+    detailed: bool,
+    /// This object came from the handle cache.
+    cached: bool,
+}
+
+/// The client records each followed redirect as `"<status>\t<url>"`; the ABI
+/// reports them as objects so a binding does not have to split a string.
+fn redirect_history_json(lines: &[String]) -> Vec<serde_json::Value> {
+    lines
+        .iter()
+        .map(|line| {
+            let (status, url) = line.split_once('\t').unwrap_or(("", line.as_str()));
+            serde_json::json!({
+                "status": status.parse::<u16>().unwrap_or(0),
+                "url": url,
+            })
+        })
+        .collect()
+}
+
+impl FetchedResponse {
+    fn json(&self, meta: &ResponseMeta<'_>) -> String {
+        let (text, encoding, distinct) = decode_body_text(&self.bytes, &self.headers, meta.default_encoding);
+        let mut object = serde_json::json!({
+            "status": self.status,
+            "version": version_name(self.version),
+            "url": self.final_url,
+            "headers": self.headers,
+            "ok": (200..400).contains(&self.status),
+            "reason": status_reason(self.status),
+            // curl_cffi's Response.request: what the transport actually sent.
+            "request": sent_request_json(self.request.as_ref(), self.upload_size),
+            "request_size": self.request_size,
+            "redirect_url": self.redirect_url,
+            // curl_cffi's Response.history: the 3xx hops this response went
+            // through, newest last, as {"status","url"} objects.
+            "history": redirect_history_json(&self.history),
+            // The decoded body when it differs from `body` (a non-UTF-8
+            // charset, or bytes UTF-8 could not carry); null when `body`
+            // already is the text.
+            "text": distinct.then_some(text),
+            "encoding": encoding,
+            "cached": meta.cached,
+            "infos": curl_infos_json(meta.curl_infos, self, meta.used_proxy),
+            "debug": self.debug,
+        });
+        if meta.detailed {
+            if let Some(object) = object.as_object_mut() {
+                object.insert("elapsed_ms".to_string(), self.elapsed_ms.into());
+                object.insert("download_size".to_string(), self.bytes.len().into());
+                object.insert("upload_size".to_string(), self.upload_size.into());
+                object.insert("header_size".to_string(), self.header_size.into());
+                // curl_cffi's response_size: the header block plus the body.
+                object.insert("response_size".to_string(), (self.header_size + self.bytes.len()).into());
+                object.insert("redirect_count".to_string(), self.redirect_count.into());
+                object.insert("primary_ip".to_string(), self.remote.map(|addr| addr.ip().to_string()).into());
+                object.insert("primary_port".to_string(), self.remote.map(|addr| addr.port()).into());
+                object.insert("local_ip".to_string(), self.local.map(|addr| addr.ip().to_string()).into());
+                object.insert("local_port".to_string(), self.local.map(|addr| addr.port()).into());
+            }
+        }
+        if let (Some(object), Some(fields)) = (object.as_object_mut(), body_fields(&self.bytes).as_object()) {
+            for (key, value) in fields {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+        object.to_string()
+    }
+}
+
 /// The object [`rci_request`] returns from a finished response. Split out so
 /// the shape test can call the shipped code without a socket.
 pub fn response_json(status: u16, version: Version, final_url: &str, headers: &[(String, String)], bytes: &[u8]) -> String {
-    let mut object = serde_json::json!({
-        "status": status,
-        "version": version_name(version),
-        "url": final_url,
-        "headers": headers,
-        "ok": (200..400).contains(&status),
-        "reason": status_reason(status),
-    });
-    if let (Some(object), Some(fields)) = (object.as_object_mut(), body_fields(bytes).as_object()) {
-        for (key, value) in fields {
-            object.insert(key.clone(), value.clone());
+    FetchedResponse {
+        status,
+        version,
+        final_url: final_url.to_string(),
+        headers: headers.to_vec(),
+        bytes: bytes.to_vec(),
+        elapsed_ms: 0,
+        redirect_count: 0,
+        history: Vec::new(),
+        remote: None,
+        local: None,
+        header_size: 0,
+        upload_size: 0,
+        request: None,
+        request_size: 0,
+        redirect_url: None,
+        debug: Vec::new(),
+    }
+    .json(&ResponseMeta {
+        default_encoding: None,
+        curl_infos: &[],
+        used_proxy: false,
+        detailed: false,
+        cached: false,
+    })
+}
+
+/// `Response.request`: the method, absolute URL, final headers and body size.
+fn sent_request_json(sent: Option<&rust_curl_impersonate::SentRequest>, body_size: usize) -> serde_json::Value {
+    let Some(sent) = sent else { return serde_json::Value::Null };
+    serde_json::json!({
+        "method": sent.method.as_str(),
+        "url": sent.uri.to_string(),
+        "headers": sent.headers.iter().map(|(name, value)| (name.as_str(), String::from_utf8_lossy(value.as_bytes()).into_owned())).collect::<Vec<_>>(),
+        "body_size": body_size,
+    })
+}
+
+/// `CURLINFO_REQUEST_SIZE`: request line, fields, terminating blank line and
+/// the body. HTTP/2 and HTTP/3 have no request line, so curl reports their
+/// header-block size; this uses the HTTP/1.1 spelling of the same request.
+fn sent_request_size(sent: &rust_curl_impersonate::SentRequest, body_size: usize) -> usize {
+    let path = sent.uri.path_and_query().map(|path| path.as_str()).unwrap_or("/");
+    let mut size = format!("{} {path} {}\r\n", sent.method, version_name(sent.version)).len();
+    for (name, value) in sent.headers.iter() {
+        size += name.as_str().len() + 2 + value.as_bytes().len() + 2;
+    }
+    size + 2 + body_size
+}
+
+/// The `Location` a response would redirect to, resolved against the URL that
+/// returned it, for `CURLINFO_REDIRECT_URL` and `Response.url` after a 3xx
+/// that was not followed.
+fn redirect_url_of(final_url: &str, headers: &[(String, String)]) -> Option<String> {
+    let location = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("location")).map(|(_, value)| value)?;
+    url::Url::parse(final_url).ok().and_then(|base| base.join(location).ok()).map(|url| url.to_string()).or_else(|| Some(location.clone()))
+}
+
+/// The charset Content-Type names, if it names one.
+fn content_type_charset(headers: &[(String, String)]) -> Option<String> {
+    let content_type = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("content-type")).map(|(_, value)| value)?;
+    content_type.split(';').skip(1).find_map(|parameter| {
+        let (name, value) = parameter.split_once('=')?;
+        name.trim().eq_ignore_ascii_case("charset").then(|| value.trim().trim_matches('"').to_string()).filter(|value| !value.is_empty())
+    })
+}
+
+/// Decode the body the way curl_cffi's `Response.text` does: an explicit
+/// charset wins, then the caller's `default_encoding`, then UTF-8; malformed
+/// sequences become the replacement character. The second value is the label
+/// used, the third says whether the text differs from the raw `body` field.
+fn decode_body_text(bytes: &[u8], headers: &[(String, String)], default_encoding: Option<&str>) -> (String, String, bool) {
+    let label = content_type_charset(headers).or_else(|| default_encoding.map(str::to_string)).unwrap_or_else(|| "utf-8".to_string());
+    let encoding = encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8);
+    let (text, _, _) = encoding.decode(bytes);
+    let label_used = if encoding == encoding_rs::UTF_8 {
+        "utf-8".to_string()
+    } else {
+        label
+    };
+    let distinct = std::str::from_utf8(bytes).is_err() || !label_used.eq_ignore_ascii_case("utf-8");
+    (text.into_owned(), label_used, distinct)
+}
+
+/// The numeric `CURLINFO_*` codes this ABI can report. A code outside the
+/// list is an error in `curl_infos`, not a silently missing key.
+fn curl_info_supported(code: u32) -> bool {
+    matches!(
+        code,
+        1048577   // EFFECTIVE_URL
+        | 2097154 // RESPONSE_CODE
+        | 3145731 // TOTAL_TIME
+        | 6291506 // TOTAL_TIME_T
+        | 6291463 // SIZE_UPLOAD_T
+        | 6291464 // SIZE_DOWNLOAD_T
+        | 6291465 // SPEED_DOWNLOAD_T
+        | 6291466 // SPEED_UPLOAD_T
+        | 2097163 // HEADER_SIZE
+        | 2097164 // REQUEST_SIZE
+        | 6291471 // CONTENT_LENGTH_DOWNLOAD_T
+        | 6291472 // CONTENT_LENGTH_UPLOAD_T
+        | 1048594 // CONTENT_TYPE
+        | 2097172 // REDIRECT_COUNT
+        | 1048607 // REDIRECT_URL
+        | 1048608 // PRIMARY_IP
+        | 2097192 // PRIMARY_PORT
+        | 1048617 // LOCAL_IP
+        | 2097194 // LOCAL_PORT
+        | 2097198 // HTTP_VERSION
+        | 1048625 // SCHEME
+        | 1048634 // EFFECTIVE_METHOD
+        | 6291513 // RETRY_AFTER
+        | 2097218 // USED_PROXY
+    )
+}
+
+/// The `infos` object: each requested code with the value libcurl reports.
+fn curl_infos_json(codes: &[u32], fetched: &FetchedResponse, used_proxy: bool) -> serde_json::Value {
+    let mut infos = serde_json::Map::new();
+    let elapsed_ms = fetched.elapsed_ms.max(1);
+    for code in codes {
+        let value = match *code {
+            1048577 => fetched.final_url.clone().into(),
+            2097154 => fetched.status.into(),
+            3145731 => serde_json::json!(fetched.elapsed_ms as f64 / 1000.0),
+            6291506 => fetched.elapsed_ms.saturating_mul(1000).into(),
+            6291463 => fetched.upload_size.into(),
+            6291464 => fetched.bytes.len().into(),
+            6291465 => (fetched.bytes.len() as u64 * 1000 / elapsed_ms).into(),
+            6291466 => (fetched.upload_size as u64 * 1000 / elapsed_ms).into(),
+            2097163 => fetched.header_size.into(),
+            2097164 => fetched.request_size.into(),
+            6291471 => header_i64(&fetched.headers, "content-length").unwrap_or(-1).into(),
+            6291472 => (fetched.upload_size as i64).into(),
+            1048594 => header_value(&fetched.headers, "content-type").map_or(serde_json::Value::Null, Into::into),
+            2097172 => fetched.redirect_count.into(),
+            1048607 => fetched.redirect_url.clone().map_or(serde_json::Value::Null, Into::into),
+            1048608 => fetched.remote.map(|addr| addr.ip().to_string()).map_or(serde_json::Value::Null, Into::into),
+            2097192 => fetched.remote.map(|addr| addr.port()).map_or(serde_json::Value::Null, Into::into),
+            1048617 => fetched.local.map(|addr| addr.ip().to_string()).map_or(serde_json::Value::Null, Into::into),
+            2097194 => fetched.local.map(|addr| addr.port()).map_or(serde_json::Value::Null, Into::into),
+            2097198 => curl_http_version(fetched.version).into(),
+            1048625 => fetched.final_url.split_once(':').map(|(scheme, _)| scheme.to_string()).unwrap_or_default().into(),
+            1048634 => fetched.request.as_ref().map_or_else(|| "GET".to_string(), |sent| sent.method.to_string()).into(),
+            6291513 => header_i64(&fetched.headers, "retry-after").unwrap_or(0).into(),
+            2097218 => i64::from(used_proxy).into(),
+            _ => serde_json::Value::Null,
+        };
+        infos.insert(code.to_string(), value);
+    }
+    serde_json::Value::Object(infos)
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers.iter().find(|(candidate, _)| candidate.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
+}
+
+fn header_i64(headers: &[(String, String)], name: &str) -> Option<i64> {
+    header_value(headers, name)?.trim().parse().ok()
+}
+
+fn curl_http_version(version: Version) -> i64 {
+    if version == Version::HTTP_10 {
+        1
+    } else if version == Version::HTTP_11 {
+        2
+    } else if version == Version::HTTP_2 {
+        3
+    } else if version == Version::HTTP_3 {
+        30
+    } else {
+        0
+    }
+}
+
+/// One `debug=True` trace: the request as sent, the response head, and the
+/// body size, in curl's `>`/`<`/`*` spelling.
+fn debug_trace(
+    sent: Option<&rust_curl_impersonate::SentRequest>,
+    status: u16,
+    version: Version,
+    headers: &[(String, String)],
+    body_size: usize,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(sent) = sent {
+        let path = sent.uri.path_and_query().map(|path| path.as_str()).unwrap_or("/");
+        lines.push(format!("> {} {} {}", sent.method, path, version_name(sent.version)));
+        for (name, value) in sent.headers.iter() {
+            lines.push(format!("> {name}: {}", String::from_utf8_lossy(value.as_bytes())));
+        }
+        lines.push(">".to_string());
+    }
+    lines.push(format!("< {} {}", version_name(version), status));
+    for (name, value) in headers {
+        lines.push(format!("< {name}: {value}"));
+    }
+    lines.push(format!("* {body_size} response body bytes"));
+    lines
+}
+
+/// A redirect policy that records itself in the handle's redirect log, so
+/// `rci_client_activity` and a per-request `redirect_count` see the hops a
+/// request-level policy followed.
+fn logging_redirect_policy(log: std::sync::Arc<Mutex<Vec<String>>>, limit: usize, safe: bool) -> redirect::Policy {
+    redirect::Policy::custom(move |attempt| {
+        if let Some(previous) = attempt.previous.last() {
+            log.lock().expect("redirect history").push(format!("{}\t{}", attempt.status.as_u16(), previous));
+        }
+        if attempt.previous.len() > limit {
+            return attempt.error("too many redirects");
+        }
+        if safe && rust_curl_impersonate::redirect_target_blocked(&attempt.uri) {
+            return attempt.error("redirect address is blocked");
+        }
+        attempt.follow()
+    })
+}
+
+/// The handle's options, cloned out of the lock.
+fn handle_option_snapshot(handle: &HandleInner) -> Options {
+    match handle.options.lock() {
+        Ok(options) => options.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+impl HandleInner {
+    /// The cache key when this request is cacheable, `None` when the handle has
+    /// no cache or the method is not cached.
+    fn cache_key(&self, method: &Method, url: &str, body: &[u8]) -> Option<String> {
+        let mut guard = self.cache.lock().expect("cache");
+        let store = guard.as_mut()?;
+        store.caches(method).then(|| store.key(method, url, body))
+    }
+
+    fn cache_get(&self, key: &str) -> Option<serde_json::Value> {
+        self.cache.lock().expect("cache").as_mut()?.get(key)
+    }
+
+    fn cache_put(&self, key: String, value: serde_json::Value) {
+        if let Some(store) = self.cache.lock().expect("cache").as_mut() {
+            store.put(key, value);
         }
     }
-    object.to_string()
+}
+
+/// A `Proxy` for `url`, with the selected credentials when there are any.
+fn proxy_with_auth(proxy: &str, auth: Option<&(String, String)>) -> Result<rust_curl_impersonate::Proxy, String> {
+    let proxy = rust_curl_impersonate::Proxy::all(proxy).map_err(|error| error.to_string())?;
+    Ok(match auth {
+        Some((user, password)) => proxy.basic_auth(user, password),
+        None => proxy,
+    })
+}
+
+/// Pick the proxy for `url` out of a `proxies` map, the way curl_cffi does:
+/// the URL scheme's entry (falling back to `all`), then a host-specific
+/// `scheme://host` or `all://host` entry overrides it.
+fn select_proxy<'a>(proxies: &'a BTreeMap<String, String>, url: &str) -> Option<&'a str> {
+    let parsed = url::Url::parse(url).ok()?;
+    let scheme = parsed.scheme();
+    let by_scheme = proxies.get(scheme).or_else(|| proxies.get("all"));
+    let selected = parsed
+        .host_str()
+        .and_then(|host| proxies.get(&format!("{scheme}://{host}")).or_else(|| proxies.get(&format!("all://{host}"))))
+        .or(by_scheme);
+    selected.map(String::as_str).filter(|proxy| !proxy.is_empty())
+}
+
+/// The proxy a per-request-options call should use. A request-level `proxy`
+/// or `proxies` replaces the handle's map; the handle's own `proxy` is already
+/// baked into the client and stays in effect when the request names none.
+fn request_proxy(handle_options: &Options, request: &RequestOptions, url: &str) -> Result<Option<String>, String> {
+    if request.proxy.is_some() && request.proxies.is_some() {
+        return Err("proxy and proxies cannot be used together".to_string());
+    }
+    if let Some(proxy) = request.proxy.as_deref() {
+        return Ok(Some(proxy.to_string()));
+    }
+    if let Some(proxies) = request.proxies.as_ref() {
+        return Ok(select_proxy(proxies, url).map(str::to_string));
+    }
+    Ok(handle_options.proxies.as_ref().and_then(|proxies| select_proxy(proxies, url)).map(str::to_string))
+}
+
+/// Mark a cached response object, so a binding can tell a hit from a transfer.
+fn cached_json(mut value: serde_json::Value) -> String {
+    if let Some(object) = value.as_object_mut() {
+        object.insert("cached".to_string(), true.into());
+    }
+    value.to_string()
+}
+
+/// A client for a request whose connector inputs differ from the handle's.
+///
+/// `dns`, `doh_url` and a client certificate live on the transport client, not
+/// on a request, so a request that sets them gets a derived client sharing the
+/// handle's cookie jar and redirect log.
+fn derived_client(handle: &HandleInner, options: &RequestOptions) -> Result<Option<rust_curl_impersonate::Client>, String> {
+    let has_cert = options.cert_pem_base64.is_some() || options.key_pem_base64.is_some();
+    // A request-level `impersonate` needs its own client; `http3_get` reads
+    // its emulation from the client, so a perk on that path does too.
+    let h3_perk = options.http3.is_some() && options.perk.is_some();
+    if options.dns.is_none()
+        && options.doh_url.is_none()
+        && !has_cert
+        && options.pkcs12_base64.is_none()
+        && options.impersonate.is_none()
+        && options.verify.is_none()
+        && options.discard_cookies.is_none()
+        && !h3_perk
+    {
+        return Ok(None);
+    }
+    if options.cert_pem_base64.is_some() != options.key_pem_base64.is_some() {
+        return Err("cert_pem_base64 and key_pem_base64 must be given together".to_string());
+    }
+    let mut base = handle_option_snapshot(handle);
+    if let Some(dns) = &options.dns {
+        base.dns = Some(dns.clone());
+    }
+    if let Some(url) = &options.doh_url {
+        base.doh_url = Some(url.clone());
+    }
+    if let Some(cert) = &options.cert_pem_base64 {
+        base.cert_pem_base64 = Some(cert.clone());
+        base.key_pem_base64 = options.key_pem_base64.clone();
+    }
+    if let Some(pkcs12) = &options.pkcs12_base64 {
+        base.pkcs12_base64 = Some(pkcs12.clone());
+        base.pkcs12_password = options.pkcs12_password.clone();
+    }
+    if let Some(verify) = options.verify {
+        // curl_cffi's `verify=` is the inverse of curl's `insecure`.
+        base.insecure = Some(!verify);
+    }
+    if let Some(discard) = options.discard_cookies {
+        base.discard_cookies = Some(discard);
+    }
+    if let Some(perk) = options.perk.as_deref() {
+        let (settings, order, parameters) = expand_perk(perk)?;
+        // The normal path carries these as request overrides; the HTTP/3 path
+        // has none, so the alias is baked into the derived client here.
+        base.http3_settings = settings.or(base.http3_settings);
+        base.http3_pseudo_order = order.or(base.http3_pseudo_order);
+        base.quic_transport_parameters = parameters.or(base.quic_transport_parameters);
+    }
+    // `impersonate="name:no"` means "this preset's bytes, but none of its own
+    // headers" (curl's `--impersonate name:no`). The preset rides on the
+    // derived client, so the switch has to reach that client's build too;
+    // a plain per-request `base_headers` override does not, because the
+    // normal path never rebuilds the client.
+    if let Some(install) = options.base_headers.or(options.default_headers) {
+        base.base_headers = Some(install);
+    }
+    // The handle expanded its numeric options into the snapshot's fields, but
+    // a clone carries the original `curl_options` map too. Re-applying it
+    // would duplicate the header entries it pushes (CURLOPT 10018/10016/10102/
+    // 10005/10023/10022), yet dropping it wholesale would lose them: the
+    // snapshot's fields were derived from the map by `apply_curl_options`
+    // before `build_client`, and this branch re-enters `build_client` with a
+    // clone that may or may not carry them. Keep the derived fields and drop
+    // the map, which is what `build_client` reads.
+    base.curl_options = None;
+    let profile = options.impersonate.as_deref().unwrap_or(&handle.profile);
+    build_client(profile, &mut base, Some(handle.client.shares())).map(Some)
 }
 
 /// Shared body of [`rci_request`] and [`rci_request_with`].
@@ -1136,14 +2353,30 @@ fn request_core(
     guarded(std::panic::AssertUnwindSafe(|| {
         let method = unsafe { opt_str(method) }?;
         let url = resolve_request_url(handle, unsafe { opt_str(url) }?);
+        ensure_http_scheme(&url)?;
         let auth = handle_auth(handle);
         let payload = payload?;
         let method = Method::from_bytes(method.as_bytes()).map_err(|error| error.to_string())?;
+        let snapshot = handle_option_snapshot(handle);
+        let debug_enabled = snapshot.debug.unwrap_or(false);
+        let default_encoding = snapshot.default_encoding.clone();
+        let proxy = snapshot.proxies.as_ref().and_then(|proxies| select_proxy(proxies, &url)).map(str::to_string);
+        let proxy_auth = snapshot.proxy_auth.clone();
+        let used_proxy = snapshot.proxy.is_some() || proxy.is_some();
+        let cache_key = handle.cache_key(&method, &url, &payload);
+        if let Some(key) = &cache_key {
+            if let Some(value) = handle.cache_get(key) {
+                return Ok(cached_json(value));
+            }
+        }
         off_runtime(move || {
             handle.runtime.block_on(async {
                 let mut request = handle.client.request(method, url);
                 if !handle.follow_redirects {
                     request = request.redirect(redirect::Policy::none());
+                }
+                if let Some(proxy) = proxy.as_deref() {
+                    request = request.proxy(proxy_with_auth(proxy, proxy_auth.as_ref())?);
                 }
                 for (name, value) in extra_headers {
                     request = request.header(name, value);
@@ -1151,9 +2384,12 @@ fn request_core(
                 if let Some((user, password)) = &auth {
                     request = request.basic_auth(user, Some(password));
                 }
+                let upload_size = payload.len();
                 if !payload.is_empty() {
                     request = request.body(payload);
                 }
+                let redirects_before = handle.client.redirect_history().len();
+                let started = std::time::Instant::now();
                 // The guard covers the whole exchange, not only the send: a
                 // terminate while the body is still arriving must stop it too,
                 // which is what curl's `CURLOPT_WRITEFUNCTION` returning
@@ -1164,17 +2400,62 @@ fn request_core(
                     let version = response.version();
                     let final_url = response.uri().to_string();
                     let headers = collect_headers(response.headers());
+                    let remote = response.remote_addr();
+                    let local = response.local_addr();
+                    let header_size = header_bytes(status, version_name(version), response.headers());
+                    let sent = response.sent_request().cloned();
                     let bytes = response.bytes().await.map_err(|error| error.to_string())?;
-                    Ok::<_, String>((status, version, final_url, headers, bytes))
+                    Ok::<_, String>((status, version, final_url, headers, remote, local, header_size, sent, bytes))
                 })
                 .await;
-                let (status, version, final_url, headers, bytes) = match fetched {
+                let (status, version, final_url, headers, remote, local, header_size, sent, bytes) = match fetched {
                     Ok(Ok(value)) => value,
                     Ok(Err(error)) => return Err(error),
                     Err(terminated) => return Err(terminated),
                 };
                 *handle.last_headers.lock().expect("last headers") = headers.clone();
-                Ok(response_json(status, version, &final_url, &headers, &bytes))
+                let redirect_count = handle.client.redirect_history().len().saturating_sub(redirects_before);
+                let history: Vec<String> = handle.client.redirect_history().into_iter().skip(redirects_before).collect();
+                let request_size = sent.as_ref().map_or(0, |sent| sent_request_size(sent, upload_size));
+                let redirect_url = redirect_url_of(&final_url, &headers);
+                let debug = if debug_enabled {
+                    debug_trace(sent.as_ref(), status, version, &headers, bytes.len())
+                } else {
+                    Vec::new()
+                };
+                let fetched = FetchedResponse {
+                    status,
+                    version,
+                    final_url,
+                    headers,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    redirect_count,
+                    history,
+                    remote,
+                    local,
+                    header_size,
+                    upload_size,
+                    request: sent,
+                    request_size,
+                    redirect_url,
+                    debug,
+                    bytes: bytes.to_vec(),
+                };
+                let json = fetched.json(&ResponseMeta {
+                    default_encoding: default_encoding.as_deref(),
+                    curl_infos: &[],
+                    used_proxy,
+                    detailed: false,
+                    cached: false,
+                });
+                if let Some(key) = cache_key {
+                    if (200..400).contains(&fetched.status) {
+                        if let Ok(value) = serde_json::from_str(&json) {
+                            handle.cache_put(key, value);
+                        }
+                    }
+                }
+                Ok(json)
             })
         })
     }))
@@ -1261,6 +2542,7 @@ pub extern "C" fn rci_websocket_open(handle: *mut RciClient, url: *const c_char,
         // SAFETY: the handle is valid for the duration of the call by contract.
         let handle = unsafe { &*handle };
         let url = resolve_request_url(handle, unsafe { opt_str(url) }?);
+        ensure_websocket_scheme(&url)?;
         let headers: Vec<(String, String)> = match headers_json {
             pointer if pointer.is_null() => Vec::new(),
             pointer => {
@@ -1272,9 +2554,15 @@ pub extern "C" fn rci_websocket_open(handle: *mut RciClient, url: *const c_char,
                 }
             }
         };
+        let snapshot = handle_option_snapshot(handle);
+        let proxy = snapshot.proxies.as_ref().and_then(|proxies| select_proxy(proxies, &url).map(str::to_string));
+        let proxy_auth = snapshot.proxy_auth;
         off_runtime(|| {
             handle.runtime.block_on(async {
                 let mut builder = handle.client.websocket(url);
+                if let Some(proxy) = proxy.as_deref() {
+                    builder = builder.proxy(proxy_with_auth(proxy, proxy_auth.as_ref())?);
+                }
                 for (name, value) in headers {
                     builder = builder.header(name, value);
                 }
@@ -1408,8 +2696,11 @@ type MultipartField = (String, String, Option<(String, String)>);
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RequestOptions {
+    /// Per-request headers. A `null` value (`["Content-Type", null]`) removes
+    /// that header from the request (curl_cffi's `headers={"Content-Type": None}`);
+    /// an empty string sends an empty value.
     #[serde(default)]
-    headers: Option<Vec<(String, String)>>,
+    headers: Option<Vec<(String, Option<String>)>>,
     /// Raw body: UTF-8 text (encoded as sent) or lowercase hex when `body_hex`.
     #[serde(default)]
     body: Option<String>,
@@ -1433,12 +2724,21 @@ struct RequestOptions {
     /// `Basic` credentials; encoded as `Authorization: Basic ...`.
     #[serde(default)]
     auth: Option<(String, String)>,
+    /// Cookies for this request alone, merged over the handle's jar as
+    /// curl_cffi's `cookies=` does; a same-named jar cookie is replaced.
+    #[serde(default)]
+    cookies: Option<Vec<(String, String)>>,
+    /// curl_cffi's `discard_cookies` for this request: record `Set-Cookie`
+    /// but keep no jar, so later requests carry nothing. It builds a derived
+    /// client.
+    #[serde(default)]
+    discard_cookies: Option<bool>,
     #[serde(default)]
     timeout_ms: Option<u64>,
     /// Redirects: unset keeps the handle's policy, `true`/`false` override it
-    /// for this one request (`true` also refuses private targets).
+    /// for this one request, and `"safe"` follows only for GET and HEAD.
     #[serde(default)]
-    allow_redirects: Option<bool>,
+    allow_redirects: Option<AllowRedirects>,
     /// Send the same request over HTTP/3. The profile must carry a QUIC
     /// config; `addr` is the QUIC peer.
     #[serde(default)]
@@ -1454,6 +2754,10 @@ struct RequestOptions {
     /// is not rebuilt.
     #[serde(default)]
     http1_only: Option<bool>,
+    /// curl_cffi's per-request `http_version`: `"1.1"`, `"2.0"`, `"2tls"` or
+    /// `"2_prior_knowledge"`. HTTP/2 over cleartext is h2c prior knowledge.
+    #[serde(default)]
+    http_version: Option<String>,
     /// Per-request TLS list overrides, applied on top of the handle's
     /// emulation: the request keeps the handle's pools and cookies.
     #[serde(default)]
@@ -1466,9 +2770,24 @@ struct RequestOptions {
     /// order on top of the handle).
     #[serde(default)]
     ja3: Option<String>,
+    /// A whole-profile switch for this request alone (curl_cffi's
+    /// `impersonate=` on a request): a derived client sends it, sharing the
+    /// handle's cookies and redirect log.
+    #[serde(default)]
+    impersonate: Option<String>,
+    /// An Akamai h2 string for this request alone.
+    #[serde(default)]
+    akamai: Option<String>,
+    /// A perk HTTP/3 string (`settings|pseudo_order|quic_transport_parameters`)
+    /// for this request alone.
+    #[serde(default)]
+    perk: Option<String>,
     // -- connector-level knobs, per request (curl_cffi's extra_fp per call) --
     #[serde(default)]
     base_headers: Option<bool>,
+    /// curl_cffi's `default_headers` for this request; `base_headers` wins.
+    #[serde(default)]
+    default_headers: Option<bool>,
     #[serde(default)]
     header_order: Option<String>,
     #[serde(default)]
@@ -1485,6 +2804,67 @@ struct RequestOptions {
     http2_pseudo_order: Option<String>,
     #[serde(default)]
     grease: Option<bool>,
+    /// Add a random TLS extension permutation (curl_cffi's
+    /// `extra_fp.tls_permute_extensions`) for this request.
+    #[serde(default)]
+    permute_extensions: Option<bool>,
+    /// The signature algorithm list for this request (curl_cffi's
+    /// `extra_fp.tls_signature_algorithms`).
+    #[serde(default)]
+    sigalgs: Option<String>,
+    /// Send a TLS 1.3 pre-shared key offer (curl_cffi's
+    /// `extra_fp.pre_shared_key`).
+    #[serde(default)]
+    pre_shared_key: Option<bool>,
+    /// The trust anchor ids to advertise (curl_cffi's
+    /// `extra_fp.trust_anchors`).
+    #[serde(default)]
+    trust_anchors: Option<String>,
+    /// The delegated credential blob to advertise (curl_cffi's
+    /// `extra_fp.tls_delegated_credential`).
+    #[serde(default)]
+    delegated_credentials: Option<String>,
+    /// Limit the key shares sent (curl_cffi's `extra_fp.key_shares_limit`).
+    #[serde(default)]
+    key_shares_limit: Option<usize>,
+    /// Skip the key-usage check on a client certificate chain.
+    #[serde(default)]
+    key_usage_no_check: Option<bool>,
+    /// The multipart boundary style (`webkit`, `firefox`) for this request.
+    #[serde(default)]
+    form_boundary: Option<String>,
+    /// One `Cookie` header per cookie over HTTP/2 for this request.
+    #[serde(default)]
+    split_cookies: Option<bool>,
+    /// HTTP/3-only overrides for this request's `http3` object.
+    #[serde(default)]
+    http3_settings: Option<String>,
+    #[serde(default)]
+    http3_curves: Option<String>,
+    #[serde(default)]
+    http3_sigalgs: Option<String>,
+    #[serde(default)]
+    http3_extension_order: Option<String>,
+    #[serde(default)]
+    http3_pseudo_order: Option<String>,
+    #[serde(default)]
+    http3_header_order: Option<String>,
+    /// QUIC connection id length/profile (curl_cffi's `extra_fp.quic_cid`).
+    #[serde(default)]
+    quic_cid: Option<String>,
+    /// The QUIC initial packet number (curl_cffi's
+    /// `extra_fp.quic_initial_packet_number`).
+    #[serde(default)]
+    initial_packet_number: Option<i64>,
+    /// QUIC transport parameters for this request (curl_cffi's
+    /// `extra_fp.quic_transport_parameters`).
+    #[serde(default)]
+    quic_transport_parameters: Option<String>,
+    /// A serialized `ECHConfigList`, base64 (the `ech=` value of an HTTPS DNS
+    /// record), for this request alone: real Encrypted ClientHello on the
+    /// next handshake.
+    #[serde(default)]
+    ech_config: Option<String>,
     #[serde(default)]
     alps: Option<bool>,
     #[serde(default)]
@@ -1499,10 +2879,32 @@ struct RequestOptions {
     status_request: Option<bool>,
     #[serde(default)]
     record_size_limit: Option<u16>,
+    /// The lowest TLS version for this request alone (`"1.2"`, `"1.3"`).
+    #[serde(default)]
+    tls_min_version: Option<String>,
+    /// The outgoing HEADERS stream's weight for this request alone (`1..=256`).
+    #[serde(default)]
+    http2_stream_weight: Option<u16>,
+    /// The outgoing HEADERS stream's exclusive bit for this request (`0`/`1`).
+    #[serde(default)]
+    http2_stream_exclusive: Option<i64>,
     /// A per-request proxy (`socks5://...`, `http://...`), leaving the handle's
     /// own selection alone.
     #[serde(default)]
     proxy: Option<String>,
+    /// curl_cffi's `proxies=` for this request: a map from scheme or
+    /// `scheme://host` to a proxy URL; replaces the handle's map for this
+    /// request. Mutually exclusive with `proxy`.
+    #[serde(default)]
+    proxies: Option<BTreeMap<String, String>>,
+    /// curl_cffi's `proxy_auth=` for this request: `[user, password]` for the
+    /// selected proxy; unset keeps the handle's credentials.
+    #[serde(default)]
+    proxy_auth: Option<(String, String)>,
+    /// curl_cffi's `verify` for this request: `false` skips certificate and
+    /// hostname checks, `true` requires them. It builds a derived client.
+    #[serde(default)]
+    verify: Option<bool>,
     /// A `Referer` header for this request (curl_cffi's `referer=`).
     #[serde(default)]
     referer: Option<String>,
@@ -1511,6 +2913,37 @@ struct RequestOptions {
     /// streaming call paces each chunk.
     #[serde(default)]
     max_recv_speed: Option<u64>,
+    /// Charset for this response when its Content-Type names none.
+    #[serde(default)]
+    default_encoding: Option<String>,
+    /// Accepted for curl_cffi's `stream_buffer_chunks`; no effect here.
+    #[serde(default)]
+    stream_buffer_chunks: Option<u32>,
+    /// Record a verbose request/response trace in the response's `debug` array.
+    #[serde(default)]
+    debug: Option<bool>,
+    /// Numeric `CURLINFO_*` codes to report in the response's `infos` object.
+    #[serde(default)]
+    curl_infos: Option<Vec<u32>>,
+    /// Numeric `CURLOPT_*` codes for this one request.
+    #[serde(default)]
+    curl_options: Option<serde_json::Map<String, serde_json::Value>>,
+    // -- connector overrides that need their own client (curl_cffi accepts the
+    //    handle-level `dns`/`doh_url`/`interface`/`cert` on a request too) ----
+    #[serde(default)]
+    dns: Option<DnsServers>,
+    #[serde(default)]
+    doh_url: Option<String>,
+    #[serde(default)]
+    interface: Option<String>,
+    #[serde(default)]
+    cert_pem_base64: Option<String>,
+    #[serde(default)]
+    key_pem_base64: Option<String>,
+    #[serde(default)]
+    pkcs12_base64: Option<String>,
+    #[serde(default)]
+    pkcs12_password: Option<String>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -1528,15 +2961,20 @@ fn parse_request_options(text: &str) -> Result<RequestOptions, String> {
     if text.trim().is_empty() {
         return Ok(RequestOptions::default());
     }
-    serde_json::from_str(text).map_err(|error| format!("invalid request options: {error}"))
+    let mut options: RequestOptions = serde_json::from_str(text).map_err(|error| format!("invalid request options: {error}"))?;
+    options.apply_curl_options()?;
+    Ok(options)
 }
 
 /// A multipart form from `files`: a `null` third element is a text field, a
 /// `[file_name, content_type]` pair is a base64 file part. The boundary is the
 /// handle's preset one when the profile names it, so the multipart body keeps
 /// the browser's boundary style.
-fn multipart_form(handle: &RciClient, files: &[MultipartField]) -> Result<(rust_curl_impersonate::MultipartForm, usize), String> {
-    let mut form = handle.client.multipart().unwrap_or_default();
+fn multipart_form(
+    client: &rust_curl_impersonate::Client,
+    files: &[MultipartField],
+) -> Result<(rust_curl_impersonate::MultipartForm, usize), String> {
+    let mut form = client.multipart().unwrap_or_default();
     for (name, value, file) in files {
         match file {
             None => {
@@ -1572,7 +3010,7 @@ fn request_overrides(options: &RequestOptions, ja3: Option<fingerprint::Ja3>) ->
         // Headers travel on the request itself (`request.header`), so the
         // override set carries only the connector-level shape.
         headers: Vec::new(),
-        base_headers: options.base_headers,
+        base_headers: options.base_headers.or(options.default_headers),
         header_order: options.header_order.clone(),
         http2_initial_window_size: options.http2_initial_window_size,
         http2_settings: options.http2_settings.clone(),
@@ -1581,6 +3019,25 @@ fn request_overrides(options: &RequestOptions, ja3: Option<fingerprint::Ja3>) ->
         http2_no_priority: options.http2_no_priority,
         http2_pseudo_order: options.http2_pseudo_order.clone(),
         grease: options.grease,
+        sigalgs: options.sigalgs.clone(),
+        permute_extensions: options.permute_extensions,
+        pre_shared_key: options.pre_shared_key,
+        trust_anchors: options.trust_anchors.clone(),
+        delegated_credentials: options.delegated_credentials.clone(),
+        key_shares_limit: options.key_shares_limit,
+        key_usage_no_check: options.key_usage_no_check,
+        form_boundary: options.form_boundary.clone(),
+        split_cookies: options.split_cookies,
+        http3_settings: options.http3_settings.clone(),
+        http3_curves: options.http3_curves.clone(),
+        http3_sigalgs: options.http3_sigalgs.clone(),
+        http3_extension_order: options.http3_extension_order.clone(),
+        http3_pseudo_order: options.http3_pseudo_order.clone(),
+        http3_header_order: options.http3_header_order.clone(),
+        quic_cid: options.quic_cid.clone(),
+        initial_packet_number: options.initial_packet_number,
+        quic_transport_parameters: options.quic_transport_parameters.clone(),
+        ech_config: options.ech_config.as_deref().map(decode_base64).transpose()?,
         enable_alps: options.alps,
         new_alps_codepoint: options.new_alps_codepoint,
         cert_compression: options.cert_compression.clone(),
@@ -1588,6 +3045,9 @@ fn request_overrides(options: &RequestOptions, ja3: Option<fingerprint::Ja3>) ->
         signed_cert_timestamps: options.signed_cert_timestamps,
         status_request: options.status_request,
         record_size_limit: options.record_size_limit,
+        min_tls_version: options.tls_min_version.clone(),
+        stream_weight: options.http2_stream_weight,
+        stream_exclusive: options.http2_stream_exclusive,
         proxy_url: options.proxy.clone(),
         cipher_list: options.ciphers.clone(),
         curves: options.curves.clone(),
@@ -1602,6 +3062,25 @@ fn request_overrides(options: &RequestOptions, ja3: Option<fingerprint::Ja3>) ->
         overrides.cipher_list.get_or_insert_with(|| tls.ciphers.unwrap_or_default());
         overrides.curves.get_or_insert_with(|| tls.curves.unwrap_or_default());
         overrides.extension_order.get_or_insert_with(|| tls.extension_order.unwrap_or_default());
+    }
+    // curl_cffi's `akamai=` and `perk=` aliases for this request; an explicit
+    // field wins, as at the handle level.
+    if let Some(spec) = options.akamai.as_deref() {
+        let parsed = fingerprint::ja3::akamai(spec)?;
+        if !parsed.settings.is_empty() && overrides.http2_settings.is_none() {
+            let settings = parsed.settings.iter().map(|(id, value)| format!("{id}:{value}")).collect::<Vec<_>>().join(";");
+            overrides.http2_settings = Some(settings);
+        }
+        overrides.http2_window_update.get_or_insert(parsed.window_update);
+        if overrides.http2_pseudo_order.is_none() && !parsed.pseudo_order.is_empty() {
+            overrides.http2_pseudo_order = Some(parsed.pseudo_order.replace(',', ""));
+        }
+    }
+    if let Some(perk) = options.perk.as_deref() {
+        let (settings, order, parameters) = expand_perk(perk)?;
+        overrides.http3_settings = overrides.http3_settings.take().or(settings);
+        overrides.http3_pseudo_order = overrides.http3_pseudo_order.take().or(order);
+        overrides.quic_transport_parameters = overrides.quic_transport_parameters.take().or(parameters);
     }
     Ok(overrides)
 }
@@ -1618,6 +3097,16 @@ fn overrides_is_empty(overrides: &rust_curl_impersonate::Overrides) -> bool {
         && overrides.http2_no_priority.is_none()
         && overrides.http2_pseudo_order.is_none()
         && overrides.grease.is_none()
+        && overrides.sigalgs.is_none()
+        && overrides.permute_extensions.is_none()
+        && overrides.pre_shared_key.is_none()
+        && overrides.trust_anchors.is_none()
+        && overrides.delegated_credentials.is_none()
+        && overrides.key_shares_limit.is_none()
+        && overrides.key_usage_no_check.is_none()
+        && overrides.form_boundary.is_none()
+        && overrides.split_cookies.is_none()
+        && overrides.ech_config.is_none()
         && overrides.enable_alps.is_none()
         && overrides.new_alps_codepoint.is_none()
         && overrides.cert_compression.is_none()
@@ -1625,10 +3114,21 @@ fn overrides_is_empty(overrides: &rust_curl_impersonate::Overrides) -> bool {
         && overrides.signed_cert_timestamps.is_none()
         && overrides.status_request.is_none()
         && overrides.record_size_limit.is_none()
+        && overrides.min_tls_version.is_none()
+        && overrides.stream_weight.is_none()
         && overrides.proxy_url.is_none()
         && overrides.cipher_list.is_none()
         && overrides.curves.is_none()
         && overrides.extension_order.is_none()
+        && overrides.http3_settings.is_none()
+        && overrides.http3_curves.is_none()
+        && overrides.http3_sigalgs.is_none()
+        && overrides.http3_extension_order.is_none()
+        && overrides.http3_pseudo_order.is_none()
+        && overrides.http3_header_order.is_none()
+        && overrides.quic_cid.is_none()
+        && overrides.initial_packet_number.is_none()
+        && overrides.quic_transport_parameters.is_none()
 }
 
 /// The body a [`RequestOptions`] describes, as bytes plus the content type
@@ -1652,6 +3152,28 @@ fn request_body(options: &RequestOptions) -> Result<(Vec<u8>, Option<&'static st
         return Ok((hex_decode(body)?, None));
     }
     Ok((body.clone().into_bytes(), None))
+}
+
+/// The bytes a cache key hashes: the body that is sent. A multipart form's
+/// bytes are produced by the encoder, so its part names and values stand in.
+fn request_cache_body(options: &RequestOptions, body: &[u8]) -> Vec<u8> {
+    let Some(files) = options.files.as_ref().filter(|files| !files.is_empty()) else {
+        return body.to_vec();
+    };
+    let mut key = Vec::new();
+    for (name, value, file) in files {
+        key.extend_from_slice(name.as_bytes());
+        key.push(0);
+        key.extend_from_slice(value.as_bytes());
+        key.push(0);
+        if let Some((file_name, content_type)) = file {
+            key.extend_from_slice(file_name.as_bytes());
+            key.push(0);
+            key.extend_from_slice(content_type.as_bytes());
+        }
+        key.push(0xff);
+    }
+    key
 }
 
 /// Percent-encode the bytes RFC 3986 leaves unsafe in a query value.
@@ -1735,6 +3257,7 @@ pub fn detailed_response_json(
     elapsed_ms: u64,
     redirect_count: usize,
     remote: Option<std::net::SocketAddr>,
+    local: Option<std::net::SocketAddr>,
     upload_size: usize,
     header_size: usize,
 ) -> String {
@@ -1749,9 +3272,13 @@ pub fn detailed_response_json(
         "download_size": bytes.len(),
         "upload_size": upload_size,
         "header_size": header_size,
+        // curl_cffi's response_size: the header block plus the body.
+        "response_size": header_size + bytes.len(),
         "redirect_count": redirect_count,
         "primary_ip": remote.map(|addr| addr.ip().to_string()),
         "primary_port": remote.map(|addr| addr.port()),
+        "local_ip": local.map(|addr| addr.ip().to_string()),
+        "local_port": local.map(|addr| addr.port()),
     });
     if let (Some(object), Some(fields)) = (object.as_object_mut(), body_fields(bytes).as_object()) {
         for (key, value) in fields {
@@ -1814,31 +3341,178 @@ fn status_reason(status: u16) -> &'static str {
     }
 }
 
-/// Send a request with per-request options.
+// ======================================================================
+// ABI 5: a request that runs off the calling thread
+// ======================================================================
+
+/// A request running on its own thread.
 ///
-/// ABI 4, added 2026-12-03.
-/// `options_json` is an object; every key is optional and unknown keys are
-/// rejected:
-///   {"headers":[["name","value"],...],
-///    "body":"...", "body_hex":false,      body as text, or hex bytes
-///    "params":[["k","v"],...],            appended to the URL query
-///    "json":{...},                        serialised body + application/json
-///    "form":[["k","v"],...],              urlencoded body
-///    "auth":["user","pass"],              Authorization: Basic
-///    "timeout_ms":30000,
-///    "allow_redirects":true|false,        overrides the handle's policy
-///    "accept_encoding":"gzip, br",
-///    "http3":{"addr":"ip:port","host":null,"path":null}}
-/// Returns the `rci_request` response object plus `ok`, `reason`,
-/// `elapsed_ms`, `download_size`, `redirect_count`, `primary_ip`,
-/// `primary_port`. Over HTTP/3 the object is the `rci_http3_get` shape with
-/// the same extra keys.
+/// The synchronous ABI blocks the caller for the whole exchange, which is what
+/// a Python asyncio consumer cannot use without a worker thread. This type is
+/// the escape hatch: `rci_request_start` spawns the work and returns a job at
+/// once, and the caller polls `rci_request_poll`, which returns `null` while
+/// the request is still running and the response JSON once it finished.
+///
+/// The job owns nothing the caller must free beyond `rci_request_job_free`.
+/// A job that is freed while still running detaches: the request finishes in
+/// the background and its result is dropped, so freeing is always safe.
+pub struct RciRequestJob {
+    state: std::sync::Arc<JobState>,
+    /// Keeps the handle's state alive until this request finishes, even when
+    /// the caller already called `rci_client_free`. Never read; the field
+    /// exists only for its drop.
+    _handle: Option<std::sync::Arc<HandleInner>>,
+}
+
+struct JobState {
+    finished: std::sync::atomic::AtomicBool,
+    result: Mutex<Option<String>>,
+}
+
+/// Start a request on a background thread; returns a job at once.
+///
+/// The arguments match `rci_request_with_options`. Every argument is copied
+/// before returning, so the caller may free the strings it passed. Returns
+/// NULL only when the handle is NULL; an argument error is reported by
+/// `rci_request_poll` as the response JSON `{"error":"..."}`.
+///
+/// ABI 5, added 2026-12-03.
 #[no_mangle]
-pub extern "C" fn rci_request_with_options(
+pub extern "C" fn rci_request_start(
     handle: *mut RciClient,
     method: *const c_char,
     url: *const c_char,
     options_json: *const c_char,
+) -> *mut RciRequestJob {
+    if handle.is_null() {
+        return std::ptr::null_mut();
+    }
+    // Copy every argument to a CString first: the worker thread outlives the
+    // call, so a borrowed `&str` would dangle the moment the caller returns.
+    fn copy(pointer: *const c_char) -> Result<Option<CString>, String> {
+        if pointer.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: the caller guarantees a valid NUL-terminated string.
+        match unsafe { CStr::from_ptr(pointer) }.to_str() {
+            Ok(text) => Ok(Some(CString::new(text).map_err(|error| error.to_string())?)),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+    fn copy_required(pointer: *const c_char) -> Result<CString, String> {
+        copy(pointer)?.ok_or_else(|| "null argument".to_string())
+    }
+    let copied = (|| -> Result<(CString, CString, Option<CString>), String> {
+        Ok((copy_required(method)?, copy_required(url)?, copy(options_json)?))
+    })();
+    let state = std::sync::Arc::new(JobState {
+        finished: std::sync::atomic::AtomicBool::new(copied.is_err()),
+        result: Mutex::new(copied.as_ref().err().map(json_error)),
+    });
+    // SAFETY: the handle is valid for this call by contract; cloning its state
+    // keeps it alive if the caller frees the handle meanwhile.
+    let kept = unsafe { &*handle }.arc();
+    if let Ok((method, url, options)) = copied {
+        let job_state = std::sync::Arc::clone(&state);
+        let worker = std::sync::Arc::clone(&kept);
+        std::thread::spawn(move || {
+            let text = request_with_options_inner(
+                &worker,
+                method.as_ptr(),
+                url.as_ptr(),
+                options.as_ref().map_or(std::ptr::null(), |text| text.as_ptr()),
+            );
+            let json = if text.is_null() {
+                json_error("the request returned no result")
+            } else {
+                // SAFETY: a non-null result is a NUL-terminated JSON object.
+                let value = unsafe { CStr::from_ptr(text) }.to_str().map(str::to_string);
+                rci_string_free(text);
+                value.unwrap_or_else(|error| json_error(error.to_string()))
+            };
+            *job_state.result.lock().expect("job result") = Some(json);
+            job_state.finished.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+    Box::into_raw(Box::new(RciRequestJob {
+        state,
+        _handle: Some(kept),
+    }))
+}
+
+/// `null` while the request runs, the response JSON once it finished, or
+/// `{"error":"..."}`. A finished job keeps returning the same JSON.
+///
+/// ABI 5, added 2026-12-03.
+#[no_mangle]
+pub extern "C" fn rci_request_poll(job: *mut RciRequestJob) -> *mut c_char {
+    if job.is_null() {
+        return into_c_string(json_error("null request job"));
+    }
+    // SAFETY: the job pointer is valid for the call by contract.
+    let job = unsafe { &*job };
+    if !job.state.finished.load(std::sync::atomic::Ordering::SeqCst) {
+        return std::ptr::null_mut();
+    }
+    let result = job.state.result.lock().expect("job result").clone();
+    into_c_string(result.unwrap_or_else(|| json_error("the job finished without a result")))
+}
+
+/// Free a job; a request still running finishes in the background and is
+/// dropped. NULL is a no-op.
+///
+/// ABI 5, added 2026-12-03.
+#[no_mangle]
+pub extern "C" fn rci_request_job_free(job: *mut RciRequestJob) {
+    if job.is_null() {
+        return;
+    }
+    unsafe { drop(Box::from_raw(job)) };
+}
+
+// ======================================================================
+// ABI 5: a request body the caller produces while the request sends
+// ======================================================================
+
+/// Produces the next request-body bytes.
+///
+/// Write at most `capacity` bytes into `buffer` and return how many were
+/// written. Return `0` when the body is complete. A negative return aborts the
+/// send and is reported in the response's `error`; the value is included in
+/// the message, so a binding can map its own error codes.
+///
+/// The callback must not panic (a panic cannot unwind across the C ABI) and
+/// must not call back into this handle. It runs on the thread that called
+/// [`rci_request_upload`], so it must return promptly.
+pub type RciReadCallback = extern "C" fn(userdata: *mut std::ffi::c_void, buffer: *mut c_char, capacity: usize) -> i64;
+
+/// Send a request whose body is pulled from `read`, so a large upload never
+/// has to be held in memory (curl_cffi's `content=` with a file object or an
+/// iterable).
+///
+/// ABI 5, added 2026-12-03.
+///
+/// `options_json` is the [`rci_request_with_options`] object with one
+/// restriction: the body is the callback's, so `body`, `body_hex`, `json`,
+/// `form`, `files` and `http3` are rejected rather than silently ignored.
+/// Everything else works as it does there: per-request headers, cookies,
+/// auth, a proxy, redirects, timeout, HTTP version, fingerprint overrides,
+/// `params`, `debug` and `curl_infos`.
+///
+/// The transport cannot know the length in advance, so an HTTP/1.1 request is
+/// sent chunked. A redirect that would replay the body (307/308) cannot
+/// re-read a stream; the transport reports that as the request's error.
+///
+/// Returns the detailed response object `rci_request_with_options` returns,
+/// including `upload_size` (the bytes the callback produced).
+#[no_mangle]
+pub extern "C" fn rci_request_upload(
+    handle: *mut RciClient,
+    method: *const c_char,
+    url: *const c_char,
+    options_json: *const c_char,
+    read: Option<RciReadCallback>,
+    userdata: *mut std::ffi::c_void,
 ) -> *mut c_char {
     let text = guarded(std::panic::AssertUnwindSafe(|| {
         if handle.is_null() {
@@ -1848,41 +3522,383 @@ pub extern "C" fn rci_request_with_options(
         let handle = unsafe { &*handle };
         let method = Method::from_bytes(unsafe { opt_str(method) }?.as_bytes()).map_err(|error| error.to_string())?;
         let mut url = resolve_request_url(handle, unsafe { opt_str(url) }?);
+        ensure_http_scheme(&url)?;
         let options = match options_json {
             pointer if pointer.is_null() => RequestOptions::default(),
             pointer => parse_request_options(unsafe { opt_str(pointer) }?)?,
         };
+        // The body has one source. Naming another is a mistake the caller
+        // should see, not a precedence rule to remember.
+        for (key, present) in [
+            ("body", options.body.is_some() || options.body_hex.is_some()),
+            ("json", options.json.is_some()),
+            ("form", options.form.is_some()),
+            ("files", options.files.as_ref().is_some_and(|files| !files.is_empty())),
+            ("http3", options.http3.is_some()),
+        ] {
+            if present {
+                return Err(format!(
+                    "\"{key}\" cannot be combined with a streaming upload: the body comes from the read callback"
+                ));
+            }
+        }
+        let read = read.ok_or_else(|| "null read callback".to_string())?;
+        if let Some(code) = options.curl_infos.as_ref().and_then(|codes| codes.iter().find(|code| !curl_info_supported(**code))) {
+            return Err(format!("CURLINFO {code} is not supported by this ABI"));
+        }
+        let snapshot = handle_option_snapshot(handle);
+        let derived = derived_client(handle, &options)?;
+        if let Some(params) = &options.params {
+            url = append_query(&url, params);
+        }
+        let safe_method = method == Method::GET || method == Method::HEAD;
+        let handle_limit = snapshot.max_redirects.unwrap_or(30);
+        let (follow, redirect_limit, block_private) = match options.allow_redirects.as_ref() {
+            Some(AllowRedirects::Bool(false)) => (false, 0, false),
+            Some(AllowRedirects::Named(mode)) if mode.eq_ignore_ascii_case("safe") => {
+                (safe_method, options.max_redirects.unwrap_or(handle_limit), false)
+            }
+            Some(AllowRedirects::Named(mode)) => {
+                return Err(format!("allow_redirects must be true, false or \"safe\", not {mode:?}"));
+            }
+            Some(AllowRedirects::Bool(true)) => (true, options.max_redirects.unwrap_or(handle_limit), false),
+            None => (
+                snapshot.follow_redirects.unwrap_or(true),
+                options.max_redirects.unwrap_or(handle_limit),
+                snapshot.follow_safe.unwrap_or(false),
+            ),
+        };
+        let default_encoding = options.default_encoding.clone().or_else(|| snapshot.default_encoding.clone());
+        let proxy = request_proxy(&snapshot, &options, &url)?;
+        let proxy_auth = options.proxy_auth.clone().or_else(|| snapshot.proxy_auth.clone());
+        let used_proxy = snapshot.proxy.is_some() || proxy.is_some();
+        let debug_enabled = options.debug.unwrap_or(false);
+        // `userdata` is the caller's opaque pointer. It travels as an address
+        // because a raw pointer is not `Send`; the worker dereferences it only
+        // inside the callback, on the same thread that entered this function.
+        let userdata = userdata as usize;
+        off_runtime(move || {
+            handle.runtime.block_on(async {
+                let client = derived.as_ref().unwrap_or(&handle.client);
+                let uploaded = std::sync::Arc::new(AtomicU64::new(0));
+                // The transport wraps a body-stream error in its own
+                // `SendRequest`, which hides the callback's code; keep the code
+                // here so the response can still report it.
+                let read_failure = std::sync::Arc::new(Mutex::new(None::<i64>));
+                let state = (
+                    userdata,
+                    read,
+                    std::sync::Arc::clone(&uploaded),
+                    std::sync::Arc::clone(&read_failure),
+                );
+                let stream = futures_util::stream::unfold(state, |(userdata, read, uploaded, read_failure)| async move {
+                    let mut chunk = vec![0u8; 64 * 1024];
+                    // SAFETY: the callback contract is the one declared on
+                    // `RciReadCallback`: it writes at most `capacity` bytes
+                    // and never panics.
+                    let filled = read(userdata as *mut std::ffi::c_void, chunk.as_mut_ptr().cast(), chunk.len());
+                    if filled < 0 {
+                        *read_failure.lock().expect("read failure") = Some(filled);
+                        let error = std::io::Error::other(format!("the read callback failed with {filled}"));
+                        return Some((Err(error), (userdata, read, uploaded, read_failure)));
+                    }
+                    if filled == 0 {
+                        return None;
+                    }
+                    if filled as usize > chunk.len() {
+                        let error = std::io::Error::other(format!("the read callback returned {filled} for a buffer of {}", chunk.len()));
+                        return Some((Err(error), (userdata, read, uploaded, read_failure)));
+                    }
+                    chunk.truncate(filled as usize);
+                    uploaded.fetch_add(filled as u64, Ordering::Relaxed);
+                    Some((Ok(chunk), (userdata, read, uploaded, read_failure)))
+                });
+                let request_https = url.starts_with("https://");
+                let mut request = client.request(method.clone(), url);
+                if let Some(cookies) = options.cookies.as_deref() {
+                    request = request.cookie_provider(client.request_cookie_store(cookies.to_vec()));
+                }
+                let overrides = request_overrides(&options, uri_ja3(options.ja3.as_deref())?)?;
+                if !overrides_is_empty(&overrides) {
+                    request = request.emulation(client.request_emulation_over(&overrides)?);
+                }
+                request = request.redirect(if follow {
+                    logging_redirect_policy(client.redirect_log(), redirect_limit, block_private)
+                } else {
+                    redirect::Policy::none()
+                });
+                if let Some(proxy) = proxy.as_deref() {
+                    request = request.proxy(proxy_with_auth(proxy, proxy_auth.as_ref())?);
+                }
+                if let Some(interface) = &options.interface {
+                    request = request.interface(interface.clone());
+                }
+                if options.http1_only == Some(true) {
+                    request = request.set_version(rust_curl_impersonate::Version::HTTP_11);
+                }
+                if let Some(spec) = options.http_version.as_deref() {
+                    request = apply_request_http_version(request, spec, request_https)?;
+                }
+                for (name, value) in options.headers.iter().flatten() {
+                    let header = rust_curl_impersonate::header::HeaderName::try_from(name.as_str()).ok();
+                    match value {
+                        None => {
+                            if let Some(header) = header {
+                                request = request.remove_header(header);
+                            }
+                        }
+                        Some(value) => request = request.header(name, value),
+                    }
+                }
+                if let Some((user, password)) = &options.auth {
+                    request = request.basic_auth(user, Some(password));
+                }
+                if let Some(encoding) = &options.accept_encoding {
+                    request = request.header(rust_curl_impersonate::header::ACCEPT_ENCODING, encoding);
+                }
+                if let Some(referer) = &options.referer {
+                    request = request.header(rust_curl_impersonate::header::REFERER, referer);
+                }
+                // The stream is the body: the transport reads it as the
+                // connection drains, so memory stays at one chunk.
+                request = request.body(rust_curl_impersonate::Body::wrap_stream(stream));
+                if let Some(ms) = options.timeout_ms {
+                    request = request.timeout(Duration::from_millis(ms));
+                }
+                let redirects_before = client.redirect_history().len();
+                let started = std::time::Instant::now();
+                let fetched = terminate_guard(handle, async {
+                    let response = match request.send().await {
+                        Ok(response) => response,
+                        Err(error) => {
+                            return match *read_failure.lock().expect("read failure") {
+                                Some(code) => Err(format!("the read callback failed with {code}: {error}")),
+                                None => Err(error.to_string()),
+                            };
+                        }
+                    };
+                    let status = response.status().as_u16();
+                    let version = response.version();
+                    let final_url = response.uri().to_string();
+                    let headers = collect_headers(response.headers());
+                    let remote = response.remote_addr();
+                    let local = response.local_addr();
+                    let header_size = header_bytes(status, version_name(version), response.headers());
+                    let sent = response.sent_request().cloned();
+                    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+                    if let Some(limit) = options.max_recv_speed.filter(|limit| *limit > 0) {
+                        let took = started.elapsed();
+                        let owed = std::time::Duration::from_millis(bytes.len() as u64 * 1000 / limit);
+                        if owed > took {
+                            tokio::time::sleep(owed - took).await;
+                        }
+                    }
+                    Ok::<_, String>((status, version, final_url, headers, remote, local, header_size, sent, bytes))
+                })
+                .await;
+                let (status, version, final_url, headers, remote, local, header_size, sent, bytes) = match fetched {
+                    Ok(Ok(value)) => value,
+                    Ok(Err(error)) => return Err(error),
+                    Err(terminated) => return Err(terminated),
+                };
+                *handle.last_headers.lock().expect("last headers") = headers.clone();
+                let redirect_count = client.redirect_history().len().saturating_sub(redirects_before);
+                let history: Vec<String> = client.redirect_history().into_iter().skip(redirects_before).collect();
+                let upload_size = uploaded.load(Ordering::Relaxed) as usize;
+                let request_size = sent.as_ref().map_or(0, |sent| sent_request_size(sent, upload_size));
+                let redirect_url = redirect_url_of(&final_url, &headers);
+                let debug = if debug_enabled {
+                    debug_trace(sent.as_ref(), status, version, &headers, bytes.len())
+                } else {
+                    Vec::new()
+                };
+                let response = FetchedResponse {
+                    status,
+                    version,
+                    final_url,
+                    headers,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    redirect_count,
+                    history,
+                    remote,
+                    local,
+                    header_size,
+                    upload_size,
+                    request: sent,
+                    request_size,
+                    redirect_url,
+                    debug,
+                    bytes: bytes.to_vec(),
+                };
+                Ok(response.json(&ResponseMeta {
+                    default_encoding: default_encoding.as_deref(),
+                    curl_infos: options.curl_infos.as_deref().unwrap_or(&[]),
+                    used_proxy,
+                    detailed: true,
+                    cached: false,
+                }))
+            })
+        })
+    }));
+    into_c_string(text)
+}
+
+/// The caller field set an HTTP/3 request carries.
+///
+/// HTTP/3 builds its own request, so the per-request headers are assembled
+/// here in the order the wreq path applies them: an explicit
+/// `Content-Type: None` stays removed instead of `json=` adding its header
+/// back, and Basic auth, an `Accept-Encoding` override and `referer` ride
+/// along. A `None` value removes the emulated header of that name.
+fn http3_headers(options: &RequestOptions, content_type: Option<&'static str>) -> Vec<(String, Option<String>)> {
+    let mut headers: Vec<(String, Option<String>)> = Vec::new();
+    let mut removed_content_type = false;
+    for (name, value) in options.headers.iter().flatten() {
+        if name.eq_ignore_ascii_case("content-type") {
+            removed_content_type = value.is_none();
+        }
+        headers.push((name.clone(), value.clone()));
+    }
+    if let Some(kind) = content_type {
+        if !removed_content_type {
+            headers.push(("content-type".to_string(), Some(kind.to_string())));
+        }
+    }
+    if let Some((user, password)) = &options.auth {
+        let pair = format!("{user}:{password}");
+        headers.push((
+            "authorization".to_string(),
+            Some(format!("Basic {}", encode_base64(pair.as_bytes()))),
+        ));
+    }
+    if let Some(encoding) = &options.accept_encoding {
+        headers.push(("accept-encoding".to_string(), Some(encoding.clone())));
+    }
+    if let Some(referer) = &options.referer {
+        headers.push(("referer".to_string(), Some(referer.clone())));
+    }
+    headers
+}
+
+/// Send a request with per-request options.
+///
+/// ABI 4, added 2026-12-03.
+/// `options_json` is an object; every key is optional and unknown keys are
+/// rejected. It accepts the per-request fields documented in `rci.h`:
+/// headers (a null value removes one), body/body_hex, params, json, form,
+/// files, auth, cookies, timeout, redirects, proxy/proxies, retry, cache,
+/// `extra_fp`, `http_version` and the HTTP/3 object.
+///
+/// Returns the `rci_request` response object plus `ok`, `reason`, `elapsed_ms`,
+/// `download_size`, `upload_size`, `header_size`, `response_size`,
+/// `redirect_count`, `primary_ip`, `primary_port`, `local_ip` and `local_port`.
+/// The HTTP/3 path returns the same keys with `version` `"HTTP/3.0"`.
+#[no_mangle]
+pub extern "C" fn rci_request_with_options(
+    handle: *mut RciClient,
+    method: *const c_char,
+    url: *const c_char,
+    options_json: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() {
+        return into_c_string(json_error("null client handle"));
+    }
+    // SAFETY: the handle is valid for the duration of the call by contract.
+    let inner = unsafe { &*handle }.arc();
+    request_with_options_inner(&inner, method, url, options_json)
+}
+
+/// The body of [`rci_request_with_options`], over shared handle state.
+///
+/// Split out so [`rci_request_start`] can keep the state alive across its
+/// worker thread without holding a `*mut RciClient` (a raw pointer cannot cross
+/// a thread boundary). Every field access goes through the same `Deref` the
+/// C entry uses.
+fn request_with_options_inner(
+    handle: &std::sync::Arc<HandleInner>,
+    method: *const c_char,
+    url: *const c_char,
+    options_json: *const c_char,
+) -> *mut c_char {
+    let text = guarded(std::panic::AssertUnwindSafe(|| {
+        let handle = handle.as_ref();
+        let method = Method::from_bytes(unsafe { opt_str(method) }?.as_bytes()).map_err(|error| error.to_string())?;
+        let mut url = resolve_request_url(handle, unsafe { opt_str(url) }?);
+        ensure_http_scheme(&url)?;
+        let options = match options_json {
+            pointer if pointer.is_null() => RequestOptions::default(),
+            pointer => parse_request_options(unsafe { opt_str(pointer) }?)?,
+        };
+        if let Some(code) = options.curl_infos.as_ref().and_then(|codes| codes.iter().find(|code| !curl_info_supported(**code))) {
+            return Err(format!("CURLINFO {code} is not supported by this ABI"));
+        }
+        let snapshot = handle_option_snapshot(handle);
+        // `dns`, `doh_url` and a client certificate are connector settings, so
+        // a request that names them gets a derived client sharing this
+        // handle's cookie jar and redirect log.
+        let derived = derived_client(handle, &options)?;
         let (body, content_type) = request_body(&options)?;
         // A multipart form owns its boundary and parts, so it is built once
         // here and a `request_body` body and a `files` list are mutually
         // exclusive (the files list wins and the plain body is ignored).
         let (form, form_bytes) = match &options.files {
             Some(files) if !files.is_empty() => {
-                let (form, length) = multipart_form(handle, files)?;
+                let (form, length) = multipart_form(derived.as_ref().unwrap_or(&handle.client), files)?;
                 (Some(form), length)
             }
             _ => (None, 0),
         };
+        let cache_body = request_cache_body(&options, &body);
         if let Some(params) = &options.params {
             url = append_query(&url, params);
         }
+        let cache_key = handle.cache_key(&method, &url, &cache_body);
+        // The redirect plan: an explicit `allow_redirects` wins, then
+        // `max_redirects`, then the handle's own setting.
+        let safe_method = method == Method::GET || method == Method::HEAD;
+        let handle_limit = snapshot.max_redirects.unwrap_or(30);
+        let (follow, redirect_limit, block_private) = match options.allow_redirects.as_ref() {
+            Some(AllowRedirects::Bool(false)) => (false, 0, false),
+            // curl_cffi's "safe": follow a redirect only for GET and HEAD.
+            Some(AllowRedirects::Named(mode)) if mode.eq_ignore_ascii_case("safe") => {
+                (safe_method, options.max_redirects.unwrap_or(handle_limit), false)
+            }
+            Some(AllowRedirects::Named(mode)) => {
+                return Err(format!("allow_redirects must be true, false or \"safe\", not {mode:?}"));
+            }
+            Some(AllowRedirects::Bool(true)) => (true, options.max_redirects.unwrap_or(handle_limit), false),
+            None => (
+                snapshot.follow_redirects.unwrap_or(true),
+                options.max_redirects.unwrap_or(handle_limit),
+                snapshot.follow_safe.unwrap_or(false),
+            ),
+        };
+        let default_encoding = options.default_encoding.clone().or_else(|| snapshot.default_encoding.clone());
+        let proxy = request_proxy(&snapshot, &options, &url)?;
+        let proxy_auth = options.proxy_auth.clone().or_else(|| snapshot.proxy_auth.clone());
+        let handle_has_proxy = snapshot.proxy.is_some();
+        let used_proxy = handle_has_proxy || proxy.is_some();
+        let debug_enabled = options.debug.unwrap_or(false);
         let http3 = options.http3.as_ref().map(|http3| (http3.addr.clone(), url.clone()));
+        let h3_headers = http3_headers(&options, content_type);
         let request_url = url.clone();
         off_runtime(move || {
             handle.runtime.block_on(async {
                 if let Some((addr, url)) = http3 {
-                    // The HTTP/3 path (`rci_http3_get`) is a GET over QUIC: the
-                    // preset's header set rides on it through the handle, so a
-                    // caller-supplied body or content type cannot be applied
-                    // here. The options that do apply (`host`/`path` overrides
-                    // and `addr`) are used; `headers`, `json` and `form` are
-                    // reported as an error rather than silently dropped.
-                    if options.body.is_some()
-                        || options.json.is_some()
-                        || options.form.is_some()
-                        || options.headers.is_some_and(|headers| !headers.is_empty())
-                    {
-                        return Err("HTTP/3 takes a GET: headers, body, json and form are not accepted with it".to_string());
+                    // Multipart forms are built by wreq and never reach the
+                    // QUIC path as bytes; a per-request `ech_config` is a TLS
+                    // setting the endpoint takes from the client. Both are
+                    // reported rather than silently dropped.
+                    if options.files.as_ref().is_some_and(|files| !files.is_empty()) {
+                        return Err(
+                            "HTTP/3 does not take multipart files: send the encoded body with \"body\" or \"body_hex\"".to_string(),
+                        );
+                    }
+                    if options.ech_config.is_some() {
+                        return Err("HTTP/3 does not take a per-request ech_config: set it on the handle".to_string());
+                    }
+                    if proxy_auth.is_some() && (proxy.is_some() || handle_has_proxy) {
+                        return Err("HTTP/3 over SOCKS5 does not support proxy_auth: the UDP ASSOCIATE greeting is no-auth".to_string());
                     }
                     let host =
                         options.http3.as_ref().and_then(|http3| http3.host.clone()).unwrap_or_else(|| url_host(&url).unwrap_or_default());
@@ -1890,27 +3906,84 @@ pub extern "C" fn rci_request_with_options(
                     if host.is_empty() {
                         return Err(format!("url {url} has no host"));
                     }
+                    // A request-level `impersonate`/`perk` derived its own
+                    // client; this path reads the profile from the client.
+                    let client = derived.as_ref().unwrap_or(&handle.client);
+                    // The handle's jar is scoped to this URL with the request's
+                    // own cookies laid over it, split the preset's way.
+                    let cookies = client.http3_cookie_headers(&request_url, &options.cookies.clone().unwrap_or_default())?;
                     let started = std::time::Instant::now();
                     let socket = resolve_addr(&handle.runtime, &addr)?;
-                    let response = handle.client.http3_get(socket, &host, &path).await;
+                    let response = client
+                        .http3_request_via(
+                            socket,
+                            method.as_str(),
+                            &host,
+                            &path,
+                            &h3_headers,
+                            &cookies,
+                            &body,
+                            proxy.as_deref(),
+                        )
+                        .await?;
                     // HTTP/3 does not go through the wreq request path, so the
-                    // headers/body come back from the QUIC response itself.
-                    let response = response?;
+                    // status, headers and body come back from the QUIC
+                    // response itself. Pseudo-headers leave `headers`.
                     let mut status = 0u16;
+                    let mut pairs: Vec<(String, String)> = Vec::new();
                     for (name, value) in &response.headers {
-                        if name == ":status" {
-                            status = value.parse().unwrap_or(0);
+                        if let Some(name) = name.strip_prefix(':') {
+                            if name == "status" {
+                                status = value.parse().unwrap_or(0);
+                            }
+                            continue;
+                        }
+                        pairs.push((name.clone(), value.clone()));
+                    }
+                    // `Set-Cookie` reaches the handle's jar, as it does when a
+                    // response comes through wreq.
+                    let set_cookies: Vec<rust_curl_impersonate::header::HeaderValue> = response
+                        .headers
+                        .iter()
+                        .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+                        .filter_map(|(_, value)| rust_curl_impersonate::header::HeaderValue::from_str(value).ok())
+                        .collect();
+                    if !set_cookies.is_empty() {
+                        if let Ok(uri) = request_url.parse::<rust_curl_impersonate::Uri>() {
+                            client.cookie_store().set_cookies(&mut set_cookies.iter(), &uri);
                         }
                     }
+                    *handle.last_headers.lock().expect("last headers") = pairs.clone();
+                    let header_size = pairs.iter().map(|(name, value)| name.len() + value.len() + 4).sum::<usize>();
                     let mut object = serde_json::json!({
                         "status": status,
+                        "version": "HTTP/3.0",
+                        "url": request_url,
+                        "headers": pairs,
                         "ok": (200..400).contains(&status),
                         "reason": status_reason(status),
                         "elapsed_ms": started.elapsed().as_millis() as u64,
                         "download_size": response.body.len(),
+                        "upload_size": body.len(),
+                        "header_size": header_size,
+                        // The header block plus the body, as curl_cffi reports it.
+                        "response_size": header_size + response.body.len(),
+                        "request": serde_json::Value::Null,
+                        "request_size": 0,
+                        "redirect_url": serde_json::Value::Null,
+                        // HTTP/3 answers one exchange on this path, so no hop
+                        // is followed and the list is empty.
+                        "history": [],
+                        "text": serde_json::Value::Null,
+                        "encoding": "utf-8",
+                        "cached": false,
+                        "infos": {},
+                        "debug": [],
                         "redirect_count": 0,
                         "primary_ip": socket.ip().to_string(),
                         "primary_port": socket.port(),
+                        "local_ip": serde_json::Value::Null,
+                        "local_port": serde_json::Value::Null,
                     });
                     if let (Some(object), Some(fields)) = (object.as_object_mut(), body_fields(&response.body).as_object()) {
                         for (key, value) in fields {
@@ -1924,35 +3997,90 @@ pub extern "C" fn rci_request_with_options(
                 // on the same client: the request keeps the handle's pools and
                 // cookies. The overrides are the same ones the client build
                 // uses, so a request-level SETTINGS list cannot drift.
-                let mut request = handle.client.request(method, request_url);
+                let client = derived.as_ref().unwrap_or(&handle.client);
+                if let Some(key) = &cache_key {
+                    if let Some(value) = handle.cache_get(key) {
+                        return Ok(cached_json(value));
+                    }
+                }
+                let request_https = request_url.starts_with("https://");
+                let mut request = client.request(method.clone(), request_url);
+                if let Some(cookies) = options.cookies.as_deref() {
+                    // The request's own cookies are a per-request cookie store
+                    // on top of the handle's jar, so the preset's split runs
+                    // after the connection negotiates HTTP/1.1 or /2, and the
+                    // response's `Set-Cookie` still reaches the handle.
+                    request = request.cookie_provider(client.request_cookie_store(cookies.to_vec()));
+                }
                 let overrides = request_overrides(&options, uri_ja3(options.ja3.as_deref())?)?;
                 if !overrides_is_empty(&overrides) {
-                    request = request.emulation(handle.client.request_emulation_over(&overrides)?);
+                    request = request.emulation(client.request_emulation_over(&overrides)?);
                 }
-                // The per-request redirect policy: `max_redirects` wins over
-                // the boolean when both are set.
-                if let Some(limit) = options.max_redirects {
-                    request = request.redirect(redirect::Policy::limited(limit));
-                } else if let Some(allow) = options.allow_redirects {
-                    if allow {
-                        request = request.redirect(redirect::Policy::limited(10));
-                    } else {
-                        request = request.redirect(redirect::Policy::none());
-                    }
+                // Every per-request policy records its hops in the handle log,
+                // so `rci_client_activity` and `redirect_count` see them.
+                request = request.redirect(if follow {
+                    logging_redirect_policy(client.redirect_log(), redirect_limit, block_private)
+                } else {
+                    redirect::Policy::none()
+                });
+                // curl_cffi's redirect policy: the handle's own unless this
+                // request named one. The logging policy is what makes the
+                // response's `history` and `redirect_count` see the hops, so
+                // it travels on every following request, not only on the
+                // handle-level `rci_request` path.
+                request = request.redirect(if follow {
+                    logging_redirect_policy(client.redirect_log(), redirect_limit, block_private)
+                } else {
+                    redirect::Policy::none()
+                });
+                if let Some(proxy) = proxy.as_deref() {
+                    request = request.proxy(proxy_with_auth(proxy, proxy_auth.as_ref())?);
+                }
+                if let Some(interface) = &options.interface {
+                    // The transport takes the bound interface per request.
+                    request = request.interface(interface.clone());
                 }
                 if options.http1_only == Some(true) {
                     // Per-request HTTP/1.1: the transport honours the version
                     // on the request, so this does not rebuild the client.
                     request = request.set_version(rust_curl_impersonate::Version::HTTP_11);
                 }
+                if let Some(spec) = options.http_version.as_deref() {
+                    request = apply_request_http_version(request, spec, request_https)?;
+                }
+                let mut removed_content_type = false;
                 for (name, value) in options.headers.iter().flatten() {
-                    request = request.header(name, value);
+                    let header = rust_curl_impersonate::header::HeaderName::try_from(name.as_str()).ok();
+                    match value {
+                        // A null value removes the header, matching curl_cffi's
+                        // `headers={"Name": None}`; an empty string is sent.
+                        // The transport records the removal, so it also hides an
+                        // emulated default header.
+                        None => {
+                            if let Some(header) = header {
+                                if header == rust_curl_impersonate::header::CONTENT_TYPE {
+                                    removed_content_type = true;
+                                }
+                                request = request.remove_header(header);
+                            }
+                        }
+                        Some(value) => {
+                            if header.is_some_and(|header| header == rust_curl_impersonate::header::CONTENT_TYPE) {
+                                removed_content_type = false;
+                            }
+                            request = request.header(name, value);
+                        }
+                    }
                 }
                 if let Some((user, password)) = &options.auth {
                     request = request.basic_auth(user, Some(password));
                 }
                 if let Some(kind) = content_type {
-                    request = request.header(rust_curl_impersonate::header::CONTENT_TYPE, kind);
+                    // curl_cffi leaves an explicit `Content-Type: None` in
+                    // place instead of letting `json=` add its header back.
+                    if !removed_content_type {
+                        request = request.header(rust_curl_impersonate::header::CONTENT_TYPE, kind);
+                    }
                 }
                 if let Some(encoding) = &options.accept_encoding {
                     request = request.header(rust_curl_impersonate::header::ACCEPT_ENCODING, encoding);
@@ -1971,6 +4099,7 @@ pub extern "C" fn rci_request_with_options(
                 if let Some(ms) = options.timeout_ms {
                     request = request.timeout(Duration::from_millis(ms));
                 }
+                let redirects_before = client.redirect_history().len();
                 let started = std::time::Instant::now();
                 // The guard covers send and body read; see `terminate_guard`.
                 let fetched = terminate_guard(handle, async {
@@ -1980,7 +4109,9 @@ pub extern "C" fn rci_request_with_options(
                     let final_url = response.uri().to_string();
                     let headers = collect_headers(response.headers());
                     let remote = response.remote_addr();
+                    let local = response.local_addr();
                     let header_size = header_bytes(status, version_name(version), response.headers());
+                    let sent = response.sent_request().cloned();
                     let bytes = response.bytes().await.map_err(|error| error.to_string())?;
                     // curl's `MAX_RECV_SPEED` is an average over the transfer:
                     // wait out whatever the cap would still be owed.
@@ -1991,32 +4122,83 @@ pub extern "C" fn rci_request_with_options(
                             tokio::time::sleep(owed - took).await;
                         }
                     }
-                    Ok::<_, String>((status, version, final_url, headers, remote, header_size, bytes))
+                    Ok::<_, String>((status, version, final_url, headers, remote, local, header_size, sent, bytes))
                 })
                 .await;
-                let (status, version, final_url, headers, remote, header_size, bytes) = match fetched {
+                let (status, version, final_url, headers, remote, local, header_size, sent, bytes) = match fetched {
                     Ok(Ok(value)) => value,
                     Ok(Err(error)) => return Err(error),
                     Err(terminated) => return Err(terminated),
                 };
                 *handle.last_headers.lock().expect("last headers") = headers.clone();
-                let upload_size = sent_bytes;
-                Ok(detailed_response_json(
+                let redirect_count = client.redirect_history().len().saturating_sub(redirects_before);
+                let history: Vec<String> = client.redirect_history().into_iter().skip(redirects_before).collect();
+                let request_size = sent.as_ref().map_or(0, |sent| sent_request_size(sent, sent_bytes));
+                let redirect_url = redirect_url_of(&final_url, &headers);
+                let debug = if debug_enabled {
+                    debug_trace(sent.as_ref(), status, version, &headers, bytes.len())
+                } else {
+                    Vec::new()
+                };
+                let response = FetchedResponse {
                     status,
                     version,
-                    &final_url,
-                    &headers,
-                    &bytes,
-                    started.elapsed().as_millis() as u64,
-                    handle.client.redirect_history().len(),
+                    final_url,
+                    headers,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    redirect_count,
+                    history,
                     remote,
-                    upload_size,
+                    local,
                     header_size,
-                ))
+                    upload_size: sent_bytes,
+                    request: sent,
+                    request_size,
+                    redirect_url,
+                    debug,
+                    bytes: bytes.to_vec(),
+                };
+                let json = response.json(&ResponseMeta {
+                    default_encoding: default_encoding.as_deref(),
+                    curl_infos: options.curl_infos.as_deref().unwrap_or(&[]),
+                    used_proxy,
+                    detailed: true,
+                    cached: false,
+                });
+                if let Some(key) = cache_key {
+                    if (200..400).contains(&response.status) {
+                        if let Ok(value) = serde_json::from_str(&json) {
+                            handle.cache_put(key, value);
+                        }
+                    }
+                }
+                Ok(json)
             })
         })
     }));
     into_c_string(text)
+}
+
+/// Reject a scheme this client cannot speak. libcurl's non-HTTP protocols
+/// (FTP, SMTP, TELNET, ...) are outside this client's scope, so naming one is
+/// an error rather than a confusing transport failure.
+fn ensure_http_scheme(url: &str) -> Result<(), String> {
+    match url.split_once("://").map(|(scheme, _)| scheme.to_ascii_lowercase()) {
+        Some(scheme) if scheme == "http" || scheme == "https" => Ok(()),
+        Some(scheme) if !scheme.is_empty() => Err(format!(
+            "unsupported scheme {scheme:?}: this client speaks HTTP/1.1, HTTP/2, HTTP/3 and WebSocket only"
+        )),
+        _ => Err(format!("url {url} has no scheme")),
+    }
+}
+
+/// WebSocket accepts its own schemes and the HTTP ones wreq also understands.
+fn ensure_websocket_scheme(url: &str) -> Result<(), String> {
+    match url.split_once("://").map(|(scheme, _)| scheme.to_ascii_lowercase()) {
+        Some(scheme) if matches!(scheme.as_str(), "ws" | "wss" | "http" | "https") => Ok(()),
+        Some(scheme) if !scheme.is_empty() => Err(format!("unsupported WebSocket scheme {scheme:?}: use ws:// or wss://")),
+        _ => Err(format!("url {url} has no scheme")),
+    }
 }
 
 /// The host of an absolute URL, for the `:authority` and SNI of HTTP/3.
@@ -2224,6 +4406,38 @@ mod internal_tests {
     }
 
     #[test]
+    fn http3_headers_carry_the_request_field_set() {
+        // An explicit `Content-Type: None` must keep `json=` from adding its
+        // header back.
+        let mut options = RequestOptions {
+            headers: Some(vec![
+                ("Content-Type".to_string(), None),
+                ("accept".to_string(), Some("text/plain".to_string())),
+            ]),
+            auth: Some(("user".to_string(), "pass".to_string())),
+            accept_encoding: Some("identity".to_string()),
+            referer: Some("https://example.com/".to_string()),
+            ..RequestOptions::default()
+        };
+        let headers = http3_headers(&options, Some("application/json"));
+        assert_eq!(
+            headers,
+            vec![
+                ("Content-Type".to_string(), None),
+                ("accept".to_string(), Some("text/plain".to_string())),
+                ("authorization".to_string(), Some(format!("Basic {}", encode_base64(b"user:pass")))),
+                ("accept-encoding".to_string(), Some("identity".to_string())),
+                ("referer".to_string(), Some("https://example.com/".to_string())),
+            ]
+        );
+        // Without the removal the content type rides along, as it does on the
+        // wreq path.
+        options.headers = None;
+        let headers = http3_headers(&options, Some("application/json"));
+        assert!(headers.contains(&("content-type".to_string(), Some("application/json".to_string()))));
+    }
+
+    #[test]
     fn a_hex_body_is_lowercase() {
         assert_eq!(hex(&[0x00, 0xab, 0xff]), "00abff");
         assert_eq!(hex(&[]), "");
@@ -2303,6 +4517,86 @@ mod internal_tests {
         let reply = guarded(|| panic!("boom"));
         let value: serde_json::Value = serde_json::from_str(&reply).unwrap();
         assert!(value["error"].as_str().unwrap().contains("panic"));
+    }
+
+    #[test]
+    fn perk_splits_into_settings_order_and_parameters() {
+        let (settings, order, parameters) = expand_perk("1:9;6:3|m,a,s,p|ff00").unwrap();
+        assert_eq!(settings.as_deref(), Some("1:9;6:3"));
+        assert_eq!(order.as_deref(), Some("masp"));
+        assert_eq!(parameters.as_deref(), Some("ff00"));
+    }
+
+    #[test]
+    fn empty_perk_parts_keep_their_setting() {
+        let (settings, order, parameters) = expand_perk("|m,a,s,p|").unwrap();
+        assert!(settings.is_none());
+        assert_eq!(order.as_deref(), Some("masp"));
+        assert!(parameters.is_none());
+    }
+
+    #[test]
+    fn a_perk_with_the_wrong_number_of_parts_is_an_error() {
+        assert!(expand_perk("1:9|masp").is_err());
+    }
+
+    #[test]
+    fn per_request_extra_fp_covers_the_handle_keys() {
+        let options: RequestOptions = serde_json::from_str(
+            r#"{
+                "permute_extensions": true, "sigalgs": "a:b", "pre_shared_key": true,
+                "trust_anchors": "t", "delegated_credentials": "d", "key_shares_limit": 2,
+                "key_usage_no_check": true, "form_boundary": "webkit", "split_cookies": true,
+                "http3_settings": "1:9", "http3_curves": "c", "http3_sigalgs": "s",
+                "http3_extension_order": "e", "http3_pseudo_order": "masp",
+                "http3_header_order": "h", "quic_cid": "8", "initial_packet_number": 7,
+                "quic_transport_parameters": "ff00"
+            }"#,
+        )
+        .unwrap();
+        let overrides = request_overrides(&options, None).unwrap();
+        assert_eq!(overrides.permute_extensions, Some(true));
+        assert_eq!(overrides.sigalgs.as_deref(), Some("a:b"));
+        assert_eq!(overrides.pre_shared_key, Some(true));
+        assert_eq!(overrides.trust_anchors.as_deref(), Some("t"));
+        assert_eq!(overrides.delegated_credentials.as_deref(), Some("d"));
+        assert_eq!(overrides.key_shares_limit, Some(2));
+        assert_eq!(overrides.key_usage_no_check, Some(true));
+        assert_eq!(overrides.form_boundary.as_deref(), Some("webkit"));
+        assert_eq!(overrides.split_cookies, Some(true));
+        assert_eq!(overrides.http3_settings.as_deref(), Some("1:9"));
+        assert_eq!(overrides.http3_curves.as_deref(), Some("c"));
+        assert_eq!(overrides.http3_sigalgs.as_deref(), Some("s"));
+        assert_eq!(overrides.http3_extension_order.as_deref(), Some("e"));
+        assert_eq!(overrides.http3_pseudo_order.as_deref(), Some("masp"));
+        assert_eq!(overrides.http3_header_order.as_deref(), Some("h"));
+        assert_eq!(overrides.quic_cid.as_deref(), Some("8"));
+        assert_eq!(overrides.initial_packet_number, Some(7));
+        assert_eq!(overrides.quic_transport_parameters.as_deref(), Some("ff00"));
+        assert!(!overrides_is_empty(&overrides));
+    }
+
+    #[test]
+    fn request_overrides_take_the_akamai_and_perk_aliases() {
+        let options: RequestOptions = serde_json::from_str(r#"{"akamai":"1:65536|15663105|m,a,s,p","perk":"1:9|m,a,s,p|ff00"}"#).unwrap();
+        let overrides = request_overrides(&options, None).unwrap();
+        assert_eq!(overrides.http2_settings.as_deref(), Some("1:65536"));
+        assert_eq!(overrides.http2_window_update, Some(15663105));
+        assert_eq!(overrides.http2_pseudo_order.as_deref(), Some("masp"));
+        assert_eq!(overrides.http3_settings.as_deref(), Some("1:9"));
+        assert_eq!(overrides.http3_pseudo_order.as_deref(), Some("masp"));
+        assert_eq!(overrides.quic_transport_parameters.as_deref(), Some("ff00"));
+        assert!(!overrides_is_empty(&overrides));
+    }
+
+    #[test]
+    fn a_request_impersonate_builds_a_derived_client_sharing_the_jar() {
+        let handle = build_handle("chrome110", Options::default()).unwrap();
+        handle.client.seed_cookie("session", "abc");
+        let options: RequestOptions = serde_json::from_str(r#"{"impersonate":"chrome150"}"#).unwrap();
+        let derived = derived_client(&handle, &options).unwrap().expect("a derived client");
+        assert_eq!(derived.profile().target(), "chrome150");
+        assert!(derived.cookie_jar().iter().any(|cookie| cookie.name == "session"));
     }
 }
 

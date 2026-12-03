@@ -26,7 +26,11 @@ mod abi_guard {
     const _: extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_profile_info;
     const _: extern "C" fn() -> *mut std::ffi::c_char = crate::rci_profiles;
     const _: extern "C" fn(*mut crate::RciClient, *const std::ffi::c_char, *const std::ffi::c_char, *const u8, usize) -> *mut std::ffi::c_char = crate::rci_request;
+    const _: extern "C" fn(*mut crate::RciRequestJob) -> () = crate::rci_request_job_free;
+    const _: extern "C" fn(*mut crate::RciRequestJob) -> *mut std::ffi::c_char = crate::rci_request_poll;
+    const _: extern "C" fn(*mut crate::RciClient, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char) -> *mut crate::RciRequestJob = crate::rci_request_start;
     const _: extern "C" fn(*mut crate::RciClient, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char, Option<crate::RciHeadCallback>, Option<crate::RciChunkCallback>, *mut std::ffi::c_void) -> *mut std::ffi::c_char = crate::rci_request_stream;
+    const _: extern "C" fn(*mut crate::RciClient, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char, Option<crate::RciReadCallback>, *mut std::ffi::c_void) -> *mut std::ffi::c_char = crate::rci_request_upload;
     const _: extern "C" fn(*mut crate::RciClient, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_request_with;
     const _: extern "C" fn(*mut crate::RciClient, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_request_with_options;
     const _: extern "C" fn(*mut std::ffi::c_char) -> () = crate::rci_string_free;
@@ -36,5 +40,5 @@ mod abi_guard {
     const _: extern "C" fn(*mut crate::RciClient, *const std::ffi::c_char, *const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_websocket_open;
     const _: extern "C" fn(*mut crate::RciClient) -> *mut std::ffi::c_char = crate::rci_websocket_recv;
     const _: extern "C" fn(*mut crate::RciClient, *mut std::ffi::c_void, usize, std::ffi::c_int) -> *mut std::ffi::c_char = crate::rci_websocket_send;
-    pub const ABI_GUARD_FUNCTIONS: usize = 27;
+    pub const ABI_GUARD_FUNCTIONS: usize = 31;
 }

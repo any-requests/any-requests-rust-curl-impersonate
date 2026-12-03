@@ -294,12 +294,18 @@ def rust_type(spelling):
             return "*const std::ffi::c_char" if is_const else "*mut std::ffi::c_char"
         if pointee == "uint8_t":
             return "*const u8" if is_const else "*mut u8"
-        if pointee == "RciClient":
-            return "*mut crate::RciClient"
+        # Every opaque handle type is declared by the crate under the same
+        # name, so the guard compares against the real type, not `c_void`.
+        if pointee in ("RciClient", "RciRequestJob"):
+            return f"*mut crate::{pointee}"
         return "*mut std::ffi::c_void"
     # A typedef'd callback type may be passed NULL from C, which is Rust's
     # `Option<fn>`. The library declares it that way, so the guard must too.
-    callbacks = {"RciHeadCallback": "Option<crate::RciHeadCallback>", "RciChunkCallback": "Option<crate::RciChunkCallback>"}
+    callbacks = {
+        "RciHeadCallback": "Option<crate::RciHeadCallback>",
+        "RciChunkCallback": "Option<crate::RciChunkCallback>",
+        "RciReadCallback": "Option<crate::RciReadCallback>",
+    }
     return {"void": "()", "uint32_t": "u32", "uint16_t": "u16", "int": "std::ffi::c_int", "size_t": "usize", "bool": "bool", **callbacks}.get(inner, inner)
 
 
