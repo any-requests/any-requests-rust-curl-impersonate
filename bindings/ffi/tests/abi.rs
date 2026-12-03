@@ -299,6 +299,46 @@ fn terminate_stops_later_requests_and_reset_clears_it() {
     assert!(null["error"].as_str().unwrap().contains("null client handle"));
 }
 
+/// A server that sends the head, then stalls before the body, so a terminate
+/// lands while the body is still arriving.
+fn slow_body_server() -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || loop {
+        let Ok((mut socket, _)) = listener.accept() else { break };
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf);
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n");
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            let _ = socket.write_all(b"0123456789");
+        });
+    });
+    port
+}
+
+#[test]
+fn terminate_stops_a_request_while_the_body_is_arriving() {
+    let port = slow_body_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    assert!(!handle.is_null());
+    // A second thread terminates the handle 0.3 s in; the request must give up
+    // long before the body's 8 s sleep.
+    let handle_address = handle as usize;
+    let terminator = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let handle = handle_address as *mut RciClient;
+        let _ = unsafe { take(rci_client_terminate(handle)) };
+    });
+    let started = std::time::Instant::now();
+    let reply = unsafe { take(rci_request(handle, c"GET".as_ptr(), cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(), std::ptr::null(), 0)) };
+    assert_eq!(reply["error"], "terminated", "{reply}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(3), "took {:?}", started.elapsed());
+    terminator.join().unwrap();
+    rci_client_free(handle);
+}
+
 #[test]
 fn a_base_url_resolves_a_relative_request() {
     let port = local_server();
@@ -340,6 +380,17 @@ fn request_sizes_are_reported() {
     };
     assert_eq!(reply["status"], 200, "{reply}");
     assert_eq!(reply["upload_size"], 3, "the three bytes of the body");
+    // A multipart form's encoded length is known, so it is reported too.
+    let multipart = serde_json::json!({"files": [["a", "text", null]]}).to_string();
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            cstr(&multipart).as_ptr(),
+        ))
+    };
+    assert!(reply["upload_size"].as_u64().unwrap() > 0, "multipart upload size: {reply}");
     assert!(reply["header_size"].as_u64().unwrap() > 20, "a status line plus headers");
     rci_client_free(handle);
 }

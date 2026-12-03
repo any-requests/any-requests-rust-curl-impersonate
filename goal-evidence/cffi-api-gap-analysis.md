@@ -56,14 +56,15 @@ Nothing on curl_cffi's public surface lacks a native path. Three items are
 approximations rather than exact equivalents, and each is the limit of the
 underlying transport, not a missing call:
 
-1. **`upload_size` for a multipart stream.** A `files` body is sent as a
-   stream whose encoded length the transport does not expose, so `upload_size`
-   is 0 there. A plain or JSON/form body reports its real byte count.
+1. **`upload_size`** is the request body's byte count, including a multipart
+   form's real encoded length (the form computes it before sending). A body the
+   transport streams from a reader has no count and reports 0.
 2. **`header_size`** is reconstructed from the decoded header fields rather than
    read from the wire (the transport does not expose the raw status line).
-3. **`Session.terminate`** stops a request between poll boundaries: the call
-   returns `{"error":"terminated"}` and later calls fail at once, but a
-   TLS record already being written is not torn mid-write.
+3. **`Session.terminate`** stops the exchange, not just the handshake: the
+   guard covers the send and every body read (whole-body and streaming), so a
+   terminate while the body is still arriving returns `{"error":"terminated"}`
+   within milliseconds — tested against a server that stalls 8 s before the body.
 
 ## Historical: the gaps before ABI 4
 

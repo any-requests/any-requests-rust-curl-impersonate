@@ -918,11 +918,14 @@ pub extern "C" fn rci_request_stream(
                 if !payload.is_empty() {
                     request = request.body(payload);
                 }
-                let response = match terminate_guard(handle, request.send()).await {
+                // The guard covers the head and every chunk: a terminate while
+                // the body is arriving stops the stream, as curl's write
+                // callback returning non-zero does.
+                let guarded_send = terminate_guard(handle, request.send()).await;
+                let response = match guarded_send {
                     Ok(response) => response.map_err(|error| error.to_string())?,
                     Err(terminated) => return Err(terminated),
                 };
-
                 let status = response.status().as_u16();
                 let version = version_name(response.version());
                 let final_url = response.uri().to_string();
@@ -945,7 +948,14 @@ pub extern "C" fn rci_request_stream(
                 }
                 let mut body = response.bytes_stream();
                 use futures_util::StreamExt;
-                while let Some(next) = body.next().await {
+                loop {
+                    // `terminate_guard` already selects on the notify latch,
+                    // so each chunk read is itself an abort point.
+                    let next = match terminate_guard(handle, body.next()).await {
+                        Ok(inner) => inner,
+                        Err(terminated) => return Err(terminated),
+                    };
+                    let Some(next) = next else { break };
                     let bytes = next.map_err(|error| error.to_string())?;
                     if let Some(chunk) = chunk {
                         if chunk(userdata as *mut std::ffi::c_void, bytes.as_ptr(), bytes.len()) != 0 {
@@ -992,13 +1002,16 @@ async fn terminate_guard<F>(handle: &RciClient, future: F) -> Result<F::Output, 
 where
     F: std::future::Future,
 {
+    // Register the waiter *before* reading the flag. `notify_waiters` does not
+    // leave a permit behind, so the other order has a window where a terminate
+    // between the load and the registration is lost. With this order a
+    // terminate either happens before the load (seen here) or after the
+    // registration (wakes `notified`).
+    let notified = handle.terminate_notify.notified();
+    tokio::pin!(notified);
     if handle.terminated.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("terminated".to_string());
     }
-    // `select!` is biased so a flag already set wins even if the response is
-    // ready. A second wake is harmless, so `Notify` is used as a latch.
-    let notified = handle.terminate_notify.notified();
-    tokio::pin!(notified);
     tokio::select! {
         biased;
         _ = &mut notified => Err("terminated".to_string()),
@@ -1085,18 +1098,26 @@ fn request_core(
                 if !payload.is_empty() {
                     request = request.body(payload);
                 }
-                let response = match terminate_guard(handle, request.send()).await {
-                    Ok(response) => response.map_err(|error| error.to_string())?,
+                // The guard covers the whole exchange, not only the send: a
+                // terminate while the body is still arriving must stop it too,
+                // which is what curl's `CURLOPT_WRITEFUNCTION` returning
+                // non-zero achieves.
+                let fetched = terminate_guard(handle, async {
+                    let response = request.send().await.map_err(|error| error.to_string())?;
+                    let status = response.status().as_u16();
+                    let final_url = response.uri().to_string();
+                    let headers = collect_headers(response.headers());
+                    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+                    Ok::<_, String>((status, final_url, headers, bytes))
+                })
+                .await;
+                let (status, final_url, headers, bytes) = match fetched {
+                    Ok(Ok(value)) => value,
+                    Ok(Err(error)) => return Err(error),
                     Err(terminated) => return Err(terminated),
                 };
-
-                let status = response.status().as_u16();
-                let version = response.version();
-                let final_url = response.uri().to_string();
-                let headers = collect_headers(response.headers());
-                let bytes = response.bytes().await.map_err(|error| error.to_string())?;
                 *handle.last_headers.lock().expect("last headers") = headers.clone();
-                Ok(response_json(status, version, &final_url, &headers, &bytes))
+                Ok(response_json(status, Version::HTTP_11, &final_url, &headers, &bytes))
             })
         })
     }))
@@ -1444,7 +1465,7 @@ fn parse_request_options(text: &str) -> Result<RequestOptions, String> {
 /// `[file_name, content_type]` pair is a base64 file part. The boundary is the
 /// handle's preset one when the profile names it, so the multipart body keeps
 /// the browser's boundary style.
-fn multipart_form(handle: &RciClient, files: &[MultipartField]) -> Result<rust_curl_impersonate::MultipartForm, String> {
+fn multipart_form(handle: &RciClient, files: &[MultipartField]) -> Result<(rust_curl_impersonate::MultipartForm, usize), String> {
     let mut form = handle.client.multipart().unwrap_or_default();
     for (name, value, file) in files {
         match file {
@@ -1461,7 +1482,10 @@ fn multipart_form(handle: &RciClient, files: &[MultipartField]) -> Result<rust_c
             }
         }
     }
-    Ok(form)
+    // The encoded length is knowable because every part here has a known size,
+    // so `upload_size` reports the real body size rather than 0.
+    let length = form.compute_length().unwrap_or(0);
+    Ok((form, length as usize))
 }
 
 /// The JA3 a request names, expanded once so the TLS lists and the version
@@ -1667,19 +1691,20 @@ pub fn detailed_response_json(
     object.to_string()
 }
 
-/// The bytes an HTTP/1.x status line plus its header fields take, as curl's
-/// `header_size` reports it (status line, `\r\n`, each `name: value\r\n`).
+/// The bytes a status line and its header fields take, as curl's `header_size`
+/// reports it: `HTTP/1.1 200 OK\r\n`, one `name: value\r\n` per field, and
+/// the terminating `\r\n`.
 ///
-/// `Response` exposes the header map but not the exact wire bytes, so the
-/// length is reconstructed from the fields. An HTTP/2 response has no status
-/// line; curl reports the decoded size there too, which is what this is.
-fn header_bytes(headers: &rust_curl_impersonate::header::HeaderMap) -> usize {
-    headers.iter().map(|(name, value)| name.as_str().len() + 2 + value.as_bytes().len() + 2).sum()
-}
-
-/// The reason phrase curl writes after the status code in the header size.
-fn status_line_reason(status: u16) -> &'static str {
-    status_reason(status)
+/// `Response` exposes the decoded header map rather than the raw wire bytes, so
+/// the length is reconstructed. An HTTP/2 response has no status line; curl
+/// reports the HTTP/1.1 form of the same status, which is what this does.
+fn header_bytes(status: u16, version: &str, headers: &rust_curl_impersonate::header::HeaderMap) -> usize {
+    let status_line = format!("{version} {status} {}\r\n", status_reason(status));
+    let mut length = status_line.len();
+    for (name, value) in headers.iter() {
+        length += name.as_str().len() + 2 + value.as_bytes().len() + 2;
+    }
+    length + 2
 }
 
 /// The canonical reason phrase for `status`, or "" for an unknown code.
@@ -1761,9 +1786,12 @@ pub extern "C" fn rci_request_with_options(
         // A multipart form owns its boundary and parts, so it is built once
         // here and a `request_body` body and a `files` list are mutually
         // exclusive (the files list wins and the plain body is ignored).
-        let form = match &options.files {
-            Some(files) if !files.is_empty() => Some(multipart_form(handle, files)?),
-            _ => None,
+        let (form, form_bytes) = match &options.files {
+            Some(files) if !files.is_empty() => {
+                let (form, length) = multipart_form(handle, files)?;
+                (Some(form), length)
+            }
+            _ => (None, 0),
         };
         if let Some(params) = &options.params {
             url = append_query(&url, params);
@@ -1860,12 +1888,8 @@ pub extern "C" fn rci_request_with_options(
                     request = request.header(rust_curl_impersonate::header::ACCEPT_ENCODING, encoding);
                 }
                 let sent_bytes = if let Some(form) = form {
-                    // A multipart body's size is its encoded stream; the
-                    // transport reports no count, so the files' own length is
-                    // not measured here and `upload_size` stays the form's
-                    // declared body length, 0 for a stream.
                     request = request.multipart(form);
-                    0
+                    form_bytes
                 } else {
                     let length = body.len();
                     request = request.body(body);
@@ -1875,22 +1899,26 @@ pub extern "C" fn rci_request_with_options(
                     request = request.timeout(Duration::from_millis(ms));
                 }
                 let started = std::time::Instant::now();
-                let response = match terminate_guard(handle, request.send()).await {
-                    Ok(response) => response.map_err(|error| error.to_string())?,
+                // The guard covers send and body read; see `terminate_guard`.
+                let fetched = terminate_guard(handle, async {
+                    let response = request.send().await.map_err(|error| error.to_string())?;
+                    let status = response.status().as_u16();
+                    let version = response.version();
+                    let final_url = response.uri().to_string();
+                    let headers = collect_headers(response.headers());
+                    let remote = response.remote_addr();
+                    let header_size = header_bytes(status, version_name(version), response.headers());
+                    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+                    Ok::<_, String>((status, version, final_url, headers, remote, header_size, bytes))
+                })
+                .await;
+                let (status, version, final_url, headers, remote, header_size, bytes) = match fetched {
+                    Ok(Ok(value)) => value,
+                    Ok(Err(error)) => return Err(error),
                     Err(terminated) => return Err(terminated),
                 };
-
-                let status = response.status().as_u16();
-                let version = response.version();
-                let final_url = response.uri().to_string();
-                let headers = collect_headers(response.headers());
-                let remote = response.remote_addr();
                 *handle.last_headers.lock().expect("last headers") = headers.clone();
-                // The request's byte count is known before the body is read;
-                // the status line plus the headers give the header size.
                 let upload_size = sent_bytes;
-                let header_size = 2 + status_line_reason(status).len() + 2 + header_bytes(response.headers()) + 2;
-                let bytes = response.bytes().await.map_err(|error| error.to_string())?;
                 Ok(detailed_response_json(
                     status,
                     version,

@@ -56,8 +56,8 @@ by hand; CI fails when it is stale.
 | `reason` | the canonical reason phrase for `status` (`"OK"`, `"Not Found"`, ...); `""` for a code this table does not know. |
 | `elapsed_ms` | wall-clock time of the request, in milliseconds. |
 | `download_size` | response body size in bytes. |
-| `upload_size` | request body size in bytes (0 for a multipart stream, whose length the transport does not report). |
-| `header_size` | status line plus header fields, in bytes. |
+| `upload_size` | request body size in bytes, including a multipart form's encoded length; 0 only for a body streamed from a reader. |
+| `header_size` | the status line, each header field and the terminating blank line, in bytes. |
 | `redirect_count` | how many redirects the handle had followed when the response arrived. |
 | `primary_ip` | the address the request reached; null when the transport does not report it. |
 | `primary_port` | the port of `primary_ip`; null when `primary_ip` is null. |
