@@ -497,3 +497,349 @@ FFI 测试 92 + 19 + 12 全绿，说明 ABI 4 功能未因其重写而回归。
 `rust-curl-impersonate-9f` 仍在 busy，未回复；若其实现与 `7b35c1c` 冲突，以本树的
 `cargo test -p rust-curl-impersonate-ffi`（19+93+12）与 `tools/check_abi.py`
 （ABI 5 / 31 函数）为准，按 ACK 顺序合并。
+
+## 2026-12-03 ABI 5 补齐流式上传，curl_cffi `content=` 对齐完成
+
+ABI 5 的第四个函数 `rci_request_upload` 落地（与 `7b35c1c` 的 job 三函数同一版）：
+
+- C 侧新增 `RciReadCallback`（正数=字节数、0=结束、负数=失败），FFI 用
+  `futures_util::stream::unfold` 每 64 KiB 拉一次，经 `wreq::Body::wrap_stream`
+  交给请求构造器；HTTP/1.1 下长度未知，自动走 chunked。
+- `options_json` 里再带 `body`/`body_hex`/`json`/`form`/`files`/`http3` 会被拒绝；
+  回调失败把返回码拼进错误（`the read callback failed with N: ...`）；响应回填
+  `upload_size`、`request_size`。
+- Python 绑定：`Client.request(..., content=...)`、`request_options(content=...)`
+  与 `request_upload` 接受 `str`/`bytes`/`bytearray`/`memoryview`/带 `read()` 的
+  文件对象/`Iterable[bytes]`，生成器异常在 `_take` 之后原样抛回；`AsyncIterable`
+  因同步 C 回调无法驱动事件循环而显式 `TypeError`。
+- 测试：Rust `an_upload_streams_the_body_the_callback_produces` /
+  `an_upload_reports_a_callback_error` / `an_upload_rejects_a_second_body_source` /
+  `an_upload_requires_a_read_callback`；Python 上传 4 项（iterable、文件对象、
+  生成器异常、第二 body 来源）。`testserver.py` 增加 chunked 请求体解析。
+- 文档与门禁：`check_abi.py --add` 冻结至 ABI 5 / 31 函数并重生成时间线；
+  `gen_signatures.py` 认识 `RciReadCallback`，Java `RciLibrary` 补齐 4 条声明；
+  README（中英）、`bindings/ffi/README.md`、`docs/embedding.md`、
+  `docs/wrapper-guide.md` 更新为 ABI 5/31；`docs/native-api.md` 重生成；
+  审查报告 §4.3 标 ✅ 并记录残留（multipart `files` 仍走 base64）。
+- 验证：`cargo test --workspace --no-fail-fast` 全绿（ffi lib 19 / abi 98 /
+  shapes 12）、`cargo clippy --workspace --all-targets -- -D warnings` 与
+  `cargo fmt --check` 干净、`check_structure.py`（39 模块）、provenance/
+  extensions/baseline/escape-hatches 0 问题、`render_api_reference.py` 31 函数。
+
+## 2026-12-04 ABI 5 铺满九个绑定，并补掉审查报告里的两处定性
+
+第二轮把上一轮只落在 Python 的流式上传与后台任务推到了每个语言绑定，同时改正
+两处审查报告里已经不准确的定性：
+
+- 绑定面（每套都带自己的测试，全在本机离线服务器上跑过）：
+  - Ruby：`DECLARATIONS` 31 条；新增 `RciJob`（`poll`/`wait`/`free`）与
+    `Client#request_upload`。Fiddle 桥接上的两个坑：size_t 实参在该平台是
+    `Fiddle::Pointer`（改按 `TYPE_LONG` 声明再 `to_i`），闭包调用的返回值也是
+    `Pointer`（`take_string` 现在两种形状都接）。44/44。
+  - Node：`DECLARATIONS` 31 条；`requestUpload` 接受 iterable 与 async iterable
+    （async 源先 drain 再同步调用，因为 C 回调是被调用线程同步拉取），
+    `Job#poll/wait/free`；koffi 的 `RciRead` 类型每个进程只能声明一次，故缓存。
+    回调抛错先于 ABI 的 "-1" 错误抛出。21 pass / 1 skip。
+  - PHP：inline cdef 补齐 4 个原型；`requestUpload(callable)` 与 `RciJob`；
+    `Rci::jsonText` 拆出来给「先释放指针再看错误」用。38/38。
+  - Go：cgo 声明 4 个新符号，外加一个 C shim `rci_upload_go` —— Go 指针持有
+    接口时不能直接跨 cgo（"Go pointer to unpinned Go pointer"），改为把 source
+    放进以 int64 为键的注册表，userdata 只传 id。`RequestUpload`/`RequestUploadFrom`、
+    `ReadSource`、`Job`（`Poll`/`Free`）。19 tests。
+  - C#：`ReadFn` 非托管委托 + `RequestUpload` + `Job`（`Poll`/`Wait`/`Dispose`）。
+    46/46。
+  - C++：header-only 层加 `requestUpload`（`std::function<optional<string>()>`）
+    与 `Job::poll`。顺带修了 `detail::findKey` 的真 bug——原来用 `find` 扫全文，
+    嵌套的 `history[].status` 会盖过顶层 `status`，重定向响应因此被读成 302。
+    `rci::Reply` 前向声明解决 `Job::poll` 的类型顺序。42/42。
+  - Java：`RciLibrary.Read` 改为 JNA `Callback` 接口（生成器同步产出 `Read`），
+    `Client.requestUpload(Supplier<byte[]>)`、`Job`；JNA 会吞掉回调里的异常，
+    故存下来在 C 调用返回后重抛。21 JUnit（1 个联网用例跳过）。
+  - Dart：`requiredAbiVersion = 5`；`NativeCallable.isolateLocal` 做回调；
+    `RciJob`。本机没有 Dart SDK，**未实跑**——只做过静态修改，测试也已补齐
+    （36 项），等有 SDK 的环境验证。
+- 文档/门禁：`gen_signatures.py` 认识 `RciReadCallback`（Java 侧生成 `Read`）；
+  `docs/native-api.md` 重生成；`agent.md`（站点入口）、skill 的
+  `references/api.md`/`SKILL.md`/`verify_abi.py`（EXPORTS 加 ABI5 四函数）/
+  README / marketplace 描述同步到 ABI 5；`sync_agent_mirror.py` 重打包（30 文件）；
+  skill 自带 Python/Java 资产已换成本仓库的 ABI 5 版本并实跑（26 passed，2 skip）。
+  九套绑定的测试计数在 README/README.zh-CN/`docs/embedding.md` 里逐项更新。
+- 审查报告：§4.3 与 §4.10 标 ✅（async 记明残留：三态 poll 仍需封装层驱动，
+  `AsyncWebSocket` 无对应物）；§4.11 的「27 个函数」改为 31。
+- 验证：`cargo test --workspace --no-fail-fast` 全绿（lib 321 / api 11 /
+  extensions 2 / fingerprints 24 / providers 16 / version_pool 17 / wire 26 /
+  ffi lib 19 / abi 98 / shapes 12 / doc 3，另 h3 兜底 2 项各 30 s）、
+  clippy `-D warnings` 与 `fmt --check` 干净（修了 `http3_fallback.rs` 的多余
+  `unsafe`），`check_abi.py` ABI 5/31、`gen_signatures.py` 31 函数、
+  `render_api_reference.py` 31 函数、`check_structure.py` 39 模块、
+  provenance/extensions/baseline/escape-hatches 全 0 问题、
+  `check_agent_entry.py` 镜像同步。
+
+## 2026-12-04 第三轮：Dart 实跑、multipart `@path` 流式、文档收尾
+
+- **Dart 真的跑起来了**：本机没有 SDK，从 dart-archive 下了 3.7.0（`pubspec.lock`
+  要求 `>=3.7.0`），`dart pub get` + `dart analyze`（0 issue）+ 全 36 项测试通过
+  （1 项联网跳过）。修了三处只有真跑了才暴露的问题：`NativeCallable.isolateLocal`
+  的 `exceptionalReturn` 必须是编译期常量（用 `const int _readFailure = -1`）、
+  回调里存的 `Object?` 重抛要 `as Object`、测试里重复的 `echoed` 变量；
+  `pubspec.yaml` 的 SDK 下限从 3.0.0 抬到 3.1.0（`NativeCallable` 自 3.1）。
+- **multipart `files` 支持 curl 的 `@path`**：`[name, "@path", [filename, mime]]`
+  在请求发送时从磁盘流式读出（`MultipartPart::stream_with_length` + 文件元数据
+  长度），长度仍进 `upload_size`，base64 写法不变。`rci.h`、Rust 文档、
+  `docs/native-api.md`（重生成）都写了。Rust 端测试
+  `request_files_read_a_path_from_disk_as_the_body_sends` 用一个 200 KB 文件
+  解 chunk 后逐字节核对线上 body；Python 端
+  `test_request_files_stream_a_path_from_disk` 用 50 KB 文件核对
+  `upload_size == 编码后的 form 长度`。
+- 文档收口：Dart README（36 项、新增两段能力）、skill 仓库的 `README.md`
+  版本段与 `SKILL.md` 的 ABI 分段（ABI 4 五项、ABI 5 四项写全）、
+  `docs/embedding.md` 的 Java 计数（18→21）与「ABI 5 库上 18 项离线检查全过」；
+  `docs/wrapper-guide.md` 的 Java 用例数。
+- 验证：`cargo test -p rust-curl-impersonate-ffi --test abi` 99 项全绿（新增 1）、
+  全 workspace 与 clippy `-D warnings` / `fmt --check` 干净、ABI 门禁 ABI 5/31、
+  `render_api_reference.py` 31 函数、`check_agent_entry.py` 镜像 30 文件同步、
+  Python 套件 28 passed/1 skipped、skill 自带 Python 资产 26 passed。
+
+## 2026-12-04 第四轮：Cookie jar 写入口（ABI 5 追加 2 个函数）
+
+审查报告 §4.1 的最后一段（「jar 仍只读」）补上了：
+
+- 核心 `src/cookies.rs`：`ChangeLog::set` / `delete` / `clear`，
+  `Client` 暴露 `set_cookie` / `delete_cookie` / `clear_cookies`。
+- ABI 5 追加 `rci_client_set_cookie(handle, cookie_json)` 与
+  `rci_client_delete_cookies(handle, selector_json)`，冻结到 ABI 5 / **33** 函数；
+  `abi-shapes.json` 记录 `{}` 与 `{"removed":n}` 两个形状。
+- 语义决定：绑定写入的「无作用域」cookie（`domain:""`）与服务端后来带 `Domain`
+  的同名 cookie 视为同一个键（`same_cookie`），后者替换前者而不是两条都发；
+  按名删除会删掉该名的所有作用域，按 `domain`+`path` 则删一个精确键。
+- 九个绑定：Python `Client.set_cookie`/`delete_cookies`、Ruby `set_cookie`/
+  `delete_cookies`、Node `setCookie`/`deleteCookies`、PHP `setCookie`/
+  `deleteCookies`、Go `SetCookie`/`DeleteCookies`、C# `SetCookie`/`DeleteCookies`、
+  C++ `setCookie`/`deleteCookies`、Java `setCookie`/`deleteCookies`、
+  Dart `setCookie`/`deleteCookies`。
+- 验证：Rust abi 99、shapes 13 全绿；Python 29/1 skip、Ruby 48/48、Node 22/0、
+  PHP 42/42、Go 全部（含新 `TestCookieWriteForms`）、C# 50/50、C++ 46/46、
+  Java 22 JUnit（1 skip）、Dart 40/40；clippy/fmt 干净；门禁 ABI 5/33、
+  `gen_signatures.py` 33、`render_api_reference.py` 33、structure 39 模块、
+  skill 的 `verify_abi.py` 把两个新导出计入 ABI 5 并实测全过、镜像 30 文件同步。
+
+## 2026-12-04 第五轮：逐请求 HTTP/1.0 打通（修了 vendored wreq 的一个真 bug）
+
+审查报告 §4.7 的最后一个缺口 `http_version:"1.0"` 补上，过程中发现根因不在 ABI：
+
+- **wreq 的 `RequestBuilder::set_version` 只改了 config**，没有改底层 `http::Request`
+  的 version。HTTP/1 编码器从 `http::Request.version` 写请求行，所以逐请求 1.0
+  一直被悄悄写成 `HTTP/1.1`；`try_send_request` 里「连接是 HTTP/1、请求却要
+  HTTP/2」的检查也因此从未触发过。修了两处：`set_version` 同时写入 http 请求，
+  `From<Request> for http::Request` 再把 config 里的 version 复制过去（两条
+  构造路径都覆盖）。
+- ABI：逐请求 `http_version:"1.0"` 接受；句柄级仍拒绝（句柄围绕自己的 client
+  重建，只有逐请求的 version 能被 transport 读到），错误信息写明原因；错误信息
+  的合法值列表加上 1.0。`rci.h` 与 Rust 文档、`docs/native-api.md` 重生成。
+- 测试：`http_version_1_0_reaches_the_wire` 起一个只回一行请求行的服务端，
+  断言请求行以 ` HTTP/1.0` 结尾；实测 Python 绑定在 `http_version="1.0"` 下
+  线上请求行就是 `GET / HTTP/1.0`，`"1.1"` 仍是 `HTTP/1.1`。
+- 验证：ffi abi 100 项全绿、workspace 与 clippy `-D warnings` / `fmt --check`
+  干净、门禁 ABI 5/33、`render_api_reference.py` 33、`gen_signatures.py` 33、
+  structure 39 模块、baseline/extensions/escape-hatches 0 问题、镜像同步。
+
+## 2026-12-04 第六轮：WebSocket 收发面补齐（ABI 5 追加 2 个函数，共 35）
+
+审查报告 §4.5 的核心缺口——收不到 close code/reason、发不了 ping/pong——
+
+- `rci_websocket_send_kind(handle, payload, len, {"kind":"text|binary|ping|pong"})`：
+  任意帧类型，ping/pong 不再只能绕原始 socket。
+- `rci_websocket_recv` 的 close 帧带回 `{"close":{"code":4000,"reason":"bye"}}`
+  （curl_cffi 的 `close_code`/`close_reason`）；无帧的流结束保持原形。
+- `rci_websocket_close_with(handle, code, reason)`：任意 RFC 6455 code，
+  `0` 表示 1000，NULL reason 表示无文本；旧 `rci_websocket_close` 变成它的
+  1000/NULL 退化（签名不变）。
+- 冻结到 ABI 5 / **35** 函数；`abi-shapes.json`、guard、时间线、
+  `docs/native-api.md` 全部重生成。
+- 九个绑定都包了：Python 新增 `Client.ws_connect()` 与 `WebSocket` 类
+  （`send_str`/`send_binary`/`send_json`/`ping`/`pong`/`recv_str`/`recv_json`/
+  `close(code, reason)`/`close_code`/`close_reason`，这正是审查指出的「Python
+  绑定甚至没有 `ws_connect`」）；Ruby `ws_connect` + `RciWebSocket`；Node
+  `wsConnect` + `WebSocket`；Dart `wsConnect` + `RciWebSocket`；Go
+  `WSConnect` + `WebSocket`（`Receive`/`CloseCode`/`CloseReason`）；C#/PHP/C++
+  /Java 补了 ABI 声明（各自的门面按需调用）。
+- 测试：Rust `a_websocket_close_frame_carries_its_code_and_reason`、
+  `a_websocket_frame_kind_sends_ping_and_pong`（本地 WebSocket 服务端回了
+  close(4000,"bye")）；Python `test_ws_connect_echoes_pings_and_reports_the_close_code`
+  （`testserver.py` 增加 RFC 6455 echo 与 `/close-after-echo`）；Ruby 4 项、
+  Node 1 项、Go 1 项；Dart 的 40 项里覆盖了 lookup 对齐。
+- 验证：Rust ffi abi 102 项、workspace 全绿；Python 30/1 skip、Ruby 52/52、
+  Node 23/0、PHP 42/42、Go 全绿、C# 50/50、Dart 40/40、Java 22/1 skip；
+  clippy/fmt 干净；门禁 ABI 5/35、`gen_signatures.py` 35、`render_api_reference.py` 35、
+  skill `verify_abi.py` 计入两个新导出、镜像 30 文件同步。
+- 仍未覆盖：连接级 `cookies`/`auth`/`proxy`/`timeout`/`impersonate`/`extra_fp`
+  （`open` 只收 headers）、`on_*` 回调与 `run_forever`、`AsyncWebSocket`、
+  `recv_fragment`——这些是封装层/回调模型的工作。
+
+## 2026-12-04 第七轮：Python 的 Job/AsyncClient 与 WebSocket 封装
+
+- Python 绑定补了 `Client.start()` → `Job`（`poll`/`wait`/`free`，上下文管理器），
+  以及 `AsyncClient`：`await client.get/post/request` 用
+  `asyncio.get_running_loop().run_in_executor` 驱动 `rci_request_poll`，事件循环
+  不被阻塞；`cookies`/`set_cookie`/`delete_cookies` 透传同步 `Client`。
+- `Client.ws_connect()` 返回 `WebSocket`，带 `send_str`/`send_binary`/`send_json`/
+  `ping`/`pong`/`recv_str`/`recv_json`/`close(code, reason)` 与
+  `close_code`/`close_reason`；`testserver.py` 增加 RFC 6455 echo 与
+  `/close-after-echo`（服务端回 close(4000,"bye")），测试用 `upload_server` fixture。
+- 测试：Python 32 passed / 1 skip（新增 background job、AsyncClient、WebSocket 三项）。
+  其余八个绑定上一轮已补，本轮一并复跑：Ruby 52/52、Node 23/0、PHP 42/42、
+  C++ 46/46、C# 50/50、Go 全绿、Java 22 JUnit（1 skip）、Dart 40/40。
+- 文档：`bindings/ffi/README.md` 与中英 README 的逐绑定测试计数、`docs/embedding.md`
+  的 Python 32 / Java 22 / Dart 40，审查报告 §4.10 记明 `AsyncClient` 已落地、
+  `AsyncWebSocket` 仍缺。
+- 门禁：ABI 5/35、`render_api_reference.py` 35、镜像 30 文件同步。
+
+## 2026-12-04 第八轮：HTTP/3 重定向跟随
+
+- 逐请求 `http3` 对象新增两个键（审查报告 §4.4 的最后一个「仍未覆盖」）：
+  `"follow_redirects":true` 跟随 3xx 的 `Location`，每一跳是一次新的 QUIC 交换，
+  受句柄的重定向上限约束，303 改 GET 并丢 body；`"redirect_on_3xx":true` 额外
+  跟随任意状态上的 `Location`（curl_cffi 的包裹式重定向约定）。两者都不设时仍是
+  「一次交换」，与既有行为一致。
+- 响应回填 `history`（每跳 `{status,url}`）、`redirect_count`、`redirect_url`
+  （首个 Location），不再是恒 `[]`/`0`/null。相对 `Location` 用
+  `url::Url::join` 解析（复用 `redirect_url_of`）。
+- `rci.h` 的 `http3` 文档、`docs/native-api.md`（重生成）都写了；`Rci.h` 的
+  「`allow_redirects` does not apply」一句改为重定向键的说明。
+- 验证：ffi abi 102 项全绿、workspace + clippy `-D warnings` + `fmt --check` 干净、
+  门禁 ABI 5/35、`render_api_reference.py` 35。
+- 备注：H3 的端到端重定向没有专门测试——in-process 的 QUIC 测试服务端只回 200，
+  构造一个回 3xx 的 QUIC 服务端需要改测试基础设施；重定向的解析路径
+  （`redirect_url_of`）已有既有测试覆盖。
+
+## 2026-12-04 第九轮：AsyncWebSocket
+
+- Python 绑定新增 `AsyncWebSocket`：`await client.ws_connect(url)` async 打开，
+  `send`/`send_str`/`send_binary`/`send_json`/`ping`/`pong`/`recv`/`recv_str`/
+  `recv_json`/`close` 都在 executor 里调同步 ABI，事件循环不阻塞；
+  `close_code`/`close_reason` 透传。测试 `test_async_websocket_echoes` 实测。
+- 至此 curl_cffi 的 `AsyncSession` + `AsyncWebSocket` 在 Python 上都有对应物
+  （审查报告 §4.10 的「仍未对齐」整段关闭）。Python 套件 33 passed / 1 skip。
+- 文档计数：Python 33 项同步到 README、`bindings/ffi/README.md`、`docs/embedding.md`
+  与中文 README；skill 的 Python 资产同步，镜像 30 文件一致。
+
+## 2026-12-04 第十轮：WebSocket 连接级参数（ABI 5 追加 1 个函数，共 36）
+
+审查报告 §4.5 剩下的「open 只收 headers」补上：
+
+- 新函数 `rci_websocket_open_with_options(handle, url, headers_json, options_json)`：
+  接受 `cookies`、`auth`、`bearer`、`params`（拼进握手 URL 的查询）、
+  `timeout_ms`（握手超时）、`interface`、`proxy`/`proxy_auth`、`protocols`、
+  `max_message_size`、`max_frame_size`、三个缓冲尺寸、`accept_unmasked_frames`；
+  未知键拒绝。`rci_websocket_open` 变成它的 `{}` 退化，签名不变。
+- 冻结到 ABI 5 / **36** 函数；guard、时间线、`docs/native-api.md` 重生成。
+- 绑定：Python `Client.ws_connect(url, headers=None, **options)` 全部透传
+  （`test_ws_connect_takes_connection_level_options`）；Node `wsConnect(url,
+  headers, options)`；Ruby `ws_connect(url, headers, options)`；Go
+  `WSConnectWithOptions`；Dart `wsConnect(url, options:)`；PHP/C#/C++/Java 补声明。
+- Rust 测试 `websocket_open_with_options_takes_a_handshake_query_and_cookies`
+  （params/cookies/auth/timeout 全走通，未知键报 invalid websocket options）。
+- 验证：ffi abi 103 项、shapes 13、workspace + clippy `-D warnings` + `fmt --check`
+  干净；Python 34/1 skip、Ruby 52/52、Node 23/0、PHP 42/42、C# 50/50、Go 全绿、
+  Dart 40/40、Java 22/1 skip；门禁 ABI 5/36、`gen_signatures.py` 36、
+  `render_api_reference.py` 36；skill 的 `verify_abi.py` 计入新导出并实测全过，
+  镜像 30 文件同步。
+- 仍未覆盖：`on_*` 回调、`run_forever`、`recv_fragment`、逐连接 `impersonate`/
+  `extra_fp`（握手走句柄预设，逐请求 TLS 覆盖用不到握手上）。
+
+## 2026-12-04 第十一轮：`tor` 别名与 CA bundle 环境变量（审查 §4.13 两项）
+
+- `Profile::find` 认得 `tor`：解析到 `tor145`，`profile_info("tor")` 的 `name` 仍是
+  `tor`、`wire` 是 `tor145`，与 curl_cffi 的同名选择一致（之前报 unknown profile）。
+  Rust 测试 `a_tor_alias_resolves_like_curl_cffi`。
+- Python `Client` 在调用方没给 `ca_pem`、且 `REQUESTS_CA_BUNDLE` 或
+  `CURL_CA_BUNDLE` 指向可读文件时读入其内容作为 `ca_pem`（curl_cffi
+  `Session(verify=True)` 的行为）；测试用一份格式合法但内容无效的 PEM 验证这条
+  路径确实被读取（库报 `ca_pem: ... DECODE_ERROR`）。
+- 验证：覆试 lib 与 ffi 全套（abi 104 项、workspace 全绿）、Python 35 passed/1 skip；
+  文档计数同步（Python 35 项、ABI 5/36 处的 27 已扫净），skill 资产与镜像同步。
+
+## 2026-12-04 第十二轮：Python 的 curl_cffi 便利面收敛（审查 §4.12）
+
+- `Client(..., raise_for_status=True)`：对 `request`/`request_options`/
+  `request_upload` 的响应自动 `raise_for_status`（`_response` 统一入口）。
+- `Response.json(path=...)`：`$.a.b`、`a[0]`、`["key"]` 子集；
+  `is_redirect`（3xx 且带 `Location`）；`history`、`redirect_url`（跟随过用 ABI
+  的 `redirect_url`，未跟随的 3xx 解析自身 `Location`）；`cookies()` 返回带属性的
+  `ResponseCookie`；`markdown()`（text 原样、HTML 去标签，无第三方依赖）。
+- `Client` 的 `head`/`put`/`delete`/`patch`/`options_http` 便捷动词
+  （`options()` 仍是句柄选项内省）。
+- 审查报告 §4.12 表格逐行改为 ✅/⚠️ 的实际状态；测试 38 passed/1 skip
+  （新增 raise_for_status、json path/redirect、cookie 属性、HTTP 动词各一组）。
+  文档计数（Python 38 项）与 skill 资产、镜像同步。
+
+## 2026-12-04 第十三轮：收口与证据
+
+- 审查报告 §7 的测试基线刷新为当天的真实数字：`tests/abi.rs` 104、shapes 13、
+  http3_fallback 2、doc-tests 3，并列出九绑定的验收结果（Python 38/1 skip、
+  Ruby 52、Node 23、PHP 42、C# 50、Go 全绿、C++ 46、Java 22/1 skip、Dart 40）。
+  §7.5 的 `tor` 探针注明已补别名；§6 建议表的 P1 行只剩 WebSocket `on_*` 回调
+  与 H3 流式下载两项未做，P2 剩「自定义缓存后端接口」「真流式 iter_content」
+  「`allow_redirects` 枚举」等绑定层便利项。
+- 覆跑：`cargo test -p rust-curl-impersonate-ffi --test abi` 104 项、workspace、
+  clippy `-D warnings`、`fmt --check` 全干净；ABI 5/36、`render_api_reference.py`
+  36、`gen_signatures.py` 36、structure 39 模块、provenance/extensions/baseline/
+  escape-hatches 0 问题、`check_agent_entry.py` 镜像 30 文件一致。
+
+## 2026-12-04 第十四轮：`allow_redirects` 的 CurlFollow 名与 `max_redirects=-1`
+
+- `allow_redirects` 接受 curl_cffi 的枚举名：`"all"` 与 `"obeycode"` 等同 `true`
+  （follower 总是按状态改方法，303→GET，这正是 OBEYCODE 的语义）；`"firstonly"`
+  显式拒绝（follower 不能只在首跳重置方法，静默当 ALL 会误导）；错误信息列出全部
+  合法值。
+- `max_redirects: -1` 解析为无限（`usize::MAX`），句柄级与逐请求都支持
+  （自定义 `deserialize_with` 的 `redirect_limit`，不再被 `usize` 拒绝）。
+- `rci.h` 的 `allow_redirects`/`max_redirects` 文档、`docs/native-api.md` 重生成；
+  测试 `allow_redirects_names_and_unlimited_redirects_are_accepted`（all/obeycode+
+  -1 跟随到 200，firstonly 报错）。审查 §4.12 两行改 ✅/⚠️。
+- 验证：ffi abi 105 项、clippy/fmt 干净、ABI 5/36、`render_api_reference.py` 36、
+  镜像同步。
+
+## 2026-12-04 第十五轮：`quote`、callable `default_encoding` 与其余便利项
+
+- `quote` 逐请求键：`false` 时 `params` 原样拼接（调用方已编码），默认编码；
+  Rust 测试 `quote_false_joins_params_verbatim`。`rci.h`/`docs/native-api.md` 已写。
+- Python `default_encoding` 接受 callable：字符串走 ABI；callable 在绑定侧对
+  非文本 body 应用（`test_a_callable_default_encoding_decodes_a_binary_body`）。
+- 审查 §4.12 表格：`quote`、`default_encoding` callable、`head/put/delete/patch`、
+  `raise_for_status` session 级、`is_redirect`、`json(path)`、cookie 属性、
+  `markdown()` 均 ✅；`Session.headers` 可变仍 ⚠️（headers 在句柄构建时固定）。
+- 验证：ffi abi 106 项、workspace + clippy + fmt 干净、ABI 5/36、
+  `render_api_reference.py` 36；Python 39/1 skip；文档计数与镜像同步。
+
+## 2026-12-04 第十六轮：真流式响应（Python `Client.stream`）
+
+- Python 绑定新增 `Client.stream(method, url, headers, body)`：驱动 ABI 3 的
+  `rci_request_stream`（head 回调 + 64 KiB chunk 回调），返回 `StreamResponse`，
+  `chunks` 是**网络读到**的片段（不是整包后切片），`iter_content(0)` 直接产出这些
+  chunk；`body_is_text` 按 UTF-8 判定；`AsyncClient.stream` 在 executor 里跑。
+  测试 `test_stream_delivers_the_head_and_network_chunks`（文本 + 二进制各一）与
+  `test_async_client_streams`。至此审查 §4.12 的 `stream()`/`iter_content` 两行
+  改为 ✅/⚠️ 的实际状态。
+- 验证：Python 41 passed / 1 skip；文档计数（Python 41 项）与 skill 资产、镜像
+  30 文件同步；workspace/clippy/fmt/ABI 5/36 门禁复跑全过。
+
+## 2026-12-04 HTTP/2 wire fingerprint: window up 65535, Chrome pseudo order
+
+在与 requests-python 的对拍中发现两处真实线上的 HTTP/2 指纹偏差（tls.peet.ws 回显）：
+
+1. **WINDOW_UPDATE 少 65535。** profile 记录的是捕获里的绝对值（Chrome 为
+   `15663105`），但 wreq-proto 把它交给 h2 crate 的
+   `initial_connection_window_size`，那是*目标值*，h2 发出的是
+   `target - 65535`，所以线上一直是 `15597570`。`conn/http2.rs` 现在传
+   `initial_conn_window_size + 65535`，线上值回到捕获值。
+2. **Chrome 系预设缺 `headers_pseudo_order`。** 48 个预设里有 22 个（全部
+   Chrome/Android 变体）没有伪头顺序，于是走 wreq 默认 `m,s,a,p`，而 Chrome
+   发的是 `m,a,s,p`——一个可被指纹识别出的稳定偏差。`generated.rs` 补了 20 个
+   （另 2 个没有 h2 builder 块）。`tools/gen_profiles.py` 的上游
+   `patches/curl.patch` 不在树里，无法重生成，故直接补在生成物上并在文件内说明。
+
+修复后与 curl_cffi 0.15 对比（chrome146/chrome136/chrome150）：
+- `akamai_fingerprint` **逐字相同**，`akamai_fingerprint_hash` 相同
+- JA4 相同；JA3 因 `permute_extensions(true)` 每次随机置换而不同（真实 Chrome
+  也置换，curl_cffi 不置换），属设计差异而非缺陷

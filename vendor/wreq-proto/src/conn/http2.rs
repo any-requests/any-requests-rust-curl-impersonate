@@ -248,7 +248,13 @@ where
         let mut builder = http2::client::Builder::default();
         builder
             .initial_max_send_streams(self.opts.initial_max_send_streams)
-            .initial_connection_window_size(self.opts.initial_conn_window_size)
+            // `initial_connection_window_size` here is a *target*, and the
+            // http2 crate emits `WINDOW_UPDATE = target - 65535`, so the
+            // value a browser capture records (curl's direct `15663105`) came
+            // out 65535 short. Add the connection default back so the wire
+            // value is the captured one.
+            .initial_connection_window_size(
+                self.opts.initial_conn_window_size.saturating_add(65535))
             .max_send_buffer_size(self.opts.max_send_buffer_size);
         // The captured SETTINGS order is the whole list of parameters the
         // client sends. Setting `initial_window_size` unconditionally put a

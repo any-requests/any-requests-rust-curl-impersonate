@@ -170,6 +170,9 @@ fn profile_chrome100() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -254,6 +257,9 @@ fn profile_chrome101() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -338,6 +344,9 @@ fn profile_chrome104() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -423,6 +432,9 @@ fn profile_chrome107() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -509,6 +521,9 @@ fn profile_chrome110() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -595,6 +610,9 @@ fn profile_chrome116() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -680,6 +698,9 @@ fn profile_chrome119() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -764,6 +785,9 @@ fn profile_chrome120() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -848,6 +872,9 @@ fn profile_chrome123() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -933,6 +960,9 @@ fn profile_chrome124() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -1020,6 +1050,9 @@ fn profile_chrome131() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -1107,6 +1140,9 @@ fn profile_chrome131_android() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -1196,6 +1232,9 @@ fn profile_chrome133a() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -1285,6 +1324,9 @@ fn profile_chrome136() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -1374,6 +1416,9 @@ fn profile_chrome142() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -1464,6 +1509,9 @@ fn profile_chrome145() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -1554,6 +1602,9 @@ fn profile_chrome146() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -1644,6 +1695,9 @@ fn profile_chrome150() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -2120,6 +2174,9 @@ fn profile_chrome99() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -2204,6 +2261,9 @@ fn profile_chrome99_android() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
