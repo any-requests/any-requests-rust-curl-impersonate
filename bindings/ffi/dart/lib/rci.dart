@@ -754,22 +754,22 @@ class RciLibrary {
   late final Pointer<Utf8> Function(Pointer) _websocketRun =
       dynamicLibrary.lookupFunction<Pointer<Utf8> Function(Pointer), Pointer<Utf8> Function(Pointer)>(
           'rci_websocket_run');
-  late final Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>, Uint16, Pointer<Utf8>, Pointer<Utf8>) _tlsConnect =
+  late final Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>, int, Pointer<Utf8>, Pointer<Utf8>) _tlsConnect =
       dynamicLibrary.lookupFunction<
           Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>, Uint16, Pointer<Utf8>, Pointer<Utf8>),
           Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>, int, Pointer<Utf8>, Pointer<Utf8>)>(
           'rci_tls_connect');
-  late final Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>, Uint16, Pointer<Utf8>,
+  late final Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>, int, Pointer<Utf8>,
       Pointer<Utf8>, Pointer<Utf8>) _tlsConnectWithCa =
       dynamicLibrary.lookupFunction<
           Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>, Uint16, Pointer<Utf8>,
               Pointer<Utf8>, Pointer<Utf8>),
           Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>, int, Pointer<Utf8>,
               Pointer<Utf8>, Pointer<Utf8>)>('rci_tls_connect_with_ca');
-  late final Int64 Function(Pointer, Pointer<Uint8>, Size) _tlsRead =
+  late final int Function(Pointer, Pointer<Uint8>, int) _tlsRead =
       dynamicLibrary.lookupFunction<Int64 Function(Pointer, Pointer<Uint8>, Size),
           int Function(Pointer, Pointer<Uint8>, int)>('rci_tls_read');
-  late final Int64 Function(Pointer, Pointer<Uint8>, Size) _tlsWrite =
+  late final int Function(Pointer, Pointer<Uint8>, int) _tlsWrite =
       dynamicLibrary.lookupFunction<Int64 Function(Pointer, Pointer<Uint8>, Size),
           int Function(Pointer, Pointer<Uint8>, int)>('rci_tls_write');
   late final void Function(Pointer) _tlsShutdown =

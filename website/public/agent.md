@@ -26,7 +26,7 @@ fact you need is behind one of the links below.
   parameters taken from actual captures.
 - Every other language reaches it through **one C ABI**: `rci.h` plus a shared
   library (`.so` / `.dylib` / `.dll`) or a static one (`.a` / `.lib`).
-  **ABI version 5, 39 exported functions.** One of them — `rci_request_start` /
+  **ABI version 10, 51 exported functions.** One of them — `rci_request_start` /
   `rci_request_poll` / `rci_request_job_free` — runs a request off the calling
   thread; `rci_request_upload` streams the body from a callback. The rest block.
 - `char *` results are owned by the library (`rci_string_free`); a handle is owned
@@ -86,7 +86,7 @@ network that blocks raw.githubusercontent.com or github.com still works.
 | The plugin manifest | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/.claude-plugin/plugin.json` |
 | The procedure (5 steps, decisions, hard rules) | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/SKILL.md` |
 | The native API reference: every function, prototype, ownership, options, JSON keys | `https://any-requests.github.io/any-requests-rust-curl-impersonate/docs/native-api.md` |
-| The C ABI contract: 47 functions, JSON shapes, ownership | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/references/api.md` |
+| The C ABI contract: 51 functions, JSON shapes, ownership | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/references/api.md` |
 | Symptom → cause | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/references/troubleshooting.md` |
 | Per-language notes (python, java, go, node, php, csharp, swift, android, c, rust) | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/references/languages/<language>.md` |
 | Authoritative C header | `https://any-requests.github.io/any-requests-rust-curl-impersonate/rci.h` |
