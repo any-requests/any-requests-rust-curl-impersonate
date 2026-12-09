@@ -29,7 +29,10 @@
    "cached": "boolean",
    "infos": "object",
    "debug": "array",
-   "history": "array"
+   "history": "array",
+   "cookies": "array",
+   "decoded_text": "string",
+   "body_base64": "string"
   },
   "rci_http3_get": {
    "status": "number",
@@ -37,19 +40,25 @@
    "body": "string",
    "body_is_text": "boolean",
    "ok": "boolean",
-   "reason": "string"
+   "reason": "string",
+   "cookies": "array",
+   "decoded_text": "string",
+   "body_base64": "string"
   },
   "rci_client_activity": {
    "cookies": "array",
    "redirects": "array"
   },
   "rci_request_stream": {
-   "aborted": "boolean"
+   "aborted": "boolean",
+   "cookies": "array"
   },
   "rci_websocket_recv": {
    "kind": "string",
    "body": "string",
-   "body_is_text": "boolean"
+   "body_is_text": "boolean",
+   "decoded_text": "string",
+   "body_base64": "string"
   },
   "rci_request_with_options": {
    "status": "number",
@@ -78,7 +87,10 @@
    "encoding": "string",
    "cached": "boolean",
    "infos": "object",
-   "debug": "array"
+   "debug": "array",
+   "cookies": "array",
+   "decoded_text": "string",
+   "body_base64": "string"
   },
   "rci_client_cookies": {
    "cookies": "array"
@@ -113,7 +125,10 @@
    "encoding": "string",
    "cached": "boolean",
    "infos": "object",
-   "debug": "array"
+   "debug": "array",
+   "cookies": "array",
+   "decoded_text": "string",
+   "body_base64": "string"
   },
   "rci_request_upload": {
    "status": "number",
@@ -142,10 +157,28 @@
    "encoding": "string",
    "cached": "boolean",
    "infos": "object",
-   "debug": "array"
+   "debug": "array",
+   "cookies": "array",
+   "decoded_text": "string",
+   "body_base64": "string"
+  },
+  "rci_client_set_cookie": {},
+  "rci_client_delete_cookies": {
+   "removed": "number"
+  },
+  "rci_request_stream_with_options": {
+   "aborted": "boolean",
+   "cookies": "array"
+  },
+  "rci_cookie_header": {
+   "headers": "array"
+  },
+  "rci_form_boundary": {
+   "boundary": "string"
   }
  },
  "error": {
-  "error": "string"
+  "error": "string",
+  "kind": "string"
  }
 }

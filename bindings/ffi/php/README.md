@@ -1,6 +1,6 @@
 # PHP binding
 
-A PHP 7.4+ binding for the rust-curl-impersonate C ABI (ABI v2), using the FFI
+A PHP 7.4+ binding for the rust-curl-impersonate C ABI (ABI v6), using the FFI
 extension (`php -m | grep ffi`).
 
 ```php
@@ -15,7 +15,7 @@ $client->close();
 ## What it adds over the raw ABI
 
 - **Declarations**: PHP's `FFI::cdef` cannot read `rci.h` (comments, `#include`),
-  so the 17 prototypes are written once inside `rci.php`. `tests.php` compares
+  so the 27 prototypes are written once inside `rci.php`. `tests.php` compares
   those names against `rci.h`, which is the gate that keeps the copy honest.
 - **Ownership**: `Rci::text()` frees every library string; `rci_last_error` is
   read (never freed) in one place.

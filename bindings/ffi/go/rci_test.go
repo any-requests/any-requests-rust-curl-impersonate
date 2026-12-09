@@ -1,10 +1,30 @@
 package rci
 
 import (
+	"bytes"
+	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 )
+
+var rciPrototype = regexp.MustCompile(`rci_[a-z0-9_]+`)
+
+// regexpAll keeps only the names a `(` follows: Go's regexp (RE2) has no
+// lookahead, so the match is widened and filtered here.
+func regexpAll(text []byte) []string {
+	matches := rciPrototype.FindAllStringIndex(string(text), -1)
+	var names []string
+	for _, span := range matches {
+		if span[1] < len(text) && text[span[1]] == '(' {
+			names = append(names, string(text[span[0]:span[1]]))
+		}
+	}
+	return names
+}
+
+func bytesContains(haystack []byte, needle string) bool { return bytes.Contains(haystack, []byte(needle)) }
 
 // base is the offline test server. tests/README explains how to start it; CI
 // starts it at 8765.
@@ -16,8 +36,146 @@ func base() string {
 }
 
 func TestVersion(t *testing.T) {
-	if Version() < 2 {
-		t.Fatalf("ABI %d, this binding needs >= 2", Version())
+	if Version() < 5 {
+		t.Fatalf("ABI %d, this binding needs >= 5", Version())
+	}
+}
+
+
+func TestCookieWriteForms(t *testing.T) {
+	client, err := NewClient("chrome150", nil)
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	defer client.Close()
+	if err := client.SetCookie(StoredCookie{Name: "sid", Value: "manual", Path: "/"}); err != nil {
+		t.Fatalf("set cookie: %v", err)
+	}
+	jar, err := client.Cookies()
+	if err != nil {
+		t.Fatalf("cookies: %v", err)
+	}
+	found := false
+	for _, row := range jar {
+		if row.Name == "sid" && row.Value == "manual" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the manual cookie is not in the jar: %+v", jar)
+	}
+	removed, err := client.DeleteCookies("sid", "", "")
+	if err != nil || removed != 1 {
+		t.Fatalf("delete by name: removed=%d err=%v", removed, err)
+	}
+	if err := client.SetCookie(StoredCookie{Name: "a", Value: "1", Path: "/"}); err != nil {
+		t.Fatalf("set a: %v", err)
+	}
+	if err := client.SetCookie(StoredCookie{Name: "b", Value: "2", Path: "/"}); err != nil {
+		t.Fatalf("set b: %v", err)
+	}
+	removed, err = client.DeleteCookies("", "", "")
+	if err != nil || removed != 2 {
+		t.Fatalf("delete all: removed=%d err=%v", removed, err)
+	}
+}
+
+func TestWebSocketEchoAndServerClose(t *testing.T) {
+	client, err := NewClient("chrome150", nil)
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	defer client.Close()
+	ws, err := client.WSConnect("ws://127.0.0.1:8765/echo", nil)
+	if err != nil {
+		t.Fatalf("ws connect: %v", err)
+	}
+	if err := ws.SendText("hello"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	frame, err := ws.Receive()
+	if err != nil || frame.Kind != "text" || string(frame.Payload) != "hello" {
+		t.Fatalf("echo: %+v %v", frame, err)
+	}
+	if err := ws.Ping(nil); err != nil {
+		t.Fatalf("ping: %v", err)
+	}
+	if frame, _ = ws.Receive(); frame.Kind != "pong" {
+		t.Fatalf("want pong, got %q", frame.Kind)
+	}
+	closing, err := client.WSConnect("ws://127.0.0.1:8765/close-after-echo", nil)
+	if err != nil {
+		t.Fatalf("ws connect 2: %v", err)
+	}
+	_ = closing.SendText("bye")
+	if frame, _ = closing.Receive(); frame.Kind != "text" {
+		t.Fatalf("want text, got %q", frame.Kind)
+	}
+	if frame, _ = closing.Receive(); frame.Kind != "close" {
+		t.Fatalf("want close, got %q", frame.Kind)
+	}
+	if closing.CloseCode() != 4000 || closing.CloseReason() != "bye" {
+		t.Fatalf("close code/reason: %d %q", closing.CloseCode(), closing.CloseReason())
+	}
+}
+
+func TestStreamingUpload(t *testing.T) {
+	client, err := NewClient("chrome150", nil)
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	defer client.Close()
+	pieces := [][]byte{[]byte("hello "), {}, []byte("streamed "), []byte("body")}
+	reply, err := client.RequestUpload("POST", base()+"/echo", pieces, nil)
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	var echoed struct {
+		Body    string            `json:"body"`
+		Headers map[string]string `json:"headers"`
+	}
+	if err := jsonUnmarshal(reply.Body, &echoed); err != nil {
+		t.Fatalf("echo is not JSON: %v (%s)", err, reply.Body)
+	}
+	if echoed.Body != "hello streamed body" {
+		t.Fatalf("body: want %q, got %q", "hello streamed body", echoed.Body)
+	}
+	if echoed.Headers["transfer-encoding"] != "chunked" {
+		t.Fatalf("want chunked, got %q", echoed.Headers["transfer-encoding"])
+	}
+}
+
+func TestStreamingUploadReportsASourceError(t *testing.T) {
+	client, err := NewClient("chrome150", nil)
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	defer client.Close()
+	_, err = client.RequestUploadFrom("POST", base()+"/echo", &failingSource{err: fmt.Errorf("the source broke")}, nil)
+	if err == nil || !strings.Contains(err.Error(), "the source broke") {
+		t.Fatalf("want the source's own error, got %v", err)
+	}
+}
+
+func TestBackgroundJob(t *testing.T) {
+	client, err := NewClient("chrome150", nil)
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	defer client.Close()
+	job, err := client.Start("GET", base()+"/index.html", nil)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer job.Free()
+	// Wait blocks in the library on a condition variable (ABI 10), so there is
+	// no poll/sleep loop here.
+	reply, err := job.Wait(5000)
+	if err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+	if reply.Status != 200 {
+		t.Fatalf("status: want 200, got %d", reply.Status)
 	}
 }
 
@@ -207,22 +365,78 @@ func TestPerRequestHeaders(t *testing.T) {
 
 func TestUnknownOptionIsAnError(t *testing.T) {
 	timeout := 5000
-	_, err := NewClient("chrome150", &Options{TimeoutMS: &timeout})
+	client, err := NewClient("chrome150", &Options{TimeoutMS: &timeout})
 	if err != nil {
 		t.Fatalf("a known option should be accepted: %v", err)
 	}
-	// An unknown key is not expressible through Options, which is the point:
-	// the typed struct cannot produce one. The library's own rejection is
-	// covered by the Python and Rust suites.
+	client.Close()
+	// Extra is verbatim, so a typo there reaches the library, which refuses it.
+	_, err = NewClient("chrome150", &Options{Extra: map[string]any{"timeoutms": 1000}})
+	if err == nil || !strings.Contains(err.Error(), "unknown field") {
+		t.Fatalf("an unknown key should be an error, got %v", err)
+	}
 }
 
-func TestDefaultRedirectIsNotFollowed(t *testing.T) {
+func TestNewOptionsReachTheHandle(t *testing.T) {
+	auth := [2]string{"user", "pass"}
+	ech := "AAAA"
+	ignore := true
+	client, err := NewClient("chrome150", &Options{
+		Proxies:       map[string]string{"all": "http://127.0.0.1:1"},
+		ProxyAuth:     &auth,
+		NoSystemProxy: &ignore,
+		ECHConfig:     &ech,
+	})
+	if err != nil {
+		t.Fatalf("new options: %v", err)
+	}
+	defer client.Close()
+	recorded, err := client.Options()
+	if err != nil {
+		t.Fatalf("options: %v", err)
+	}
+	proxies, _ := recorded["proxies"].(map[string]any)
+	if proxies["all"] != "http://127.0.0.1:1" {
+		t.Fatalf("proxies did not reach the handle: %v", recorded)
+	}
+	recordedAuth, _ := recorded["proxy_auth"].([]any)
+	if len(recordedAuth) != 2 || recordedAuth[0] != "user" || recordedAuth[1] != "pass" {
+		t.Fatalf("proxy_auth did not reach the handle: %v", recorded)
+	}
+	if recorded["no_system_proxy"] != true {
+		t.Fatalf("no_system_proxy did not reach the handle: %v", recorded)
+	}
+	if recorded["ech_config"] != "AAAA" {
+		t.Fatalf("ech_config did not reach the handle: %v", recorded)
+	}
+}
+
+func TestRedirectIsFollowedByDefault(t *testing.T) {
 	reply, err := OneShotGet("chrome150", base()+"/redirect")
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
+	if reply.Status != 200 {
+		t.Fatalf("a redirect should be followed to 200, got %d", reply.Status)
+	}
+	if !strings.HasSuffix(reply.URL, "/index.html") {
+		t.Fatalf("the final URL should be /index.html, got %q", reply.URL)
+	}
+}
+
+func TestFollowRedirectsFalseStopsAtTheFirstResponse(t *testing.T) {
+	off := false
+	client, err := NewClient("chrome150", &Options{FollowRedirects: &off})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	defer client.Close()
+	reply, err := client.Get(base() + "/redirect")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
 	if reply.Status != 302 {
-		t.Fatalf("a redirect should come back as 302, got %d", reply.Status)
+		t.Fatalf("follow_redirects=false should return 302, got %d", reply.Status)
 	}
 	if reply.Header("Location") == "" {
 		t.Fatal("the Location header should be present")
@@ -326,5 +540,52 @@ func TestLoadFingerprints(t *testing.T) {
 	}
 	if err := LoadFingerprints(`[{"name":"go_bad","tls":{"ciphers":"NOT_A_CIPHER"}}]`); err == nil {
 		t.Fatal("an unbuildable record must be rejected at load time")
+	}
+}
+
+// The binding's cgo extern block must declare every function rci.h declares,
+// which is the Go drift gate: cgo has no header reflection, so the twins are
+// otherwise free to diverge silently.
+func TestCgoDeclarationsMatchTheHeader(t *testing.T) {
+	header := os.Getenv("RCI_HEADER")
+	if header == "" {
+		header = "../../rci.h"
+	}
+	text, err := os.ReadFile(header)
+	if err != nil {
+		t.Skipf("no rci.h at %s", header)
+	}
+	declared := map[string]bool{}
+	for _, match := range regexpAll(text) {
+		declared[match] = true
+	}
+	binding, err := os.ReadFile("cgo.go")
+	if err != nil {
+		t.Fatalf("read cgo.go: %v", err)
+	}
+	for name := range declared {
+		if !bytesContains(binding, name) {
+			t.Fatalf("cgo.go does not declare %s from rci.h", name)
+		}
+	}
+}
+
+func TestFormBoundary(t *testing.T) {
+	boundary, err := FormBoundary("chrome150", "")
+	if err != nil {
+		t.Fatalf("form_boundary: %v", err)
+	}
+	if !strings.HasPrefix(boundary, "------WebKitFormBoundary") {
+		t.Fatalf("webkit boundary %q", boundary)
+	}
+	firefox, err := FormBoundary("firefox147", "")
+	if err != nil {
+		t.Fatalf("form_boundary: %v", err)
+	}
+	if !strings.HasPrefix(firefox, "------geckoformboundary") {
+		t.Fatalf("firefox boundary %q", firefox)
+	}
+	if _, err := FormBoundary("okhttp4_android", ""); err == nil {
+		t.Fatal("okhttp4_android has no boundary and must be an error")
 	}
 }

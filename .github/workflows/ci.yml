@@ -298,6 +298,13 @@ jobs:
         run: |
           python3 -m pip install --quiet pytest
           python3 -m pytest bindings/ffi/python/tests -q
+      # The curl_cffi-compatible facade: code written for curl_cffi runs
+      # unchanged. `test_dual_run` compares it with the real curl_cffi, so
+      # install it here and fail if the two drift.
+      - name: The curl_cffi facade
+        run: |
+          python3 -m pip install --quiet pytest curl_cffi
+          python3 -m pytest bindings/ffi/python/tests_cffi -q
       # The Java binding ships in every archive; build it and run its tests
       # against the same local server, so a broken JNA declaration is caught
       # here rather than by a downloader.
@@ -354,6 +361,9 @@ jobs:
           python3 -m pip install --quiet pytest
           RCI_LIB="$root/lib/librust_curl_impersonate_ffi.so" \
             python3 -m pytest "$root/python/tests" -q
+          # The facade inside the archive resolves rci_bindings from beside it.
+          RCI_LIB="$root/lib/librust_curl_impersonate_ffi.so" \
+            python3 -m pytest "$root/python/tests_cffi" -q
           # The library in the archive must be the one this job built, not a
           # leftover from an earlier cross build: same bytes, not same age.
           cmp "$root/lib/librust_curl_impersonate_ffi.so" \

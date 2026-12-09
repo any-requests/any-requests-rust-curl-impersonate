@@ -7,7 +7,9 @@
 //
 // Exit code 0 means every check held.
 
+#include <chrono>
 #include <cstdio>
+#include <thread>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -88,6 +90,8 @@ int main() {
         check("a binary body is not text", !binary.body_is_text);
         check("the binary body is hex", binary.body.rfind("000102fffe", 0) == 0,
               binary.body.substr(0, 20));
+        check("body_base64 decodes to the same bytes", rci::Library::decodeBase64(binary.body_base64)
+              == std::string("\x00\x01\x02\xff\xfe binary", 12), binary.body_base64);
 
         const rci::Reply echoed =
             client.requestWithHeaders("POST", base + "/echo", "[[\"x-marker\",\"cpp\"]]", "{\"a\":1}");
@@ -110,7 +114,13 @@ int main() {
 
         // -- redirect policy ---------------------------------------------------
         const rci::Reply redirect = lib.get("chrome150", base + "/redirect");
-        check("a redirect comes back as 302", redirect.status == 302, std::to_string(redirect.status));
+        check("a redirect is followed by default", redirect.status == 200, std::to_string(redirect.status));
+        check("the final URL is index.html", redirect.url.find("/index.html") != std::string::npos, redirect.url);
+        {
+            auto stopping = lib.client("chrome150", "{\"follow_redirects\":false}");
+            const rci::Reply stopped = stopping.get(base + "/redirect");
+            check("follow_redirects=false returns the 3xx", stopped.status == 302, std::to_string(stopped.status));
+        }
         expectThrows("follow_safe refuses a loopback hop", "blocked", [&]() {
             auto safe = lib.client("chrome150", "{\"follow_safe\":true}");
             safe.get(base + "/redirect");
@@ -155,6 +165,58 @@ int main() {
             moved = rci::Client();
             moved.get(base + "/index.html");
         });
+
+        // -- ABI 5: streaming upload and background jobs --------------------------
+        {
+            auto uploader = lib.client("chrome150");
+            std::vector<std::string> pieces = {"hello ", "", "streamed ", "body"};
+            auto index = std::make_shared<std::size_t>(0);
+            auto uploaded = uploader.requestUpload(
+                "POST", base + "/echo", [&pieces, index]() -> std::optional<std::string> {
+                    if (*index >= pieces.size()) return std::nullopt;
+                    return pieces[(*index)++];
+                });
+            check("a streamed upload arrives whole",
+                  uploaded.body.find("hello streamed body") != std::string::npos, uploaded.body.substr(0, 120));
+            // `body` is the server's echo as a decoded JSON string, so the
+            // header shows up inside it with plain quotes.
+            check("the server saw chunked framing",
+                  uploaded.body.find("\"transfer-encoding\": \"chunked\"") != std::string::npos,
+                  uploaded.body.substr(0, 200));
+            expectThrows("a failing producer throws its own error", "the producer broke", [&]() {
+                uploader.requestUpload("POST", base + "/echo",
+                                       []() -> std::optional<std::string> { throw rci::Error("the producer broke"); });
+            });
+            expectThrows("a second body source is refused", "cannot be combined", [&]() {
+                uploader.requestUpload("POST", base + "/echo",
+                                       []() -> std::optional<std::string> { return std::string("x"); },
+                                       "{\"json\":{\"a\":1}}");
+            });
+        }
+        {
+            auto jobbed = lib.client("chrome150");
+            auto job = jobbed.start("GET", base + "/index.html");
+            std::optional<rci::Reply> reply;
+            for (int attempt = 0; attempt < 3000 && !reply; ++attempt) {
+                reply = job.poll();
+                if (!reply) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            check("a background job returns the reply", reply.has_value() && reply->status == 200);
+        }
+
+        // -- cookie jar writes (ABI 5) ---------------------------------------------
+        {
+            auto cookied = lib.client("chrome150");
+            cookied.setCookie(R"({"name":"sid","value":"manual","domain":"","path":"/"})");
+            check("a manually set cookie is in the jar",
+                  cookied.cookies().find("\"name\":\"sid\"") != std::string::npos);
+            check("a manually set cookie is sent",
+                  cookied.get(base + "/echo").body.find("sid=manual") != std::string::npos);
+            check("deleting by name removes one", cookied.deleteCookies(R"({"name":"sid"})") == 1);
+            cookied.setCookie(R"({"name":"a","value":"1","path":"/"})");
+            cookied.setCookie(R"({"name":"b","value":"2","path":"/"})");
+            check("deleting all removes the rest", cookied.deleteCookies(R"({"all":true})") == 2);
+        }
 
         // -- runtime registration ------------------------------------------------
         lib.loadFingerprints(

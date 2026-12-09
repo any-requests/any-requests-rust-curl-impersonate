@@ -72,7 +72,7 @@ New or changed extension ids:
 | **门禁自测** | `tools/test_check_extensions.py`（CI） | 用改坏的抓包/基线/计数验证上面几道门禁确实会失败 |
 
 六道一起跑就是"每种浏览器、每个版本都有 case，每次改动全量回归"：
-242 条记录 × 每条记录的每个扩展。`REQUIRED_EXTENSIONS`（在
+243 条记录 × 每条记录的每个扩展。`REQUIRED_EXTENSIONS`（在
 `tests/extensions.rs`）额外钉住"必须能发"的 id（4832/30032/51764），即使
 `deviations` 想说"发不了"也不算数——这正是补丁掉出构建时最容易被放过的一类。
 

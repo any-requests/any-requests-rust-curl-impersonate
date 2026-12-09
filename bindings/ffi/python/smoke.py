@@ -1,4 +1,4 @@
-"""Exercise every function of the C ABI v2 with ctypes.
+"""Exercise every function of the C ABI v4 with ctypes.
 
 Run against a locally built library and a local HTTP server:
 
@@ -131,7 +131,7 @@ def expect(label, value):
 
 
 print("abi version:", lib.rci_version())
-check("abi version is 4", lib.rci_version() == 4)
+check("abi version is 10", lib.rci_version() == 10)
 
 targets = take(lib.rci_targets())
 expect("48 targets", len(targets) == 48)
@@ -245,17 +245,21 @@ lib.rci_client_options.restype = P
 full = json.dumps({
     "ja3": "771,4865-49199,0-23-65281-10-11,29-23,0",
     "akamai": "1:65536;2:0|15663105|m,a,s,p",
+    "perk": "1:9;6:3|m,a,s,p|ff00",
     "base_headers": True,
     "grease": True,
 })
 client = lib.rci_client_new_with_options(b"chrome150", full.encode())
-check("ja3/akamai plus knobs build a client", bool(client))
+check("ja3/akamai/perk plus knobs build a client", bool(client))
 recorded = take(lib.rci_client_options(client))
 check("the handle records its expanded options", recorded["options"]["ciphers"].startswith("TLS_AES_128_GCM"))
 check("the handle records the akamai expansion", recorded["options"]["http2_pseudo_order"] == "masp")
+check("the handle records the perk expansion", recorded["options"]["http3_pseudo_order"] == "masp")
 files = json.dumps({"files": [["note", "text", None]]})
 resp = take(lib.rci_request_with_options(client, b"POST", (BASE + "/echo").encode(), files.encode()))
 check("files builds a multipart body", resp.get("status") == 200)
+switched = take(lib.rci_request_with_options(client, b"GET", (BASE + "/index.html").encode(), b'{"impersonate":"firefox162"}'))
+check("a request can switch profile", switched.get("status") == 200)
 sized = take(lib.rci_request_with_options(client, b"POST", (BASE + "/echo").encode(), b'{"body":"abc"}'))
 check("the response reports upload_size", sized.get("upload_size") == 3)
 check("the response reports header_size", isinstance(sized.get("header_size"), int) and sized["header_size"] > 0)
@@ -296,6 +300,54 @@ if h3_addr:
 else:
     print("skip http3 (set RCI_H3_ADDR=ip:port to include it)")
 
+# ABI 5: streaming upload and background jobs.
+READ = ctypes.CFUNCTYPE(ctypes.c_longlong, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+lib.rci_request_upload.argtypes = [P, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, READ, ctypes.c_void_p]
+lib.rci_request_upload.restype = P
+lib.rci_request_start.argtypes = [P, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
+lib.rci_request_start.restype = P
+lib.rci_request_poll.argtypes = [P]
+lib.rci_request_poll.restype = P
+lib.rci_request_job_free.argtypes = [P]
+lib.rci_request_job_free.restype = None
+uploader = lib.rci_client_new(b"chrome150")
+check("upload client builds", bool(uploader))
+pieces = [b"hello ", b"", b"streamed ", b"body"]
+position = [0]
+
+
+def next_piece(_userdata, buffer, capacity):
+    if position[0] >= len(pieces):
+        return 0
+    piece = pieces[position[0]]
+    position[0] += 1
+    if not piece:
+        return 0  # an empty piece ends the body here; the binding skips them instead
+    ctypes.memmove(buffer, piece, len(piece))
+    return len(piece)
+
+
+read = READ(next_piece)
+uploaded = take(lib.rci_request_upload(uploader, b"POST", (BASE + "/echo").encode(), None, read, None))
+check("upload status 200", uploaded.get("status") == 200)
+check("upload reports upload_size", uploaded.get("upload_size") == 6)
+lib.rci_client_free(uploader)
+
+jobbed = lib.rci_client_new(b"chrome150")
+job = lib.rci_request_start(jobbed, b"GET", (BASE + "/index.html").encode(), None)
+check("a job starts", bool(job))
+finished = None
+for _ in range(5000):
+    finished = lib.rci_request_poll(job)
+    if finished:
+        break
+check("the job finishes", bool(finished))
+if finished:
+    reply = take(finished)
+    check("the job's reply has the body", reply.get("body") == "hello from rust-curl-impersonate")
+lib.rci_request_job_free(job)
+lib.rci_client_free(jobbed)
+
 # Provider registration.
 document = json.dumps(
     {
@@ -322,4 +374,4 @@ if failures:
     for label in failures:
         print(" -", label)
     sys.exit(1)
-print("\nall C ABI v4 checks passed")
+print("\nall C ABI v10 checks passed")

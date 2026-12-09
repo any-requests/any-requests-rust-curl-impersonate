@@ -1,4 +1,4 @@
-// A Dart binding for the rust-curl-impersonate C ABI (ABI v2), with dart:ffi
+// A Dart binding for the rust-curl-impersonate C ABI (ABI v10), with dart:ffi
 // from the SDK — no package dependency.
 //
 //   import 'rci.dart';
@@ -58,6 +58,16 @@ typedef _RequestWithNative = Pointer<Utf8> Function(
 typedef _RequestWithDart = Pointer<Utf8> Function(
     Pointer, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
 
+typedef _StreamNative = Pointer<Utf8> Function(Pointer, Pointer<Utf8>,
+    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer, Pointer, Pointer);
+typedef _StreamDart = Pointer<Utf8> Function(Pointer, Pointer<Utf8>,
+    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer, Pointer, Pointer);
+
+typedef _StreamOptionsNative = Pointer<Utf8> Function(Pointer, Pointer<Utf8>,
+    Pointer<Utf8>, Pointer<Utf8>, Pointer, Pointer, Pointer);
+typedef _StreamOptionsDart = Pointer<Utf8> Function(Pointer, Pointer<Utf8>,
+    Pointer<Utf8>, Pointer<Utf8>, Pointer, Pointer, Pointer);
+
 typedef _FourNative = Pointer<Utf8> Function(
     Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
 typedef _FourDart = Pointer<Utf8> Function(
@@ -65,6 +75,23 @@ typedef _FourDart = Pointer<Utf8> Function(
 
 typedef _FreeStringNative = Void Function(Pointer);
 typedef _FreeStringDart = void Function(Pointer);
+
+// rci_request_upload's body source: byte count (0 ends, negative fails).
+// The exceptional return has to be a compile-time constant, so it is named.
+const int _readFailure = -1;
+typedef _ReadNative = Int64 Function(Pointer, Pointer<Uint8>, Size);
+typedef _UploadNative = Pointer<Utf8> Function(
+    Pointer, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer, Pointer);
+typedef _UploadDart = Pointer<Utf8> Function(
+    Pointer, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer, Pointer);
+
+typedef _PollNative = Pointer<Utf8> Function(Pointer);
+typedef _PollDart = Pointer<Utf8> Function(Pointer);
+typedef _WaitNative = Pointer<Utf8> Function(Pointer, Uint64);
+typedef _WaitDart = Pointer<Utf8> Function(Pointer, int);
+
+typedef _FreeJobNative = Void Function(Pointer);
+typedef _FreeJobDart = void Function(Pointer);
 
 /// A failure reported by the library: a NULL handle or an {"error": ...} reply.
 class RciException implements Exception {
@@ -82,6 +109,8 @@ class Reply {
         url = json['url'] as String? ?? '',
         body = json['body'] as String? ?? '',
         bodyIsText = json['body_is_text'] as bool? ?? true,
+        decodedText = json['decoded_text'] as String? ?? '',
+        bodyBase64 = json['body_base64'] as String? ?? '',
         headers = ((json['headers'] as List?) ?? const [])
             .map((pair) => [pair[0] as String, pair[1] as String])
             .toList();
@@ -92,10 +121,13 @@ class Reply {
   final String url;
   final String body;
   final bool bodyIsText;
+  final String decodedText;
+  final String bodyBase64;
   final List<List<String>> headers;
 
   /// The body when the library reports it as UTF-8.
   String get text {
+    if (decodedText.isNotEmpty) return decodedText;
     if (!bodyIsText) throw RciException('body is binary; call content()');
     return body;
   }
@@ -103,6 +135,7 @@ class Reply {
   /// The body as bytes: text passes through, non-UTF-8 is decoded from the
   /// lowercase hex the ABI uses.
   List<int> content() {
+    if (bodyBase64.isNotEmpty) return base64Decode(bodyBase64);
     if (bodyIsText) return utf8.encode(body);
     return _hexDecode(body);
   }
@@ -127,38 +160,68 @@ List<int> _hexDecode(String text) {
   return bytes;
 }
 
-/// Options mapped to rci_client_new_with_options.
+/// Options mapped to rci_client_new_with_options. [extra] carries any other
+/// handle option from rci.h verbatim (snake_case), so an option added to a
+/// later ABI needs no new binding.
 class Options {
   const Options({
     this.timeoutMs,
     this.proxy,
+    this.proxies,
+    this.proxyAuth,
     this.followRedirects,
     this.followSafe,
     this.poolMaxIdlePerHost,
     this.headers,
     this.splitCookies,
     this.http1Only,
+    this.noSystemProxy,
+    this.defaultHeaders,
+    this.baseHeaders,
+    this.echConfig,
+    this.extra,
   });
 
   final int? timeoutMs;
   final String? proxy;
+  final Map<String, String>? proxies;
+  final List<String>? proxyAuth;
   final bool? followRedirects;
   final bool? followSafe;
   final int? poolMaxIdlePerHost;
   final List<List<String>>? headers;
   final bool? splitCookies;
   final bool? http1Only;
+  final bool? noSystemProxy;
+  final bool? defaultHeaders;
+  final bool? baseHeaders;
+  final String? echConfig;
+  final Map<String, dynamic>? extra;
 
   String? toJson() {
     final payload = <String, dynamic>{};
     if (timeoutMs != null) payload['timeout_ms'] = timeoutMs;
     if (proxy != null) payload['proxy'] = proxy;
+    if (proxies != null && proxies!.isNotEmpty) payload['proxies'] = proxies;
+    if (proxyAuth != null && proxyAuth!.isNotEmpty) payload['proxy_auth'] = proxyAuth;
     if (followRedirects != null) payload['follow_redirects'] = followRedirects;
     if (followSafe != null) payload['follow_safe'] = followSafe;
     if (poolMaxIdlePerHost != null) payload['pool_max_idle_per_host'] = poolMaxIdlePerHost;
     if (headers != null && headers!.isNotEmpty) payload['headers'] = headers;
     if (splitCookies != null) payload['split_cookies'] = splitCookies;
     if (http1Only != null) payload['http1_only'] = http1Only;
+    if (noSystemProxy != null) payload['no_system_proxy'] = noSystemProxy;
+    if (defaultHeaders != null) payload['default_headers'] = defaultHeaders;
+    if (baseHeaders != null) payload['base_headers'] = baseHeaders;
+    if (echConfig != null) payload['ech_config'] = echConfig;
+    if (extra != null) {
+      for (final entry in extra!.entries) {
+        if (payload.containsKey(entry.key)) {
+          throw ArgumentError('extra key "${entry.key}" is already set by a typed field');
+        }
+        payload[entry.key] = entry.value;
+      }
+    }
     return payload.isEmpty ? null : jsonEncode(payload);
   }
 }
@@ -168,6 +231,12 @@ class Client {
   Client(this._library, this._handle, this.profile);
 
   final RciLibrary _library;
+
+  /// The library this client was built from (for the WebSocket helpers).
+  RciLibrary get lib => _library;
+
+  /// The raw handle (for the WebSocket helpers).
+  Pointer get handle => _handle;
   Pointer _handle;
   final String profile;
   bool _closed = false;
@@ -237,6 +306,157 @@ class Client {
     }
   }
 
+  /// One request whose body [producer] yields while it is sent
+  /// (rci_request_upload). The producer returns the next chunk, or null to
+  /// end the body; an exception it throws stops the upload and is re-thrown
+  /// here, because the ABI only reports a negative return. [options] is the
+  /// requestWithOptions object and must not name a second body source.
+  Reply requestUpload(
+      String method, String url, List<int>? Function() producer, Map<String, dynamic> options) {
+    _check();
+    Object? failure;
+    // The exceptional return value (-1) is required because the native
+    // signature returns int rather than void/Handle/Pointer.
+    final read = NativeCallable<_ReadNative>.isolateLocal((Pointer userdata, Pointer<Uint8> buffer, int capacity) {
+      try {
+        for (;;) {
+          final chunk = producer();
+          if (chunk == null) return 0;
+          if (chunk.isEmpty) continue;
+          if (chunk.length > capacity) {
+            throw RciException('an upload chunk is ${chunk.length} bytes, over the '
+                '$capacity-byte callback buffer');
+          }
+          buffer.asTypedList(chunk.length).setAll(0, chunk);
+          return chunk.length;
+        }
+      } catch (error) {
+        failure = error;
+        return -1;
+      }
+    }, exceptionalReturn: _readFailure);
+    final methodPointer = method.toNativeUtf8();
+    final urlPointer = url.toNativeUtf8();
+    final optionsPointer = options.isEmpty ? nullptr.cast<Utf8>() : jsonEncode(options).toNativeUtf8();
+    try {
+      final text = _library.takeString(_library._requestUpload(
+          _handle, methodPointer, urlPointer, optionsPointer, read.nativeFunction, nullptr));
+      if (failure != null) throw failure as Object;
+      return _library.decodeReply(text, 'request_upload');
+    } finally {
+      read.close();
+      malloc.free(methodPointer);
+      malloc.free(urlPointer);
+      if (optionsPointer != nullptr) malloc.free(optionsPointer);
+    }
+  }
+
+  /// Starts a request on the library's own thread (rci_request_start).
+  RciJob start(String method, String url, Map<String, dynamic> options) {
+    _check();
+    final methodPointer = method.toNativeUtf8();
+    final urlPointer = url.toNativeUtf8();
+    final optionsPointer = options.isEmpty ? nullptr.cast<Utf8>() : jsonEncode(options).toNativeUtf8();
+    try {
+      final job = _library._requestStart(_handle, methodPointer, urlPointer, optionsPointer);
+      if (job == nullptr) throw RciException('rci_request_start returned NULL');
+      return RciJob(_library, job);
+    } finally {
+      malloc.free(methodPointer);
+      malloc.free(urlPointer);
+      if (optionsPointer != nullptr) malloc.free(optionsPointer);
+    }
+  }
+
+  /// Open a WebSocket through this handle's emulated client (rci_websocket_open).
+  RciWebSocket wsConnect(String url, {List<List<String>>? headers, Map<String, dynamic>? options}) {
+    _check();
+    final urlPointer = url.toNativeUtf8();
+    final headersPointer = headers == null || headers.isEmpty ? nullptr.cast<Utf8>() : jsonEncode(headers).toNativeUtf8();
+    final optionsPointer = options == null || options.isEmpty ? nullptr.cast<Utf8>() : jsonEncode(options).toNativeUtf8();
+    try {
+      final reply = _library.decodeJson(
+          _library.takeString(options == null || options.isEmpty
+              ? _library._websocketOpen(_handle, urlPointer, headersPointer)
+              : _library._websocketOpenWithOptions(_handle, urlPointer, headersPointer, optionsPointer)),
+          'websocket_open');
+      if (reply.isNotEmpty) throw RciException(reply.values.first.toString());
+      return RciWebSocket(this);
+    } finally {
+      malloc.free(urlPointer);
+      if (headersPointer != nullptr) malloc.free(headersPointer);
+    }
+  }
+
+  /// Send one frame of any kind: text, binary, ping or pong.
+  void wsSendKind(String kind, List<int>? payload) {
+    _check();
+    final size = payload?.length ?? 0;
+    final buffer = size > 0 ? malloc<Uint8>(size) : nullptr.cast<Uint8>();
+    if (size > 0) {
+      final bytes = buffer.asTypedList(size);
+      bytes.setAll(0, payload!);
+    }
+    final kindPointer = jsonEncode({'kind': kind}).toNativeUtf8();
+    try {
+      final reply = _library.decodeJson(
+          _library.takeString(_library._websocketSendKind(_handle, buffer, size, kindPointer)), 'websocket_send_kind');
+      if (reply.isNotEmpty) throw RciException(reply.values.first.toString());
+    } finally {
+      if (size > 0) malloc.free(buffer);
+      malloc.free(kindPointer);
+    }
+  }
+
+  /// Close the socket with an RFC 6455 code and reason (0 means 1000).
+  void wsCloseWith(int code, String reason) {
+    _check();
+    final reasonPointer = reason.isEmpty ? nullptr.cast<Utf8>() : reason.toNativeUtf8();
+    try {
+      final reply = _library.decodeJson(
+          _library.takeString(_library._websocketCloseWith(_handle, code, reasonPointer)), 'websocket_close_with');
+      if (reply.isNotEmpty) throw RciException(reply.values.first.toString());
+    } finally {
+      if (reasonPointer != nullptr) malloc.free(reasonPointer);
+    }
+  }
+
+  /// Add or replace one cookie in the jar (rci_client_set_cookie).
+  void setCookie(String name, String value,
+      {String domain = '', String path = '/', bool secure = false, bool httpOnly = false, int expires = 0}) {
+    _check();
+    final payload = jsonEncode({
+      'name': name, 'value': value, 'domain': domain, 'path': path,
+      'secure': secure, 'http_only': httpOnly, 'expires': expires,
+    });
+    final pointer = payload.toNativeUtf8();
+    try {
+      final text = _library.takeString(_library._setCookie(_handle, pointer));
+      _library.decodeJson(text, 'set_cookie');
+    } finally {
+      malloc.free(pointer);
+    }
+  }
+
+  /// Remove cookies: one by name (all scopes), an exact key, or every cookie
+  /// when name is null (rci_client_delete_cookies). Returns the count removed.
+  int deleteCookies({String? name, String? domain, String? path}) {
+    _check();
+    final selector = name == null ? const {'all': true} : (() {
+      final row = <String, dynamic>{'name': name};
+      if (domain != null) row['domain'] = domain;
+      if (path != null) row['path'] = path;
+      return row;
+    })();
+    final pointer = jsonEncode(selector).toNativeUtf8();
+    try {
+      final decoded = _library.decodeJson(_library.takeString(_library._deleteCookies(_handle, pointer)), 'delete_cookies');
+      return (decoded['removed'] as num?)?.toInt() ?? 0;
+    } finally {
+      malloc.free(pointer);
+    }
+  }
+
   /// The options the handle was built from (rci_client_options).
   Map<String, dynamic> options() {
     _check();
@@ -250,7 +470,7 @@ class Client {
     _check();
     final decoded = _library.decodeJson(
         _library.takeString(_library._cookies(_handle)), 'cookies');
-    return (((decoded['cookies'] as List?) ?? const []) as List)
+    return ((decoded['cookies'] as List?) ?? const [])
         .map((row) => (row as Map).cast<String, dynamic>())
         .toList();
   }
@@ -304,6 +524,77 @@ class Client {
   }
 }
 
+/// A request running off the calling thread. [poll] returns null while it runs
+/// and the [Reply] once finished; [close] frees it, and freeing a running job
+/// detaches it so the request finishes with its reply dropped.
+/// A WebSocket opened by [Client.wsConnect]. [recv] is blocking; a close
+/// frame sets [closeCode]/[closeReason] (curl_cffi's close_code/close_reason).
+class RciWebSocket {
+  RciWebSocket(this._client);
+
+  final Client _client;
+  int? closeCode;
+  String? closeReason;
+
+  /// The next `(kind, payload)`: text, binary, ping, pong or close.
+  List<Object?> recv() {
+    final record = _client.lib.decodeJson(
+        _client.lib.takeString(_client.lib._websocketRecv(_client.handle)), 'websocket_recv');
+    final close = record['close'];
+    if (record['kind'] == 'close' && close is Map) {
+      closeCode = (close['code'] as num?)?.toInt();
+      closeReason = close['reason'] as String?;
+    }
+    final kind = record['kind'] as String? ?? 'unknown';
+    final body = record['body'] as String? ?? '';
+    final payload = record['body_is_text'] == false ? _hexBytes(body) : utf8.encode(body);
+    return [kind, payload];
+  }
+
+  void sendText(String text) => _client.wsSendKind('text', utf8.encode(text));
+  void sendBinary(List<int> payload) => _client.wsSendKind('binary', payload);
+  void ping([List<int>? payload]) => _client.wsSendKind('ping', payload);
+  void pong([List<int>? payload]) => _client.wsSendKind('pong', payload);
+  void close([int code = 1000, String reason = '']) => _client.wsCloseWith(code, reason);
+}
+
+List<int> _hexBytes(String hex) =>
+    [for (var i = 0; i + 1 < hex.length; i += 2) int.parse(hex.substring(i, i + 2), radix: 16)];
+
+class RciJob {
+  RciJob(this._library, this._handle);
+
+  final RciLibrary _library;
+  Pointer _handle;
+  Reply? _reply;
+
+  /// null while the job runs, the reply once finished.
+  Reply? poll() {
+    if (_reply != null) return _reply;
+    if (_handle == nullptr) throw RciException('the job is closed');
+    final text = _library.takeString(_library._requestPoll(_handle));
+    if (text.isEmpty) return null;
+    _reply = _library.decodeReply(text, 'request_poll');
+    return _reply;
+  }
+
+  /// Blocks until the reply is ready (30 s cap), on the library's condition variable.
+  Reply waitFor({int timeoutMs = 30000}) {
+    if (_reply != null) return _reply!;
+    if (_handle == nullptr) throw RciException('the job is closed');
+    final text = _library.takeString(_library._requestWait(_handle, timeoutMs < 1 ? 1 : timeoutMs));
+    if (text.isEmpty) throw RciException('the job did not finish within ${timeoutMs / 1000} s');
+    _reply = _library.decodeReply(text, 'request_wait');
+    return _reply!;
+  }
+
+  void close() {
+    if (_handle == nullptr) return;
+    _library._requestJobFree(_handle);
+    _handle = nullptr;
+  }
+}
+
 /// The library: version, profile queries, client construction, registration.
 class RciLibrary {
   RciLibrary._(this.libraryPath, this.dynamicLibrary) {
@@ -314,7 +605,7 @@ class RciLibrary {
     }
   }
 
-  static const int requiredAbiVersion = 2;
+  static const int requiredAbiVersion = 10;
 
   final String libraryPath;
   final DynamicLibrary dynamicLibrary;
@@ -356,39 +647,144 @@ class RciLibrary {
   late final _FreeStringDart _stringFree =
       dynamicLibrary.lookupFunction<_FreeStringNative, _FreeStringDart>('rci_string_free');
   // ABI 3: the callback types are opaque pointers here; a Dart caller that
-  // wants the chunked body uses the raw function pointer form.
-  late final Pointer Function(Pointer, Pointer, Pointer, Pointer, Pointer, Pointer,
-              Pointer, Pointer) _requestStream = dynamicLibrary.lookupFunction<
-      Pointer Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
-          Pointer<Utf8>, Pointer, Pointer, Pointer),
-      Pointer Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
-          Pointer<Utf8>, Pointer, Pointer, Pointer)>('rci_request_stream');
-  late final Pointer Function(Pointer, Pointer, Pointer) _websocketOpen =
-      dynamicLibrary.lookupFunction<Pointer Function(IntPtr, Pointer<Utf8>, Pointer<Utf8>),
-          Pointer Function(IntPtr, Pointer<Utf8>, Pointer<Utf8>)>('rci_websocket_open');
-  late final Pointer Function(Pointer, Pointer, IntPtr, int) _websocketSend =
-      dynamicLibrary.lookupFunction<Pointer Function(IntPtr, Pointer<Void>, IntPtr, Int),
-          Pointer Function(IntPtr, Pointer<Void>, IntPtr, Int)>('rci_websocket_send');
-  late final Pointer Function(Pointer) _websocketRecv =
-      dynamicLibrary.lookupFunction<Pointer Function(IntPtr), Pointer Function(IntPtr)>(
+  // wants the chunked body uses the raw function pointer form. These lookups
+  // exist so the parity check covers every header function; no facade method
+  // consumes the streaming/WebSocket pointers yet, hence the ignores.
+  // ignore: unused_field
+  late final _StreamDart _requestStream =
+      dynamicLibrary.lookupFunction<_StreamNative, _StreamDart>('rci_request_stream');
+  // ignore: unused_field
+  late final _StreamOptionsDart _requestStreamWithOptions =
+      dynamicLibrary.lookupFunction<_StreamOptionsNative, _StreamOptionsDart>('rci_request_stream_with_options');
+  // ignore: unused_field
+  late final Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>) _websocketOpen =
+      dynamicLibrary.lookupFunction<Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>),
+          Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>)>('rci_websocket_open');
+  // ignore: unused_field
+  late final Pointer<Utf8> Function(Pointer, Pointer<Void>, int, int) _websocketSend =
+      dynamicLibrary.lookupFunction<Pointer<Utf8> Function(Pointer, Pointer<Void>, IntPtr, Int),
+          Pointer<Utf8> Function(Pointer, Pointer<Void>, int, int)>('rci_websocket_send');
+  // ignore: unused_field
+  late final Pointer<Utf8> Function(Pointer) _websocketRecv =
+      dynamicLibrary.lookupFunction<Pointer<Utf8> Function(Pointer), Pointer<Utf8> Function(Pointer)>(
           'rci_websocket_recv');
-  late final Pointer Function(Pointer) _websocketClose =
-      dynamicLibrary.lookupFunction<Pointer Function(IntPtr), Pointer Function(IntPtr)>(
+  // ignore: unused_field
+  late final Pointer<Utf8> Function(Pointer) _websocketClose =
+      dynamicLibrary.lookupFunction<Pointer<Utf8> Function(Pointer), Pointer<Utf8> Function(Pointer)>(
           'rci_websocket_close');
+  // ABI 5
+  late final _UploadDart _requestUpload =
+      dynamicLibrary.lookupFunction<_UploadNative, _UploadDart>('rci_request_upload');
+  late final Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>) _requestStart =
+      dynamicLibrary.lookupFunction<
+          Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>),
+          Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>)>(
+          'rci_request_start');
+  late final _PollDart _requestPoll =
+      dynamicLibrary.lookupFunction<_PollNative, _PollDart>('rci_request_poll');
+  late final _WaitDart _requestWait =
+      dynamicLibrary.lookupFunction<_WaitNative, _WaitDart>('rci_request_wait');
+  late final Pointer<Utf8> Function(Pointer, Pointer, int, Pointer<Utf8>) _websocketSendKind =
+      dynamicLibrary.lookupFunction<
+          Pointer<Utf8> Function(Pointer, Pointer, Size, Pointer<Utf8>),
+          Pointer<Utf8> Function(Pointer, Pointer, int, Pointer<Utf8>)>('rci_websocket_send_kind');
+  late final Pointer<Utf8> Function(Pointer, int, Pointer<Utf8>) _websocketCloseWith =
+      dynamicLibrary.lookupFunction<
+          Pointer<Utf8> Function(Pointer, Uint16, Pointer<Utf8>),
+          Pointer<Utf8> Function(Pointer, int, Pointer<Utf8>)>('rci_websocket_close_with');
+  late final Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>) _websocketOpenWithOptions =
+      dynamicLibrary.lookupFunction<
+          Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>),
+          Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>)>(
+          'rci_websocket_open_with_options');
+  late final _FreeJobDart _requestJobFree =
+      dynamicLibrary.lookupFunction<_FreeJobNative, _FreeJobDart>('rci_request_job_free');
+
   // ABI 4
-  late final Pointer Function(Pointer, Pointer, Pointer, Pointer) _requestWithOptions =
-      dynamicLibrary.lookupFunction<Pointer Function(IntPtr, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>),
-          Pointer Function(IntPtr, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>)>(
+  late final Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>) _requestWithOptions =
+      dynamicLibrary.lookupFunction<Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>),
+          Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>)>(
           'rci_request_with_options');
-  late final Pointer Function(Pointer) _clientOptions =
-      dynamicLibrary.lookupFunction<Pointer Function(IntPtr), Pointer Function(IntPtr)>('rci_client_options');
-  late final Pointer Function(Pointer) _terminate =
-      dynamicLibrary.lookupFunction<Pointer Function(IntPtr), Pointer Function(IntPtr)>('rci_client_terminate');
-  late final Pointer Function(Pointer) _resetTerminate =
-      dynamicLibrary.lookupFunction<Pointer Function(IntPtr), Pointer Function(IntPtr)>('rci_client_reset_terminate');
-  late final Pointer Function(Pointer) _cookies =
-      dynamicLibrary.lookupFunction<Pointer Function(IntPtr), Pointer Function(IntPtr)>(
+  late final Pointer<Utf8> Function(Pointer) _clientOptions =
+      dynamicLibrary.lookupFunction<Pointer<Utf8> Function(Pointer), Pointer<Utf8> Function(Pointer)>('rci_client_options');
+  late final Pointer<Utf8> Function(Pointer) _terminate =
+      dynamicLibrary.lookupFunction<Pointer<Utf8> Function(Pointer), Pointer<Utf8> Function(Pointer)>('rci_client_terminate');
+  late final Pointer<Utf8> Function(Pointer) _resetTerminate =
+      dynamicLibrary.lookupFunction<Pointer<Utf8> Function(Pointer), Pointer<Utf8> Function(Pointer)>('rci_client_reset_terminate');
+  late final Pointer<Utf8> Function(Pointer, Pointer<Utf8>) _setCookie =
+      dynamicLibrary.lookupFunction<
+          Pointer<Utf8> Function(Pointer, Pointer<Utf8>),
+          Pointer<Utf8> Function(Pointer, Pointer<Utf8>)>('rci_client_set_cookie');
+  late final Pointer<Utf8> Function(Pointer, Pointer<Utf8>) _deleteCookies =
+      dynamicLibrary.lookupFunction<
+          Pointer<Utf8> Function(Pointer, Pointer<Utf8>),
+          Pointer<Utf8> Function(Pointer, Pointer<Utf8>)>('rci_client_delete_cookies');
+  // ABI 9: the multipart boundary a profile's browser would use.
+  late final Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>) _formBoundary =
+      dynamicLibrary.lookupFunction<
+          Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>),
+          Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>)>('rci_form_boundary');
+  // ABI 8: the Cookie header values curl_cffi would send, so no binding
+  // re-implements the jar's wire order.
+  late final Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>) _cookieHeader =
+      dynamicLibrary.lookupFunction<
+          Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>),
+          Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>)>('rci_cookie_header');
+  late final Pointer<Utf8> Function(Pointer) _cookies =
+      dynamicLibrary.lookupFunction<Pointer<Utf8> Function(Pointer), Pointer<Utf8> Function(Pointer)>(
           'rci_client_cookies');
+  // ABI 6, looked up so `rci.h` and this binding cannot drift; a caller drives
+  // these through the lower-level [call] helpers.
+  late final Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
+      Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer, Pointer, Pointer) _http3Stream =
+      dynamicLibrary.lookupFunction<
+          Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
+              Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer, Pointer, Pointer),
+          Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
+              Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer, Pointer, Pointer)>(
+          'rci_http3_stream');
+  late final Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
+      Pointer, Pointer, Pointer, Pointer, Pointer) _websocketOpenWithCallbacks =
+      dynamicLibrary.lookupFunction<
+          Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
+              Pointer, Pointer, Pointer, Pointer, Pointer),
+          Pointer<Utf8> Function(Pointer, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
+              Pointer, Pointer, Pointer, Pointer, Pointer)>(
+          'rci_websocket_open_with_callbacks');
+  late final Pointer<Utf8> Function(Pointer) _websocketRun =
+      dynamicLibrary.lookupFunction<Pointer<Utf8> Function(Pointer), Pointer<Utf8> Function(Pointer)>(
+          'rci_websocket_run');
+  late final Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>, Uint16, Pointer<Utf8>, Pointer<Utf8>) _tlsConnect =
+      dynamicLibrary.lookupFunction<
+          Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>, Uint16, Pointer<Utf8>, Pointer<Utf8>),
+          Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>, int, Pointer<Utf8>, Pointer<Utf8>)>(
+          'rci_tls_connect');
+  late final Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>, Uint16, Pointer<Utf8>,
+      Pointer<Utf8>, Pointer<Utf8>) _tlsConnectWithCa =
+      dynamicLibrary.lookupFunction<
+          Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>, Uint16, Pointer<Utf8>,
+              Pointer<Utf8>, Pointer<Utf8>),
+          Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>, int, Pointer<Utf8>,
+              Pointer<Utf8>, Pointer<Utf8>)>('rci_tls_connect_with_ca');
+  late final Int64 Function(Pointer, Pointer<Uint8>, Size) _tlsRead =
+      dynamicLibrary.lookupFunction<Int64 Function(Pointer, Pointer<Uint8>, Size),
+          int Function(Pointer, Pointer<Uint8>, int)>('rci_tls_read');
+  late final Int64 Function(Pointer, Pointer<Uint8>, Size) _tlsWrite =
+      dynamicLibrary.lookupFunction<Int64 Function(Pointer, Pointer<Uint8>, Size),
+          int Function(Pointer, Pointer<Uint8>, int)>('rci_tls_write');
+  late final void Function(Pointer) _tlsShutdown =
+      dynamicLibrary.lookupFunction<Void Function(Pointer), void Function(Pointer)>('rci_tls_shutdown');
+  late final void Function(Pointer) _tlsFree =
+      dynamicLibrary.lookupFunction<Void Function(Pointer), void Function(Pointer)>('rci_tls_free');
+  late final Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
+      Pointer<Utf8>, Pointer<Utf8>) _ftpGet =
+      dynamicLibrary.lookupFunction<
+          Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
+              Pointer<Utf8>, Pointer<Utf8>),
+          Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>,
+              Pointer<Utf8>, Pointer<Utf8>)>('rci_ftp_get');
+  late final Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>) _protocolRun =
+      dynamicLibrary.lookupFunction<_FourNative, _FourDart>('rci_protocol_run');
 
   static String libraryName() {
     if (Platform.isMacOS) return 'librust_curl_impersonate_ffi.dylib';
@@ -466,6 +862,20 @@ class RciLibrary {
     final decoded = jsonDecode(text);
     if (decoded is! List) throw RciException('$label: library returned a non-array');
     return decoded.cast<String>();
+  }
+
+  /// The multipart boundary a profile's browser would use (ABI 9).
+  String formBoundary(String profile, [String? style]) {
+    final profilePointer = profile.toNativeUtf8();
+    final stylePointer = style == null ? nullptr.cast<Utf8>() : style.toNativeUtf8();
+    try {
+      final decoded = decodeJson(takeString(_formBoundary(profilePointer, stylePointer)), 'form_boundary');
+      if (decoded['error'] != null) throw RciException(decoded['error'].toString());
+      return decoded['boundary'] as String? ?? '';
+    } finally {
+      malloc.free(profilePointer);
+      if (stylePointer != nullptr) malloc.free(stylePointer);
+    }
   }
 
   List<String> targets() => _decodeStrings(takeString(_targets()), 'targets');

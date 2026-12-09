@@ -50,7 +50,7 @@ if (is_file($header)) {
     $inlineFunctions = array_values(array_unique($inline[1]));
     $missing = array_diff($headerFunctions, $inlineFunctions);
     check('rci.php declares every function rci.h declares', $missing === [], implode(', ', $missing));
-    check('rci.h exposes 27 functions', count($headerFunctions) === 27, (string) count($headerFunctions));
+    check('rci.h exposes 51 functions', count($headerFunctions) === 51, (string) count($headerFunctions));
 } else {
     check('rci.h is available to compare against', false, $header);
 }
@@ -66,6 +66,10 @@ $profiles = $rci->profiles();
 check('more profiles than presets', count($profiles) > count($targets), (string) count($profiles));
 check('every preset is selectable', array_diff($targets, $profiles) === []);
 
+check('form_boundary names the webkit shape', str_starts_with($rci->formBoundary('chrome150'), '------WebKitFormBoundary'));
+check('form_boundary names the firefox shape', str_starts_with($rci->formBoundary('firefox147'), '------geckoformboundary'));
+try { $rci->formBoundary('okhttp4_android'); check('a profile with no boundary raises', false); }
+catch (RciError $error) { check('a profile with no boundary raises', (bool) preg_match('/no form_boundary/', $error->getMessage()), $error->getMessage()); }
 $info = $rci->profileInfo('chrome150');
 check('profile family', ($info['family'] ?? '') === 'chrome', (string) ($info['family'] ?? ''));
 check('chrome150 has http3', ($info['has_http3'] ?? false) === true);
@@ -92,9 +96,17 @@ $reflected = json_decode($echo->text(), true);
 check('per-request header arrived', ($reflected['headers']['x-marker'] ?? '') === 'php');
 check('POST body arrived', ($reflected['body'] ?? '') === '{"a":1}');
 
-expectException('an unknown option is refused', '/unknown option/', function () use ($rci) {
+expectException('an unknown option is refused', '/unknown field/', function () use ($rci) {
     $rci->client('chrome150', ['timeoutms' => 1000]);
 });
+$modern = $rci->client('chrome150', [
+    'proxies' => ['all' => 'http://127.0.0.1:1'],
+    'proxy_auth' => ['user', 'pass'],
+    'no_system_proxy' => true,
+]);
+$recorded = $modern->options();
+check('new ABI options pass through', ($recorded['proxies'] ?? null) === ['all' => 'http://127.0.0.1:1'], json_encode($recorded));
+$modern->close();
 $typed = $rci->client('chrome150', [
     'timeout_ms' => 5000,
     'headers' => [['accept-language', 'zh-CN']],
@@ -105,8 +117,13 @@ check('a known option is accepted', true);
 // -- 4. redirect policy -----------------------------------------------------
 
 $redirect = $rci->get('chrome150', "$base/redirect");
-check('a redirect comes back as 302', $redirect->status === 302, (string) $redirect->status);
-check('Location is present', $redirect->header('Location') !== null, (string) $redirect->header('Location'));
+check('a redirect is followed by default', $redirect->status === 200, (string) $redirect->status);
+check('the final URL is index.html', str_ends_with($redirect->url, '/index.html'), (string) $redirect->url);
+$stopping = $rci->client('chrome150', ['follow_redirects' => false]);
+$stopped = $stopping->get("$base/redirect");
+$stopping->close();
+check('follow_redirects=false returns the 3xx', $stopped->status === 302, (string) $stopped->status);
+check('Location is present', $stopped->header('Location') !== null, (string) $stopped->header('Location'));
 
 expectException('follow_safe refuses a loopback hop', '/blocked/', function () use ($rci, $base) {
     $client = $rci->client('chrome150', ['follow_safe' => true]);
@@ -134,6 +151,58 @@ $client->close();
 expectException('a closed client refuses requests', '/closed/', function () use ($client, $base) {
     $client->get("$base/index.html");
 });
+
+// -- ABI 5: streaming upload and background jobs -----------------------------
+
+$uploader = $rci->client('chrome150');
+$pieces = ['hello ', '', 'streamed ', 'body'];
+$streamed = $uploader->requestUpload('POST', "$base/echo", function ($capacity) use (&$pieces) {
+    return $pieces === [] ? null : array_shift($pieces);
+});
+$echoed = json_decode($streamed->text(), true);
+check('a streamed upload arrives whole', ($echoed['body'] ?? '') === 'hello streamed body', (string) ($echoed['body'] ?? ''));
+check('the server saw chunked framing',
+    ($echoed['headers']['transfer-encoding'] ?? '') === 'chunked', (string) ($echoed['headers']['transfer-encoding'] ?? ''));
+
+expectException('a failing producer raises its own error', '/the producer broke/', function () use ($uploader, $base) {
+    $uploader->requestUpload('POST', "$base/echo", function () {
+        throw new RuntimeException('the producer broke');
+    });
+});
+expectException('a second body source is refused', '/cannot be combined/', function () use ($uploader, $base) {
+    $uploader->requestUpload('POST', "$base/echo", function () {
+        return 'x';
+    }, ['json' => ['a' => 1]]);
+});
+$uploader->close();
+
+$jobbed = $rci->client('chrome150');
+$job = $jobbed->start('GET', "$base/index.html");
+$reply = $job->wait();
+check('a background job returns the response', $reply->status === 200, (string) $reply->status);
+$job->free();
+$jobbed->close();
+
+// -- cookie jar writes (ABI 5) ----------------------------------------------
+
+$cookied = $rci->client('chrome150');
+$cookied->setCookie('sid', 'manual');
+$jar = $cookied->cookies();
+$found = false;
+foreach ($jar as $row) {
+    if ($row['name'] === 'sid' && $row['value'] === 'manual') {
+        $found = true;
+    }
+}
+check('a manually set cookie is in the jar', $found, json_encode($jar));
+$echoedCookies = json_decode($cookied->get("$base/echo")->text(), true);
+check('a manually set cookie is sent',
+    str_contains((string) ($echoedCookies['headers']['cookie'] ?? ''), 'sid=manual'));
+check('deleting by name removes one', $cookied->deleteCookies('sid') === 1);
+$cookied->setCookie('a', '1');
+$cookied->setCookie('b', '2');
+check('deleting all removes the rest', $cookied->deleteCookies() === 2);
+$cookied->close();
 
 // -- 6. runtime registration ------------------------------------------------
 

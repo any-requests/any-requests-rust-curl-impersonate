@@ -4,8 +4,8 @@
 `bindings/ffi/abi-lock.json` 生成，**不要手改**；CI 会对照锁文件检查它是否过期。
 它记录每个 `rci_*` 导出函数是在哪个 ABI 版本、哪一天进入公共契约的。
 
-- 当前 ABI 版本：**5**
-- 已冻结函数：**31** 个
+- 当前 ABI 版本：**10**
+- 已冻结函数：**51** 个
 - 规则：已发布的函数签名与返回 JSON 形状不可变更；新能力只能以新函数加入。
 
 ## ABI 1 — 2026-11-12（7 个函数）
@@ -63,3 +63,53 @@
 | `rci_request_poll` | `char *` | `RciRequestJob *` |
 | `rci_request_start` | `RciRequestJob *` | `RciClient *, const char *, const char *, const char *` |
 | `rci_request_upload` | `char *` | `RciClient *, const char *, const char *, const char *, RciReadCallback, void *` |
+
+## ABI 5 — 2026-12-04（8 个函数）
+
+| 函数 | 返回值 | 参数 |
+|---|---|---|
+| `rci_client_delete_cookies` | `char *` | `RciClient *, const char *` |
+| `rci_client_set_cookie` | `char *` | `RciClient *, const char *` |
+| `rci_http3_stream` | `char *` | `RciClient *, const char *, const char *, const char *, const char *, const char *, const char *, RciHeadCallback, RciChunkCallback, void *` |
+| `rci_websocket_close_with` | `char *` | `RciClient *, uint16_t, const char *` |
+| `rci_websocket_open_with_callbacks` | `char *` | `RciClient *, const char *, const char *, const char *, RciEventCallback, RciMessageCallback, RciTextCallback, RciCloseCallback, void *` |
+| `rci_websocket_open_with_options` | `char *` | `RciClient *, const char *, const char *, const char *` |
+| `rci_websocket_run` | `char *` | `RciClient *` |
+| `rci_websocket_send_kind` | `char *` | `RciClient *, void *, size_t, const char *` |
+
+## ABI 6 — 2026-12-04（8 个函数）
+
+| 函数 | 返回值 | 参数 |
+|---|---|---|
+| `rci_ftp_get` | `char *` | `const char *, const char *, const char *, const char *, const char *` |
+| `rci_protocol_run` | `char *` | `const char *, const char *, const char *, const char *` |
+| `rci_tls_connect` | `RciTlsStream *` | `const char *, const char *, unsigned short, const char *, const char *` |
+| `rci_tls_connect_with_ca` | `RciTlsStream *` | `const char *, const char *, unsigned short, const char *, const char *, const char *` |
+| `rci_tls_free` | `void` | `RciTlsStream *` |
+| `rci_tls_read` | `int64_t` | `RciTlsStream *, unsigned char *, size_t` |
+| `rci_tls_shutdown` | `void` | `RciTlsStream *` |
+| `rci_tls_write` | `int64_t` | `RciTlsStream *, const unsigned char *, size_t` |
+
+## ABI 7 — 2026-12-06（1 个函数）
+
+| 函数 | 返回值 | 参数 |
+|---|---|---|
+| `rci_request_stream_with_options` | `char *` | `RciClient *, const char *, const char *, const char *, RciHeadCallback, RciChunkCallback, void *` |
+
+## ABI 8 — 2026-12-07（1 个函数）
+
+| 函数 | 返回值 | 参数 |
+|---|---|---|
+| `rci_cookie_header` | `char *` | `RciClient *, const char *, const char *` |
+
+## ABI 9 — 2026-12-07（1 个函数）
+
+| 函数 | 返回值 | 参数 |
+|---|---|---|
+| `rci_form_boundary` | `char *` | `const char *, const char *` |
+
+## ABI 10 — 2026-12-08（1 个函数）
+
+| 函数 | 返回值 | 参数 |
+|---|---|---|
+| `rci_request_wait` | `char *` | `RciRequestJob *, uint64_t` |

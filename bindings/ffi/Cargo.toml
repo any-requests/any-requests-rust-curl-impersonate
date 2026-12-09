@@ -1,6 +1,6 @@
 [package]
 name = "rust-curl-impersonate-ffi"
-version = "0.1.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 description = "C ABI shared library for wrapping rust-curl-impersonate from other languages"
@@ -20,6 +20,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "io-util"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 futures-util = "0.3"
+# `Response.text`/`encoding` (curl_cffi's default_encoding) and relative
+# `Location` resolution for `redirect_url`; both are already in the lock file.
+encoding_rs = "0.8"
+url = "2"
 
 [dev-dependencies]
 serde_json = "1"

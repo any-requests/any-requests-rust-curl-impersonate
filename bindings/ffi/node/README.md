@@ -1,6 +1,6 @@
 # Node binding
 
-A Node wrapper for the rust-curl-impersonate C ABI (ABI v2) on top of
+A Node wrapper for the rust-curl-impersonate C ABI (ABI v6) on top of
 [koffi](https://koffi.dev) (a prebuilt FFI, so no native build tools are needed).
 
 ```sh
@@ -24,8 +24,10 @@ client.close();
   `rci_string_free` inside `decode`; declaring them `char *` would let koffi
   copy and drop the pointer.
 - **Errors**: `{"error": ...}` becomes a thrown `Error`.
-- **Typed options**: the option names are checked before the ABI sees them, and
-  the mapping is `timeoutMs` → `timeout_ms` rather than string assembly.
+- **Options**: the common keys have typed camelCase names (`timeoutMs` →
+  `timeout_ms`); any other key is passed through as written, so a key added to
+  a later ABI works without a binding release. The library refuses a key it
+  does not know.
 - **Library discovery**: `RCI_LIB`, `RCI_LIB_DIR`, and both the archive and the
   repository layout.
 

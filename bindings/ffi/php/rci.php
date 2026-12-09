@@ -1,6 +1,6 @@
 <?php
 /**
- * rust-curl-impersonate C ABI (ABI v2) binding for PHP 7.4+ FFI.
+ * rust-curl-impersonate C ABI (ABI v10) binding for PHP 7.4+ FFI.
  *
  *     require 'rci.php';
  *     $rci = new Rci('/path/to/librust_curl_impersonate_ffi.so');
@@ -10,12 +10,12 @@
  *     $client->close();
  *
  * PHP's FFI::cdef cannot parse the comments and #include lines in rci.h, so the
- * declarations below are an inline copy of the 24 prototypes. They are asserted
+ * declarations below are an inline copy of the 31 prototypes. They are asserted
  * against rci.h's function names by the binding's test suite, which is the
  * point: PHP is the one language where the declarations are hand-held.
  */
 
-const RCI_ABI_VERSION = 3;
+const RCI_ABI_VERSION = 10;
 
 class RciError extends RuntimeException {}
 
@@ -29,6 +29,12 @@ class RciResponse
     public $headers;
     public $body;
     public $bodyIsText;
+    /** @var string the final text (ABI 9), always for display. */
+    public $decodedText;
+    /** @var string the raw body bytes, standard base64 (ABI 9). */
+    public $bodyBase64;
+    /** @var string the charset used to decode the body. */
+    public $encoding;
 
     public function __construct(array $reply)
     {
@@ -38,6 +44,9 @@ class RciResponse
         $this->headers = $reply['headers'] ?? [];
         $this->body = $reply['body'] ?? '';
         $this->bodyIsText = $reply['body_is_text'] ?? true;
+        $this->decodedText = (string) ($reply['decoded_text'] ?? '');
+        $this->bodyBase64 = (string) ($reply['body_base64'] ?? '');
+        $this->encoding = (string) ($reply['encoding'] ?? 'utf-8');
     }
 
     /** First value for a header name, case-insensitively. */
@@ -57,6 +66,12 @@ class RciResponse
      */
     public function content(): string
     {
+        if ($this->bodyBase64 !== '') {
+            $decoded = @base64_decode($this->bodyBase64, true);
+            if ($decoded !== false) {
+                return $decoded;
+            }
+        }
         if ($this->bodyIsText) {
             return $this->body;
         }
@@ -69,6 +84,9 @@ class RciResponse
 
     public function text(): string
     {
+        if ($this->decodedText !== '') {
+            return $this->decodedText;
+        }
         if (!$this->bodyIsText) {
             throw new RciError('body is binary; call content()');
         }
@@ -152,16 +170,112 @@ class RciClient
         return $this->rci->json($this->rci->ffi->rci_client_cookies($this->handle), 'cookies')['cookies'] ?? [];
     }
 
+    /** Add or replace one cookie in the jar (rci_client_set_cookie). */
+    public function setCookie(string $name, string $value, array $attributes = []): void
+    {
+        $this->check();
+        $payload = array_merge(
+            ['name' => $name, 'value' => $value, 'domain' => '', 'path' => '/'],
+            $attributes
+        );
+        $this->rci->json(
+            $this->rci->ffi->rci_client_set_cookie($this->handle, json_encode($payload)),
+            'set_cookie'
+        );
+    }
+
+    /** Remove cookies: by name (all scopes), an exact key, or all when $name is null. */
+    public function deleteCookies(?string $name = null, array $scope = []): int
+    {
+        $this->check();
+        $selector = $name === null ? ['all' => true] : array_merge(['name' => $name], $scope);
+        $reply = $this->rci->json(
+            $this->rci->ffi->rci_client_delete_cookies($this->handle, json_encode($selector)),
+            'delete_cookies'
+        );
+        return (int) ($reply['removed'] ?? 0);
+    }
+
     /** One request with per-request options (query, JSON/form body, auth, timeout, redirect, HTTP/3). */
     public function requestWithOptions(string $method, string $url, array $options = []): RciResponse
     {
         $this->check();
+        $encoded = $options === [] ? '{}' : json_encode($options);
         return new RciResponse(
             $this->rci->json(
-                $this->rci->ffi->rci_request_with_options($this->handle, $method, $url, json_encode($options)),
+                $this->rci->ffi->rci_request_with_options($this->handle, $method, $url, $encoded),
                 'response'
             )
         );
+    }
+
+    /**
+     * One request whose body `$producer` yields while it is sent
+     * (rci_request_upload). The producer is called with the capacity of the
+     * buffer it may fill and returns the next chunk as a string, '' to pull
+     * again, or null to end the body; an exception it throws stops the upload
+     * and is re-thrown here. `$options` is the requestWithOptions object and
+     * must not name a second body source.
+     */
+    public function requestUpload(string $method, string $url, callable $producer, array $options = []): RciResponse
+    {
+        $this->check();
+        $encoded = $options === [] ? null : json_encode($options);
+        $stopped = null;
+        $read = function ($userdata, $buffer, $capacity) use ($producer, &$stopped) {
+            try {
+                for (;;) {
+                    $chunk = $producer((int) $capacity);
+                    if ($chunk === null) {
+                        return 0;
+                    }
+                    if (!is_string($chunk)) {
+                        throw new RuntimeException('the upload producer must return a string or null');
+                    }
+                    if ($chunk === '') {
+                        continue;
+                    }
+                    if (strlen($chunk) > $capacity) {
+                        throw new RuntimeException(
+                            'an upload chunk is ' . strlen($chunk) . ' bytes, over the ' . $capacity . '-byte callback buffer'
+                        );
+                    }
+                    FFI::memcpy($buffer, $chunk, strlen($chunk));
+                    return strlen($chunk);
+                }
+            } catch (Throwable $error) {
+                $stopped = $error;
+                return -1;
+            }
+        };
+        $pointer = $this->rci->ffi->rci_request_upload($this->handle, $method, $url, $encoded, $read, null);
+        $text = $pointer === null ? '' : FFI::string($pointer);
+        if ($pointer !== null) {
+            $this->rci->ffi->rci_string_free($pointer);
+        }
+        if ($stopped !== null) {
+            throw $stopped;
+        }
+        return new RciResponse($this->rci->jsonText($text, 'request_upload'));
+    }
+
+    /** Start a request on the library's own thread (rci_request_start). */
+    public function start(string $method, string $url, array $options = []): RciJob
+    {
+        $this->check();
+        $encoded = $options === [] ? null : json_encode($options);
+        $job = $this->rci->ffi->rci_request_start($this->handle, $method, $url, $encoded);
+        if ($job === null) {
+            throw new RciError('rci_request_start returned NULL');
+        }
+        return new RciJob($this->rci, $job);
+    }
+
+    /** The options the handle was built from (rci_client_options). */
+    public function options(): array
+    {
+        $this->check();
+        return $this->rci->json($this->rci->ffi->rci_client_options($this->handle), 'client_options')['options'] ?? [];
     }
 
     public function activity(): array
@@ -192,6 +306,69 @@ class RciClient
     }
 }
 
+/**
+ * A request running off the calling thread (rci_request_start). poll() returns
+ * null while it runs and the response once finished; free() releases it, and
+ * freeing a running job detaches it so the request finishes in the background.
+ */
+class RciJob
+{
+    /** @var Rci */
+    private $rci;
+    private $handle;
+    private $reply = null;
+    private $freed = false;
+
+    public function __construct(Rci $rci, $handle)
+    {
+        $this->rci = $rci;
+        $this->handle = $handle;
+    }
+
+    public function poll(): ?RciResponse
+    {
+        if ($this->reply !== null) {
+            return $this->reply;
+        }
+        if ($this->freed) {
+            throw new RciError('the job is freed');
+        }
+        $pointer = $this->rci->ffi->rci_request_poll($this->handle);
+        if ($pointer === null) {
+            return null;
+        }
+        $this->reply = new RciResponse($this->rci->json($pointer, 'request_poll'));
+        return $this->reply;
+    }
+
+    /** wait blocks until the response is ready (30 s cap), on the library's condition variable. */
+    public function wait(int $timeoutMs = 30000): RciResponse
+    {
+        if ($this->reply !== null) {
+            return $this->reply;
+        }
+        if ($this->freed) {
+            throw new RciError('the job is freed');
+        }
+        $pointer = $this->rci->ffi->rci_request_wait($this->handle, max(1, $timeoutMs));
+        if ($pointer === null) {
+            throw new RciError(sprintf('the job did not finish within %.1f s', $timeoutMs / 1000));
+        }
+        $this->reply = new RciResponse($this->rci->json($pointer, 'request_wait'));
+        return $this->reply;
+    }
+
+    public function free(): void
+    {
+        if ($this->freed) {
+            return;
+        }
+        $this->rci->ffi->rci_request_job_free($this->handle);
+        $this->freed = true;
+        $this->handle = null;
+    }
+}
+
 class Rci
 {
     /** @var FFI */
@@ -207,9 +384,13 @@ class Rci
         // identical; the binding's tests compare the two.
         $this->ffi = FFI::cdef(<<<'C'
 typedef struct RciClient RciClient;
+typedef struct RciRequestJob RciRequestJob;
+typedef struct RciTlsStream RciTlsStream;
 typedef unsigned int uint32_t;
 typedef unsigned long size_t;
 typedef unsigned char uint8_t;
+typedef long long int64_t;
+typedef unsigned short uint16_t;
 
 uint32_t rci_version(void);
 char *rci_targets(void);
@@ -226,17 +407,51 @@ char *rci_http3_get(const char *profile, const char *addr, const char *host, con
 char *rci_request_stream(RciClient *handle, const char *method, const char *url, const char *headers_json, const char *body,
                          int (*head)(void *, uint16_t, const char *, const char *, const char *),
                          int (*chunk)(void *, const uint8_t *, size_t), void *userdata);
+char *rci_request_stream_with_options(RciClient *handle, const char *method, const char *url, const char *options_json,
+                                      int (*head)(void *, uint16_t, const char *, const char *, const char *),
+                                      int (*chunk)(void *, const uint8_t *, size_t), void *userdata);
 char *rci_websocket_open(RciClient *handle, const char *url, const char *headers_json);
 char *rci_websocket_send(RciClient *handle, void *payload, size_t length, int binary);
 char *rci_websocket_recv(RciClient *handle);
 char *rci_websocket_close(RciClient *handle);
+char *rci_websocket_send_kind(RciClient *handle, void *payload, size_t length, const char *kind_json);
+char *rci_websocket_close_with(RciClient *handle, uint16_t code, const char *reason);
+char *rci_websocket_open_with_options(RciClient *handle, const char *url, const char *headers_json, const char *options_json);
 char *rci_request_with_options(RciClient *handle, const char *method, const char *url, const char *options_json);
 char *rci_client_last_headers(RciClient *handle);
 char *rci_client_cookies(RciClient *handle);
+char *rci_client_set_cookie(RciClient *handle, const char *cookie_json);
+char *rci_client_delete_cookies(RciClient *handle, const char *selector_json);
+char *rci_cookie_header(RciClient *handle, const char *url, const char *options_json);
+char *rci_form_boundary(const char *profile, const char *style);
 char *rci_client_options(RciClient *handle);
 char *rci_client_terminate(RciClient *handle);
 char *rci_client_reset_terminate(RciClient *handle);
 char *rci_client_activity(RciClient *handle);
+char *rci_request_upload(RciClient *handle, const char *method, const char *url, const char *options_json,
+                         long long (*read)(void *userdata, unsigned char *buffer, size_t capacity), void *userdata);
+RciRequestJob *rci_request_start(RciClient *handle, const char *method, const char *url, const char *options_json);
+char *rci_request_poll(RciRequestJob *job);
+char *rci_request_wait(RciRequestJob *job, uint64_t timeout_ms);
+void rci_request_job_free(RciRequestJob *job);
+char *rci_http3_stream(RciClient *handle, const char *addr, const char *method, const char *host, const char *path,
+                       const char *headers_json, const char *body,
+                       void (*head)(void *, uint16_t, const char *, const char *, const char *),
+                       int (*chunk)(void *, const uint8_t *, size_t), void *userdata);
+char *rci_websocket_open_with_callbacks(RciClient *handle, const char *url, const char *headers_json, const char *options_json,
+                                        void (*on_open)(void *), void (*on_message)(void *, int, const void *, size_t),
+                                        void (*on_error)(void *, const char *), void (*on_close)(void *, uint16_t, const char *),
+                                        void *userdata);
+char *rci_websocket_run(RciClient *handle);
+RciTlsStream *rci_tls_connect(const char *profile, const char *host, unsigned short port, const char *sni, const char *alpn_json);
+RciTlsStream *rci_tls_connect_with_ca(const char *profile, const char *host, unsigned short port, const char *sni,
+                                      const char *alpn_json, const char *ca_pem);
+int64_t rci_tls_read(RciTlsStream *stream, unsigned char *buffer, size_t length);
+int64_t rci_tls_write(RciTlsStream *stream, const unsigned char *buffer, size_t length);
+void rci_tls_shutdown(RciTlsStream *stream);
+void rci_tls_free(RciTlsStream *stream);
+char *rci_ftp_get(const char *profile, const char *url, const char *user, const char *password, const char *ca_pem);
+char *rci_protocol_run(const char *profile, const char *url, const char *action_json, const char *ca_pem);
 const char *rci_last_error(void);
 char *rci_load_fingerprints(const char *json);
 void rci_string_free(char *text);
@@ -319,7 +534,12 @@ C, $this->libraryPath);
 
     public function json($pointer, string $label): array
     {
-        $text = $this->text($pointer);
+        return $this->jsonText($this->text($pointer), $label);
+    }
+
+    /** jsonText parses an already-freed string. */
+    public function jsonText(string $text, string $label): array
+    {
         $value = json_decode($text, true);
         if (!is_array($value)) {
             throw new RciError("$label: library returned non-JSON (" . substr($text, 0, 120) . ')');
@@ -356,9 +576,11 @@ C, $this->libraryPath);
     }
 
     /**
-     * Create a handle. Unknown option keys are refused here, with the list of
-     * keys the ABI accepts, so a typo does not become a silently ignored
-     * setting; the library would refuse the same document.
+     * Create a handle. The options array is passed to
+     * rci_client_new_with_options as JSON; keys are the snake_case names rci.h
+     * documents. A key the ABI does not know is refused by the library, so a
+     * typo is an error rather than a silently ignored setting, and an option
+     * added to a later ABI needs no binding release.
      */
     public function client(string $profile, array $options = []): RciClient
     {
@@ -371,6 +593,16 @@ C, $this->libraryPath);
             throw new RciError($message !== '' ? $message : 'rci_client_new returned NULL');
         }
         return new RciClient($this, $handle, $profile);
+    }
+
+    /** The multipart boundary a profile's browser would use (ABI 9). */
+    public function formBoundary(string $profile, ?string $style = null): string
+    {
+        $reply = $this->json($this->ffi->rci_form_boundary($profile, $style), 'form_boundary');
+        if (isset($reply['error'])) {
+            throw new RciError((string) $reply['error']);
+        }
+        return (string) $reply['boundary'];
     }
 
     public function get(string $profile, string $url): RciResponse
@@ -393,26 +625,10 @@ C, $this->libraryPath);
         $this->json($this->ffi->rci_load_fingerprints($document), 'load_fingerprints');
     }
 
-    private const OPTION_KEYS = [
-        'timeout_ms' => 'timeout_ms',
-        'proxy' => 'proxy',
-        'follow_redirects' => 'follow_redirects',
-        'follow_safe' => 'follow_safe',
-        'pool_max_idle_per_host' => 'pool_max_idle_per_host',
-        'headers' => 'headers',
-        'split_cookies' => 'split_cookies',
-        'http1_only' => 'http1_only',
-    ];
-
     public static function encodeOptions(array $options): ?string
     {
         if ($options === []) {
             return null;
-        }
-        $unknown = array_diff(array_keys($options), array_keys(self::OPTION_KEYS));
-        if ($unknown !== []) {
-            throw new RciError('unknown option ' . implode(', ', $unknown)
-                . '; the ABI accepts ' . implode(', ', array_keys(self::OPTION_KEYS)));
         }
         return json_encode($options);
     }

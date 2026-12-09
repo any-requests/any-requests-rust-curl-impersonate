@@ -25,6 +25,10 @@
 #define RCI_HPP
 
 #include <cstdint>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -105,6 +109,45 @@ private:
     char* text_ = nullptr;
 };
 
+struct Reply;
+
+/**
+ * A request running off the calling thread (rci_request_start). Move-only; a
+ * job freed while running detaches, so the request finishes with its reply
+ * dropped. poll() returns an empty optional while it runs.
+ */
+class Job {
+public:
+    Job() = default;
+    explicit Job(RciRequestJob* handle) : handle_(handle) {}
+    Job(const Job&) = delete;
+    Job& operator=(const Job&) = delete;
+    Job(Job&& other) noexcept : handle_(other.handle_) { other.handle_ = nullptr; }
+    Job& operator=(Job&& other) noexcept {
+        if (this != &other) {
+            reset();
+            handle_ = other.handle_;
+            other.handle_ = nullptr;
+        }
+        return *this;
+    }
+    ~Job() { reset(); }
+
+    bool valid() const { return handle_ != nullptr; }
+
+    /** The response once it finished; an empty optional while it still runs. */
+    std::optional<Reply> poll();
+
+private:
+    void reset() {
+        if (handle_ != nullptr) {
+            rci_request_job_free(handle_);
+            handle_ = nullptr;
+        }
+    }
+    RciRequestJob* handle_ = nullptr;
+};
+
 /** One response. */
 struct Reply {
     long status = 0;
@@ -112,6 +155,10 @@ struct Reply {
     std::string url;
     std::string body;
     bool body_is_text = true;
+    /** The final text (ABI 9): body when UTF-8, else the charset decode. */
+    std::string decoded_text;
+    /** The raw body bytes, standard base64 (ABI 9). */
+    std::string body_base64;
     /** The raw JSON: the header list and everything this struct omits. */
     std::string json;
 };
@@ -152,6 +199,19 @@ public:
         const std::string& url,
         const std::string& options_json);
 
+    /**
+     * One request whose body `producer` yields while it is sent
+     * (rci_request_upload). The producer returns the next chunk, or an empty
+     * optional to end the body; an exception it throws is stored and re-thrown
+     * here, because the ABI only reports a negative return. `options_json` is
+     * the requestWithOptions object and must not name a second body source.
+     */
+    Reply requestUpload(
+        const std::string& method,
+        const std::string& url,
+        const std::function<std::optional<std::string>()>& producer,
+        const std::string& options_json = std::string());
+
     /** The raw JSON of the handle's introspection functions. */
     std::string lastHeaders() const;
     std::string activity() const;
@@ -160,6 +220,19 @@ public:
     std::string options() const;
     /** The cookie jar with attributes (rci_client_cookies). */
     std::string cookies() const;
+    /** Add or replace one cookie (rci_client_set_cookie). */
+    void setCookie(const std::string& cookie_json);
+    /** Remove cookies (rci_client_delete_cookies); returns the count removed. */
+    int deleteCookies(const std::string& selector_json);
+    /** Start a request on the library's own thread (rci_request_start). */
+    Job start(const std::string& method, const std::string& url,
+              const std::string& options_json = std::string());
+
+    /** Send one frame of any kind: {"kind":"text"|"binary"|"ping"|"pong"}. */
+    void websocketSendKind(const std::string& kind, const void* payload, std::size_t length);
+    /** Close the socket with an RFC 6455 code and reason (0 means 1000). */
+    void websocketCloseWith(unsigned short code, const std::string& reason);
+
     /** Stop an in-flight request on another thread (rci_client_terminate). */
     void terminate();
     /** Clear the terminate flag (rci_client_reset_terminate). */
@@ -186,8 +259,38 @@ public:
     }
 
     uint32_t version() const { return rci_version(); }
+
+    /** A binary body (ABI 9's `body_base64`), standard base64. */
+    static std::string decodeBase64(const std::string& text) {
+        static const char* table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        out.reserve(text.size() * 3 / 4);
+        unsigned value = 0;
+        int bits = 0;
+        for (char c : text) {
+            if (c == '=') break;
+            const char* found = std::strchr(table, c);
+            if (found == nullptr) continue;  // whitespace
+            value = (value << 6) | static_cast<unsigned>(found - table);
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                out.push_back(static_cast<char>((value >> bits) & 0xFF));
+            }
+        }
+        return out;
+    }
     std::string targets() const { return Owned(rci_targets()).take(); }
     std::string profiles() const { return Owned(rci_profiles()).take(); }
+
+    /** The multipart boundary a profile's browser would use (ABI 9). `style`
+     * is "webkit", "firefox", or empty for the profile's own form_boundary. */
+    std::string formBoundary(const std::string& profile, const std::string& style) const {
+        const char* style_text = style.empty() ? nullptr : style.c_str();
+        std::string text = Owned(rci_form_boundary(profile.c_str(), style_text)).take();
+        if (detail::hasError(text)) throw Error(detail::flatField(text, "error"));
+        return detail::flatField(text, "boundary");
+    }
 
     /** The profile's metadata JSON; throws on an unknown name. */
     std::string profileInfo(const std::string& name) const {
@@ -296,11 +399,36 @@ inline std::string unescape(const std::string& quoted) {
 
 namespace detail {
 
+// findKey looks for `"key":` at the top level of the object only. A plain
+// find() would also match inside the nested arrays (headers, history), where a
+// hop's "status":302 sits before the final "status":200, and the first match
+// would win.
 inline std::size_t findKey(const std::string& json, const std::string& key) {
     const std::string needle = "\"" + key + "\":";
-    std::size_t at = json.find(needle);
-    if (at == std::string::npos) return std::string::npos;
-    return at + needle.size();
+    std::size_t depth = 0;
+    for (std::size_t index = 0; index < json.size(); ++index) {
+        char value = json[index];
+        if (value == '"') {
+            // Skip the string body, honouring backslash escapes.
+            std::size_t end = index + 1;
+            while (end < json.size()) {
+                if (json[end] == '\\' && end + 1 < json.size()) {
+                    end += 2;
+                    continue;
+                }
+                if (json[end] == '"') break;
+                ++end;
+            }
+            if (depth == 1 && end < json.size() && json.compare(index, needle.size(), needle) == 0) {
+                return index + needle.size();
+            }
+            index = end;
+            continue;
+        }
+        if (value == '{' || value == '[') ++depth;
+        else if (value == '}' || value == ']') --depth;
+    }
+    return std::string::npos;
 }
 
 inline std::string flatField(const std::string& json, const std::string& key) {
@@ -367,6 +495,8 @@ inline Reply Library::decode(const std::string& text) {
     // left every binary body marked as text.
     std::string token;
     reply.body_is_text = !detail::flatToken(text, "body_is_text", token) || token != "false";
+    reply.decoded_text = detail::flatField(text, "decoded_text");
+    reply.body_base64 = detail::flatField(text, "body_base64");
     return reply;
 }
 
@@ -421,6 +551,87 @@ inline Reply Client::requestWithOptions(
     return Library::decode(text);
 }
 
+inline Reply Client::requestUpload(
+    const std::string& method,
+    const std::string& url,
+    const std::function<std::optional<std::string>()>& producer,
+    const std::string& options_json) {
+    if (handle_ == nullptr) throw Error("rci: client is closed");
+    // The bridge the C callback calls. Everything it needs lives on this
+    // stack frame; the ABI pulls synchronously, so none of it outlives the call.
+    struct Bridge {
+        const std::function<std::optional<std::string>()>* producer;
+        std::exception_ptr trouble;
+    } bridge{&producer, nullptr};
+    auto read = [](void* userdata, char* buffer, std::size_t capacity) -> long long {
+        Bridge* state = static_cast<Bridge*>(userdata);
+        try {
+            for (;;) {
+                auto chunk = (*state->producer)();
+                if (!chunk) return 0;
+                if (chunk->empty()) continue;
+                if (chunk->size() > capacity) {
+                    throw Error("an upload chunk is " + std::to_string(chunk->size()) +
+                                " bytes, over the " + std::to_string(capacity) + "-byte callback buffer");
+                }
+                std::memcpy(buffer, chunk->data(), chunk->size());
+                return static_cast<long long>(chunk->size());
+            }
+        } catch (...) {
+            state->trouble = std::current_exception();
+            return -1;
+        }
+    };
+    std::string text =
+        Owned(rci_request_upload(handle_,
+                                 method.c_str(),
+                                 url.c_str(),
+                                 options_json.empty() ? nullptr : options_json.c_str(),
+                                 read,
+                                 &bridge))
+            .take();
+    // The producer's exception is the cause; the ABI's own message only says
+    // the callback returned -1.
+    if (bridge.trouble) std::rethrow_exception(bridge.trouble);
+    return Library::decode(text);
+}
+
+inline Job Client::start(const std::string& method, const std::string& url,
+                         const std::string& options_json) {
+    if (handle_ == nullptr) throw Error("rci: client is closed");
+    RciRequestJob* handle = rci_request_start(
+        handle_, method.c_str(), url.c_str(), options_json.empty() ? nullptr : options_json.c_str());
+    if (handle == nullptr) throw Error("rci_request_start returned NULL");
+    return Job(handle);
+}
+
+inline std::optional<Reply> Job::poll() {
+    if (handle_ == nullptr) throw Error("the job is freed");
+    char* text = rci_request_poll(handle_);
+    if (text == nullptr) return std::nullopt;
+    return Library::decode(Owned(text).take());
+}
+
+inline void Client::websocketSendKind(const std::string& kind, const void* payload, std::size_t length) {
+    if (handle_ == nullptr) throw Error("rci: client is closed");
+    const std::string spec = "{\"kind\":" + kind + "}";
+    std::string text = Owned(rci_websocket_send_kind(
+                                 handle_,
+                                 const_cast<void*>(payload),
+                                 length,
+                                 spec.c_str()))
+                           .take();
+    if (detail::hasError(text)) throw Error(detail::flatField(text, "error"));
+}
+
+inline void Client::websocketCloseWith(unsigned short code, const std::string& reason) {
+    if (handle_ == nullptr) throw Error("rci: client is closed");
+    std::string text = Owned(rci_websocket_close_with(
+                                 handle_, code, reason.empty() ? nullptr : reason.c_str()))
+                           .take();
+    if (detail::hasError(text)) throw Error(detail::flatField(text, "error"));
+}
+
 inline std::string Client::options() const {
     if (handle_ == nullptr) throw Error("rci: client is closed");
     return Owned(rci_client_options(handle_)).take();
@@ -429,6 +640,21 @@ inline std::string Client::options() const {
 inline std::string Client::cookies() const {
     if (handle_ == nullptr) throw Error("rci: client is closed");
     return Owned(rci_client_cookies(handle_)).take();
+}
+
+inline void Client::setCookie(const std::string& cookie_json) {
+    if (handle_ == nullptr) throw Error("rci: client is closed");
+    std::string text = Owned(rci_client_set_cookie(handle_, cookie_json.c_str())).take();
+    if (detail::hasError(text)) throw Error(detail::flatField(text, "error"));
+}
+
+inline int Client::deleteCookies(const std::string& selector_json) {
+    if (handle_ == nullptr) throw Error("rci: client is closed");
+    std::string text = Owned(rci_client_delete_cookies(handle_, selector_json.c_str())).take();
+    if (detail::hasError(text)) throw Error(detail::flatField(text, "error"));
+    long removed = 0;
+    detail::flatNumber(text, "removed", removed);
+    return static_cast<int>(removed);
 }
 
 inline void Client::terminate() {

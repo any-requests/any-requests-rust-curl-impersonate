@@ -37,8 +37,20 @@ class RustCurlImpersonateTest {
             "http://127.0.0.1:8765");
 
     @Test
-    void abiVersionIsTwo() {
-        assertEquals(2, RustCurlImpersonate.abiVersion());
+    void abiVersionIsAtLeastTheMinimum() {
+        // The binding needs ABI 2; every later ABI is additive, so a newer
+        // library is compatible and the test must not pin the current number.
+        assertTrue(RustCurlImpersonate.abiVersion() >= RciLibrary.ABI_VERSION);
+    }
+
+    @Test
+    void formBoundary() {
+        assertTrue(RustCurlImpersonate.formBoundary("chrome150", null).startsWith("------WebKitFormBoundary"));
+        assertTrue(RustCurlImpersonate.formBoundary("firefox147", null).startsWith("------geckoformboundary"));
+        assertTrue(RustCurlImpersonate.formBoundary("chrome150", "firefox").startsWith("------geckoformboundary"));
+        RciException error = assertThrows(RciException.class,
+                () -> RustCurlImpersonate.formBoundary("okhttp4_android", null));
+        assertTrue(error.getMessage().contains("no form_boundary"));
     }
 
     @Test
@@ -119,6 +131,25 @@ class RustCurlImpersonateTest {
     void unknownOptionIsRejected() {
         assertThrows(RciException.class,
                 () -> RustCurlImpersonate.client("chrome150", "{\"nonesuch\":true}"));
+        assertThrows(RciException.class,
+                () -> RustCurlImpersonate.client("chrome150",
+                        new RustCurlImpersonate.Settings().extra("timeoutms", 1000)));
+    }
+
+    @Test
+    void newOptionsReachTheHandle() {
+        try (RustCurlImpersonate.Client client =
+                     RustCurlImpersonate.client("chrome150", new RustCurlImpersonate.Settings()
+                             .proxies(Map.of("all", "http://127.0.0.1:1"))
+                             .proxyAuth("user", "pass")
+                             .noSystemProxy(true)
+                             .echConfig("AAAA"))) {
+            Map<String, Object> recorded = client.options();
+            assertEquals(Map.of("all", "http://127.0.0.1:1"), recorded.get("proxies"));
+            assertEquals(List.of("user", "pass"), recorded.get("proxy_auth"));
+            assertEquals(true, recorded.get("no_system_proxy"));
+            assertEquals("AAAA", recorded.get("ech_config"));
+        }
     }
 
     @Test
@@ -129,11 +160,22 @@ class RustCurlImpersonateTest {
     }
 
     @Test
-    void redirectNotFollowedByDefault() {
+    void redirectFollowedByDefault() {
         RustCurlImpersonate.Response reply =
                 RustCurlImpersonate.get("chrome150", BASE + "/redirect");
-        assertEquals(302, reply.status());
-        assertTrue(reply.url().endsWith("/redirect"));
+        assertEquals(200, reply.status());
+        assertTrue(reply.url().endsWith("/index.html"));
+    }
+
+    @Test
+    void followRedirectsFalseStopsAtTheFirstResponse() {
+        try (RustCurlImpersonate.Client client =
+                     RustCurlImpersonate.client("chrome150", new RustCurlImpersonate.Settings()
+                             .followRedirects(false))) {
+            RustCurlImpersonate.Response reply = client.get(BASE + "/redirect");
+            assertEquals(302, reply.status());
+            assertTrue(reply.url().endsWith("/redirect"));
+        }
     }
 
     @Test
@@ -164,6 +206,67 @@ class RustCurlImpersonateTest {
         RustCurlImpersonate.Profile record = RustCurlImpersonate.profileInfo("java_test_record");
         assertEquals("chrome150", record.wire());
         assertEquals("test", record.family());
+    }
+
+    @Test
+    void aStreamedUploadSendsTheBodyTheProducerYields() throws Exception {
+        try (RustCurlImpersonate.Client client =
+                     RustCurlImpersonate.client("chrome150")) {
+            java.util.List<byte[]> pieces = new java.util.ArrayList<>(java.util.List.of(
+                    "hello ".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    new byte[0],
+                    "streamed ".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    "body".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            java.util.Iterator<byte[]> iterator = pieces.iterator();
+            RustCurlImpersonate.Response reply = client.requestUpload(
+                    "POST", BASE + "/echo", () -> iterator.hasNext() ? iterator.next() : null, null);
+            Object echoed = reply.raw().get("body");
+            @SuppressWarnings("unchecked")
+            java.util.Map<String, Object> parsed = (java.util.Map<String, Object>) RciJson.parse(String.valueOf(echoed));
+            assertEquals("hello streamed body", parsed.get("body"));
+            @SuppressWarnings("unchecked")
+            java.util.Map<String, Object> headers = (java.util.Map<String, Object>) parsed.get("headers");
+            assertEquals("chunked", headers.get("transfer-encoding"));
+        }
+    }
+
+    @Test
+    void aFailingProducerRethrowsItsOwnException() throws Exception {
+        try (RustCurlImpersonate.Client client =
+                     RustCurlImpersonate.client("chrome150")) {
+            RciException failure = assertThrows(RciException.class, () -> client.requestUpload(
+                    "POST", BASE + "/echo", () -> {
+                        throw new RciException("the producer broke");
+                    }, null));
+            assertTrue(failure.getMessage().contains("the producer broke"), failure.getMessage());
+        }
+    }
+
+    @Test
+    void aBackgroundJobReturnsTheResponse() throws Exception {
+        try (RustCurlImpersonate.Client client =
+                     RustCurlImpersonate.client("chrome150")) {
+            try (RustCurlImpersonate.Job job = client.start("GET", BASE + "/index.html", null)) {
+                RustCurlImpersonate.Response reply = job.waitFor();
+                assertEquals(200, reply.status());
+            }
+        }
+    }
+
+    @Test
+    void aManuallySetCookieIsSentAndCanBeDeleted() throws Exception {
+        try (RustCurlImpersonate.Client client = RustCurlImpersonate.client("chrome150")) {
+            client.setCookie("sid", "manual", Map.of());
+            assertTrue(client.cookies().stream().anyMatch(row ->
+                    "sid".equals(row.get("name")) && "manual".equals(row.get("value"))), client.cookies().toString());
+            RustCurlImpersonate.Response echo = client.get(BASE + "/echo");
+            String echoed = String.valueOf(echo.raw().get("body"));
+            assertTrue(echoed.contains("sid=manual"), echoed);
+            assertEquals(1, client.deleteCookies("sid", null, null));
+            client.setCookie("a", "1", Map.of());
+            client.setCookie("b", "2", Map.of());
+            assertEquals(2, client.deleteCookies(null, null, null));
+        }
     }
 
     @Test

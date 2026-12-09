@@ -32,7 +32,7 @@ use rust_curl_impersonate::{redirect, Method, Profile, Version};
 
 /// ABI version reported by [`rci_version`]. Bump when a signature or an
 /// ownership rule changes.
-const ABI_VERSION: u32 = 5;
+const ABI_VERSION: u32 = 10;
 
 // The C ABI is append-only, and these pins make that a compile-time fact.
 //
@@ -69,12 +69,19 @@ pub struct RciClient {
 pub struct HandleInner {
     client: rust_curl_impersonate::Client,
     runtime: tokio::runtime::Runtime,
-    /// `false` makes every request stop at the first response.
+    /// `false` makes every request stop at the first response; `true` follows.
     follow_redirects: bool,
+    /// `true` when the handle's `allow_redirects` was `"firstonly"`, so every
+    /// request it sends runs with curl's `CURLFOLLOW_FIRSTONLY` unless the
+    /// request names a policy of its own.
+    follow_first_only: bool,
     /// Headers of the most recent response, for [`rci_client_last_headers`].
     last_headers: Mutex<Vec<(String, String)>>,
     /// The socket [`rci_websocket_open`] negotiated, if any.
     socket: Mutex<Option<rust_curl_impersonate::WebSocket>>,
+    /// The callbacks [`rci_websocket_open_with_callbacks`] registered, run by
+    /// [`rci_websocket_run`].
+    websocket_callbacks: Mutex<Option<WsCallbacks>>,
     /// The profile name and options the handle was built from, so a per-request
     /// TLS-list override can rebuild the client with everything else intact.
     profile: String,
@@ -257,7 +264,100 @@ fn unsupported_socket() -> String {
 }
 
 fn json_error(message: impl Into<String>) -> String {
-    serde_json::json!({ "error": message.into() }).to_string()
+    let message = message.into();
+    // The `kind` lets a binding raise the same exception type curl_cffi would
+    // (`Timeout`, `ConnectionError`, `SSLError`, ...). It is additive: a
+    // binding that only reads `error` keeps working.
+    serde_json::json!({ "error": message, "kind": classify_error_text(&message) }).to_string()
+}
+
+/// Map a transport error to the `kind` a curl_cffi-shaped binding raises.
+///
+/// The transport is wreq, whose `Error` already knows its own category
+/// (`is_timeout`/`is_connect`/`is_dns`/`is_tls`/...); this takes the string
+/// form because the ABI's error paths hand a `String` upward. The names are
+/// documented in `rci.h` so every binding classifies the same way.
+pub fn classify_error(err: &rust_curl_impersonate::Error) -> &'static str {
+    if err.is_timeout() {
+        "timeout"
+    } else if err.is_proxy_connect() {
+        "proxy"
+    } else if err.is_dns() {
+        "dns"
+    } else if err.is_tls() {
+        "ssl"
+    } else if err.is_connect() {
+        "connection"
+    } else if err.is_redirect() {
+        "too_many_redirects"
+    } else if err.is_body() {
+        "incomplete_read"
+    } else if err.is_decode() {
+        "content_decoding"
+    } else if err.is_builder() {
+        "invalid"
+    } else if err.is_request() {
+        "request"
+    } else {
+        "other"
+    }
+}
+
+/// A transport error with its category attached, for the message a binding
+/// branches on. The `kind` is the same word [`classify_error`] returns; the
+/// text is kept as-is so a caller that matches on wording still works.
+///
+/// The top-level message is often just `client error (Connect)` and the cause
+/// lives down the `source()` chain, so the category also reads the chain's
+/// wording (an expired certificate names itself there, not in `Display`).
+fn transport_error(err: &rust_curl_impersonate::Error) -> String {
+    let mut cause = err.to_string();
+    let mut source = std::error::Error::source(err);
+    while let Some(inner) = source {
+        cause.push_str(": ");
+        cause.push_str(&inner.to_string());
+        source = inner.source();
+    }
+    // `is_connect` is also true for a DNS failure, so the cause's wording gets
+    // the last word whenever the structured answer is the generic `connection`.
+    let kind = classify_error(err);
+    let kind = if kind == "connection" { classify_error_text(&cause) } else { kind };
+    let kind = if kind == "connection" && cause.to_ascii_lowercase().contains("dns") {
+        "dns"
+    } else {
+        kind
+    };
+    format!("{cause} [kind={kind}]")
+}
+
+/// The same classification from the message alone, for the paths that only
+/// kept the text. It reads the wording the ABI and wreq produce; the
+/// structured [`classify_error`] wins wherever the error itself is available.
+fn classify_error_text(message: &str) -> &'static str {
+    let text = message.to_ascii_lowercase();
+    // Order matters: a URL-shape problem is `invalid_url` even when the
+    // message also carries a `[kind=invalid]` suffix from a builder error.
+    if text.contains("international domain") || text.contains("invalid url") || text.contains("invalid uri") {
+        "invalid_url"
+    } else if text.contains("unsupported scheme") || text.contains("no scheme") || text.contains("is served by rci_ftp_get") {
+        "invalid_schema"
+    } else if text.contains("timed out") || text.contains("timeout") {
+        "timeout"
+    } else if text.contains("too many redirects") {
+        "too_many_redirects"
+    } else if text.contains("tls handshake") || text.contains("certificate") || text.contains("ssl") {
+        "ssl"
+    } else if text.contains("proxy") && text.contains("connect") {
+        "proxy"
+    } else if text.contains("dns") || text.contains("resolve") {
+        "dns"
+    } else if text.contains("connect") || text.contains("connection reset") || text.contains("connection closed") {
+        "connection"
+    } else if text.contains("builder error") {
+        "invalid"
+    } else {
+        "other"
+    }
 }
 
 /// The error object's shape, for the test that holds it against
@@ -336,17 +436,117 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Standard base64, no line breaks, with `=` padding.
+///
+/// ABI 9. The body travels as base64 rather than hex so a binding decodes it
+/// with its own standard library (`base64.b64decode`, `Buffer.from(...,"base64")`,
+/// `Base64.getDecoder()`, ...) in a few lines instead of hand-rolling a hex
+/// loop; a 2 MB binary body also halves the JSON it crosses the boundary in.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        let (a, b, c) = (group[0], group.get(1).copied(), group.get(2).copied());
+        let (x, y, z) = (a as u32, b.unwrap_or(0) as u32, c.unwrap_or(0) as u32);
+        let value = (x << 16) | (y << 8) | z;
+        out.push(ALPHABET[((value >> 18) & 0x3f) as usize] as char);
+        out.push(ALPHABET[((value >> 12) & 0x3f) as usize] as char);
+        if b.is_some() {
+            out.push(ALPHABET[((value >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if c.is_some() {
+            out.push(ALPHABET[(value & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 /// A body is text when it decodes as UTF-8 without loss; anything else goes
 /// out as hex so no byte is dropped.
+///
+/// ABI 9 adds two companion keys and changes nothing that already shipped:
+/// `body_base64` is the raw bytes, standard base64 (decodable with every
+/// language's standard library, and independent of whether the body is text),
+/// so a binding never hand-rolls a hex loop. `body` keeps the ABI 1–8
+/// contract exactly (UTF-8 text when `body_is_text`, lowercase hex otherwise).
 fn body_fields(bytes: &[u8]) -> serde_json::Value {
+    let encoded = base64(bytes);
     match std::str::from_utf8(bytes) {
-        Ok(text) => serde_json::json!({ "body": text, "body_is_text": true }),
-        Err(_) => serde_json::json!({ "body": hex(bytes), "body_is_text": false }),
+        Ok(text) => serde_json::json!({ "body": text, "body_is_text": true, "body_base64": encoded }),
+        Err(_) => serde_json::json!({ "body": hex(bytes), "body_is_text": false, "body_base64": encoded }),
     }
 }
 
 fn collect_headers(headers: &rust_curl_impersonate::header::HeaderMap) -> Vec<(String, String)> {
     headers.iter().map(|(name, value)| (name.as_str().to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned())).collect()
+}
+
+/// Run an [`RciHeadCallback`] with the response head, building the three
+/// temporary C strings it borrows. The pointers are valid for the call only,
+/// which is the documented contract; a callback that keeps them keeps its own
+/// copy. Both streaming entries (`rci_request_stream` and
+/// `rci_request_stream_with_options`) called the same ten lines.
+fn call_head_callback(
+    head: RciHeadCallback,
+    userdata: *mut std::ffi::c_void,
+    status: u16,
+    version: &str,
+    url: &str,
+    headers: &[(String, String)],
+) {
+    let version_c = CString::new(version).unwrap_or_default();
+    let url_c = CString::new(url).unwrap_or_default();
+    let headers_c = CString::new(serde_json::to_string(headers).unwrap_or_else(|_| "[]".to_string())).unwrap_or_default();
+    head(userdata, status, version_c.as_ptr(), url_c.as_ptr(), headers_c.as_ptr());
+}
+
+/// The fields a finished response contributes to the JSON object, read off a
+/// [`rust_curl_impersonate::Response`] before `bytes()` consumes it.
+struct ExchangeMeta {
+    status: u16,
+    version: Version,
+    final_url: String,
+    headers: Vec<(String, String)>,
+    remote: Option<std::net::SocketAddr>,
+    local: Option<std::net::SocketAddr>,
+    header_size: usize,
+    sent: Option<rust_curl_impersonate::SentRequest>,
+    bytes: Vec<u8>,
+}
+
+/// Read the response's status, version, URL, headers, peer/local address,
+/// header-block size, the request it sent, and the body, in one place.
+///
+/// Every request entry point (`rci_request_with_options`, `rci_request_upload`,
+/// `rci_request_stream_with_options`) extracted the same nine fields after
+/// `send()`, so the sequence lives here instead of three times.
+async fn exchange_meta(response: rust_curl_impersonate::Response) -> Result<ExchangeMeta, String> {
+    let status = response.status().as_u16();
+    let version = response.version();
+    let final_url = response.uri().to_string();
+    let headers = collect_headers(response.headers());
+    let remote = response.remote_addr();
+    let local = response.local_addr();
+    let header_size = header_bytes(status, version_name(version), response.headers());
+    // `sent_request` and `bytes` both borrow/consume the response, so read the
+    // former before the latter.
+    let sent = response.sent_request().cloned();
+    let bytes = response.bytes().await.map_err(|error| transport_error(&error))?;
+    Ok(ExchangeMeta {
+        status,
+        version,
+        final_url,
+        headers,
+        remote,
+        local,
+        header_size,
+        sent,
+        bytes: bytes.to_vec(),
+    })
 }
 
 /// `dns` accepts curl_cffi's two spellings: one comma-separated string, or an
@@ -418,8 +618,19 @@ struct Options {
     /// curl_cffi's `proxy_auth=`: `[user, password]` for the selected proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proxy_auth: Option<(String, String)>,
+    /// curl_cffi's `Session(allow_redirects=...)`: a bool, or a `CurlFollow`
+    /// name (`"safe"`, `"all"`, `"obeycode"`, `"firstonly"`) or its number.
+    /// `"firstonly"`
+    /// applies to every request the handle sends, the way curl_cffi forwards
+    /// the session's value into each request. `follow_redirects` is the ABI's
+    /// older spelling of the same key; both are read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    follow_redirects: Option<bool>,
+    follow_redirects: Option<AllowRedirects>,
+    /// curl_cffi's `Session.allow_redirects`, the same policy as
+    /// `follow_redirects` under the name a `requests`-shaped caller uses. When
+    /// both are given, `follow_redirects` wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allow_redirects: Option<AllowRedirects>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     follow_safe: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -427,18 +638,18 @@ struct Options {
     /// Added to every request. A `null` value (`["Content-Type", null]`) removes
     /// that preset header — curl_cffi's `headers={"Name": None}`; the empty
     /// string does the same, as it always has here.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_header_list")]
     headers: Option<Vec<(String, Option<String>)>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     split_cookies: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     http1_only: Option<bool>,
-    /// curl_cffi's `http_version`: `"1.1"`, `"2.0"`, `"2tls"`,
+    /// curl_cffi's `http_version`: `"1.0"`, `"1.1"`, `"2.0"`, `"2tls"`,
     /// `"2_prior_knowledge"`. HTTP/1.0 and HTTP/3 are not accepted here
     /// (the transport cannot write a 1.0 request line; HTTP/3 uses
     /// `rci_http3_get` or a per-request `http3` object). Overrides
     /// `http1_only` when both are given.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_http_version")]
     http_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     insecure: Option<bool>,
@@ -628,12 +839,14 @@ struct Options {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auth: Option<(String, String)>,
     /// Cookies to put in the jar before the first request (curl_cffi's
-    /// `Session(cookies=...)`): `[["name","value"], ...]`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `Session(cookies=...)`): `[["name","value"], ...]` or a JSON object
+    /// (ABI 11).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_pair_list")]
     cookies: Option<Vec<(String, String)>>,
     /// Query parameters added to every request on this handle, as
-    /// `[["k","v"], ...]` in order (curl_cffi's `Session(params=...)`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `[["k","v"], ...]` in order, or a JSON object (ABI 11); curl_cffi's
+    /// `Session(params=...)`.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_pair_list")]
     params: Option<Vec<(String, String)>>,
     /// A base URL: a relative request URL (`/path`, `path`) is resolved
     /// against it before the request is sent (curl_cffi's `base_url=`).
@@ -647,8 +860,9 @@ struct Options {
     /// `default_encoding`); UTF-8 when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_encoding: Option<String>,
-    /// Cap a followed redirect chain at this many hops.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Cap a followed redirect chain at this many hops; `-1` is unlimited
+    /// (curl_cffi's `max_redirects=-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "redirect_limit")]
     max_redirects: Option<usize>,
     /// In-memory response cache (curl_cffi's `cache=`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -657,6 +871,11 @@ struct Options {
     /// no Python-side queue, so chunking is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stream_buffer_chunks: Option<u32>,
+    /// ABI 10: cap a response body at this many bytes (`max_filesize`); `0` is
+    /// no cap. Enforced when the body is read, whichever handle or request
+    /// set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_filesize: Option<u64>,
     /// Record a verbose request/response trace in the response's `debug` array
     /// (curl_cffi's `debug=`, libcurl's `CURLOPT_VERBOSE`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -684,15 +903,26 @@ fn build_handle(name: &str, mut options: Options) -> Result<Box<RciClient>, Stri
     let terminated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let terminate_notify = std::sync::Arc::new(tokio::sync::Notify::new());
     let cache = options.cache.as_ref().and_then(CacheStore::from_spec);
-    let follow = options.follow_redirects.unwrap_or(true);
+    // A handle's `allow_redirects`: a bool, or a CurlFollow name. "firstonly"
+    // follows AND drops the caller's method after the first hop, so it needs
+    // both flags; "safe" is handled by `follow_safe` and follows here too;
+    // "all"/"obeycode" follow like `true`.
+    let (follow, follow_first_only) = match &options.follow_redirects {
+        None => (true, false),
+        Some(AllowRedirects::Bool(follow)) => (*follow, false),
+        Some(AllowRedirects::Named(mode)) if mode.eq_ignore_ascii_case("firstonly") => (true, true),
+        Some(AllowRedirects::Named(_)) => (true, false),
+    };
     let profile = Profile::find(name).ok_or_else(|| format!("unknown profile {name}"))?;
     Ok(Box::new(RciClient {
         __inner: std::sync::Arc::new(HandleInner {
             client,
             runtime,
             follow_redirects: follow,
+            follow_first_only,
             last_headers: Mutex::new(Vec::new()),
             socket: Mutex::new(None),
+            websocket_callbacks: Mutex::new(None),
             // The preset whose bytes this handle sends: an alias resolves to its
             // base, so `rci_client_profile` can be compared with what is on the
             // wire rather than with the name the caller happened to pass.
@@ -746,7 +976,7 @@ fn apply_client_http_version(
         "2tls" | "2_tls" | "v2tls" => Ok(builder.http2_only(true).https_only(true)),
         "2_prior_knowledge" | "2-prior-knowledge" | "h2c" => Ok(builder.http2_only(true)),
         "1.0" | "http/1.0" | "v1_0" => {
-            Err("http_version 1.0 is not supported: the transport always writes an HTTP/1.1 request line".to_string())
+            Err("http_version 1.0 is not supported for a handle: a handle is rebuilt around its own client".to_string())
         }
         "3" | "http/3" | "h3" | "v3" | "3only" | "v3only" => {
             Err("http_version 3 is not supported by a regular request: use rci_http3_get or the per-request http3 object".to_string())
@@ -771,13 +1001,20 @@ fn apply_request_http_version(
         }
         "2tls" | "2_tls" | "v2tls" if https => Ok(request.set_version(Version::HTTP_2)),
         "2tls" | "2_tls" | "v2tls" => Err("http_version 2tls only applies to https URLs".to_string()),
-        "1.0" | "http/1.0" | "v1_0" => {
-            Err("http_version 1.0 is not supported: the transport always writes an HTTP/1.1 request line".to_string())
-        }
-        "3" | "http/3" | "h3" | "v3" | "3only" | "v3only" => {
-            Err("http_version 3 is not supported by a regular request: use the per-request http3 object".to_string())
-        }
-        other => Err(format!("http_version must be 1.1, 2.0, 2tls or 2_prior_knowledge, not {other:?}")),
+        // The transport writes the request line from the request's version,
+        // and `RequestBuilder::set_version` now also sets the http::Request
+        // copy (vendored wreq used to leave it at 1.1).
+        "1.0" | "http/1.0" | "v1_0" => Ok(request.set_version(Version::HTTP_10)),
+        // `http_version: "v3"`/`"v3only"` asked for HTTP/3, which the
+        // HTTP/3 path above already tried. Reaching here means that path fell
+        // back (a cleartext URL, or a QUIC failure with `v3`), or the caller
+        // named a version the transport cannot write over TCP. The transport
+        // keeps the client's HTTP/2-or-1.1 choice, which is curl's
+        // CURL_HTTP_VERSION_V3 fallback, so "3" is a no-op here.
+        "3" | "http/3" | "h3" | "v3" | "3only" | "v3only" => Ok(request),
+        other => Err(format!(
+            "http_version must be 1.0, 1.1, 2.0, 2tls or 2_prior_knowledge, not {other:?}"
+        )),
     }
 }
 
@@ -820,8 +1057,13 @@ fn build_client(
     }
     // curl_cffi follows redirects by default (`allow_redirects=True`); the
     // no-follow policy is opt-in through `follow_redirects: false` or a
-    // per-request `allow_redirects`.
-    let follow = options.follow_redirects.unwrap_or(true);
+    // per-request `allow_redirects`. A CurlFollow name follows; `"firstonly"`
+    // additionally drops the method after the first hop, a per-request switch.
+    let follow = match &options.follow_redirects {
+        None => true,
+        Some(AllowRedirects::Bool(follow)) => *follow,
+        Some(AllowRedirects::Named(_)) => true,
+    };
     if follow {
         builder = builder.follow_safe(options.follow_safe.unwrap_or(false));
     }
@@ -1046,20 +1288,40 @@ fn build_client(
     if let Some(enabled) = options.proxy_credential_no_reuse {
         builder = builder.proxy_credential_no_reuse(enabled);
     }
+    // Validate the retry knobs whether or not `retry` is given: a misspelled
+    // `retry_backoff` next to `retry_statuses` alone would otherwise be
+    // accepted and ignored, which a binding pass-through cannot see.
+    let retry_backoff = match options.retry_backoff.as_deref() {
+        None | Some("linear") => None,
+        Some("exponential") => Some(rust_curl_impersonate::RetryBackoff::Exponential),
+        Some(other) => return Err(format!("retry_backoff must be \"linear\" or \"exponential\", not {other:?}")),
+    };
     if let Some(times) = options.retry {
+        // curl_cffi's `RetryStrategy.count` is a plain count ("retry N times"),
+        // not a retry budget: `no_budget()` keeps every attempt HTTP/2 errors
+        // would otherwise throttle. The protocol-nack classifier is a
+        // pass-through only when `retry_statuses` is empty; with statuses, the
+        // classifier is the full one, so a transport failure still retries.
+        let retryable_statuses = options.retry_statuses.clone().filter(|statuses| !statuses.is_empty());
         let mut policy = rust_curl_impersonate::RetryPolicy::default()
+            .no_budget()
             .max_retries_per_request(times)
             .delay(std::time::Duration::from_millis(options.retry_delay_ms.unwrap_or(0)))
             .jitter(std::time::Duration::from_millis(options.retry_jitter_ms.unwrap_or(0)));
-        policy = match options.retry_backoff.as_deref() {
-            None | Some("linear") => policy,
-            Some("exponential") => policy.backoff(rust_curl_impersonate::RetryBackoff::Exponential),
-            Some(other) => return Err(format!("retry_backoff must be \"linear\" or \"exponential\", not {other:?}")),
-        };
-        if let Some(statuses) = options.retry_statuses.as_deref().filter(|statuses| !statuses.is_empty()) {
-            let wanted: Vec<u16> = statuses.to_vec();
+        if let Some(backoff) = retry_backoff {
+            policy = policy.backoff(backoff);
+        }
+        if let Some(statuses) = retryable_statuses {
             policy = policy.classify_fn(move |call| {
-                if call.status().is_some_and(|status| wanted.contains(&status.as_u16())) {
+                if let Some(status) = call.status() {
+                    if statuses.contains(&status.as_u16()) {
+                        call.retryable()
+                    } else {
+                        call.success()
+                    }
+                } else if call.error().is_some() {
+                    // A failed send is a transient protocol error; `retry`
+                    // covers it even when only statuses were listed.
                     call.retryable()
                 } else {
                     call.success()
@@ -1104,6 +1366,16 @@ fn parse_dns_servers(entries: &[String]) -> Result<Vec<SocketAddr>, String> {
 
 fn curl_option_code(key: &str) -> Result<u32, String> {
     key.trim().parse().map_err(|_| format!("curl_options key {key:?} is not a CURLOPT number"))
+}
+
+/// `CURLOPT_HTTP_VERSION` (84): 1/2 request HTTP/1.x (so `http1_only` is true),
+/// 3/4 allow HTTP/2 (false). Any other value is not a version this ABI writes.
+fn curl_option_http1_only(value: &serde_json::Value, code: u32) -> Result<bool, String> {
+    match curl_option_i64(value, code)? {
+        1 | 2 => Ok(true),
+        3 | 4 => Ok(false),
+        other => Err(format!("CURLOPT {code}: HTTP version {other} is not supported")),
+    }
 }
 
 fn curl_option_bool(value: &serde_json::Value, code: u32) -> Result<bool, String> {
@@ -1216,7 +1488,7 @@ impl Options {
                 155 => self.timeout_ms = Some(curl_option_i64(&value, code)?.max(0) as u64),
                 78 => self.connect_timeout_ms = Some(curl_option_i64(&value, code)?.max(0) as u64 * 1000),
                 156 => self.connect_timeout_ms = Some(curl_option_i64(&value, code)?.max(0) as u64),
-                52 => self.follow_redirects = Some(curl_option_bool(&value, code)?),
+                52 => self.follow_redirects = Some(AllowRedirects::Bool(curl_option_bool(&value, code)?)),
                 68 => self.max_redirects = Some(curl_option_i64(&value, code)?.max(0) as usize),
                 64 => {
                     if !curl_option_bool(&value, code)? {
@@ -1228,11 +1500,7 @@ impl Options {
                         self.insecure = Some(true);
                     }
                 }
-                84 => match curl_option_i64(&value, code)? {
-                    1 | 2 => self.http1_only = Some(true),
-                    3 | 4 => self.http1_only = Some(false),
-                    other => return Err(format!("CURLOPT 84: HTTP version {other} is not supported")),
-                },
+                84 => self.http1_only = Some(curl_option_http1_only(&value, code)?),
                 10004 => self.proxy = Some(curl_option_str(&value, code)?),
                 10006 => self.proxy_auth = Some(split_user_password(&curl_option_str(&value, code)?)),
                 10175 => {
@@ -1288,11 +1556,7 @@ impl RequestOptions {
                 155 => self.timeout_ms = Some(curl_option_i64(&value, code)?.max(0) as u64),
                 52 => self.allow_redirects = Some(AllowRedirects::Bool(curl_option_bool(&value, code)?)),
                 68 => self.max_redirects = Some(curl_option_i64(&value, code)?.max(0) as usize),
-                84 => match curl_option_i64(&value, code)? {
-                    1 | 2 => self.http1_only = Some(true),
-                    3 | 4 => self.http1_only = Some(false),
-                    other => return Err(format!("CURLOPT 84: HTTP version {other} is not supported")),
-                },
+                84 => self.http1_only = Some(curl_option_http1_only(&value, code)?),
                 10004 => self.proxy = Some(curl_option_str(&value, code)?),
                 10006 => self.proxy_auth = Some(split_user_password(&curl_option_str(&value, code)?)),
                 10175 => {
@@ -1312,10 +1576,10 @@ impl RequestOptions {
                 10211 => self.dns = Some(DnsServers::One(curl_option_str(&value, code)?)),
                 10279 => self.doh_url = Some(curl_option_str(&value, code)?),
                 10083 => self.ciphers = Some(curl_option_str(&value, code)?),
-                10018 => push_request_header(&mut self.headers, "User-Agent", curl_option_str(&value, code)?),
-                10016 => push_request_header(&mut self.headers, "Referer", curl_option_str(&value, code)?),
-                10102 => push_request_header(&mut self.headers, "Accept-Encoding", curl_option_str(&value, code)?),
-                10022 => push_request_header(&mut self.headers, "Cookie", curl_option_str(&value, code)?),
+                10018 => push_option_header(&mut self.headers, "User-Agent", curl_option_str(&value, code)?),
+                10016 => push_option_header(&mut self.headers, "Referer", curl_option_str(&value, code)?),
+                10102 => push_option_header(&mut self.headers, "Accept-Encoding", curl_option_str(&value, code)?),
+                10022 => push_option_header(&mut self.headers, "Cookie", curl_option_str(&value, code)?),
                 10005 => self.auth = Some(split_user_password(&curl_option_str(&value, code)?)),
                 10023 => self.headers.get_or_insert_with(Vec::new).extend(curl_option_headers(&value, code)?),
                 10025 => self.cert_pem_base64 = Some(read_certificate_file(&curl_option_str(&value, code)?, code)?),
@@ -1329,10 +1593,6 @@ impl RequestOptions {
         }
         Ok(())
     }
-}
-
-fn push_request_header(headers: &mut Option<Vec<(String, Option<String>)>>, name: &str, value: String) {
-    headers.get_or_insert_with(Vec::new).push((name.to_string(), Some(value)));
 }
 
 fn parse_dns_server(entry: &str) -> Result<SocketAddr, String> {
@@ -1519,17 +1779,42 @@ pub extern "C" fn rci_client_new_with_options(profile: *const c_char, options_js
             pointer if pointer.is_null() => Options::default(),
             pointer => {
                 let text = unsafe { opt_str(pointer) }?;
-                if text.trim().is_empty() {
-                    Options::default()
-                } else {
-                    serde_json::from_str::<Options>(text).map_err(|error| format!("invalid options: {error}"))?
-                }
+                parse_handle_options(text)?
             }
         };
         off_runtime(|| build_handle(name, options))
     }))
     .unwrap_or_else(|_| Err("panic in rust-curl-impersonate".to_string()));
     finish_handle(result)
+}
+
+/// Parse the `options_json` a handle is built from, folding the curl_cffi
+/// spellings (`timeout`, `verify`, `cert`, `trust_env`, `allow_redirects`,
+/// `extra_fp`, `retry` and the nested `curl_cffi` object) into [`Options`]
+/// keys before the strict struct deserializes them. ABI 11.
+fn parse_handle_options(text: &str) -> Result<Options, String> {
+    if text.trim().is_empty() {
+        return Ok(Options::default());
+    }
+    let mut value: serde_json::Value = serde_json::from_str(text).map_err(|error| format!("invalid options: {error}"))?;
+    normalize_handle_level(&mut value)?;
+    serde_json::from_value(value).map_err(|error| format!("invalid options: {error}"))
+}
+
+/// ABI 11: the handle-level half of [`normalize_request_level`]. The handle
+/// accepts the same curl_cffi spellings plus `trust_env` and a `RetryStrategy`
+/// object; a `curl_cffi` object on the handle is the caller's raw curl_cffi
+/// `Session(...)` arguments.
+fn normalize_handle_level(value: &mut serde_json::Value) -> Result<(), String> {
+    let Some(object) = value.as_object_mut() else {
+        return Err("options must be a JSON object".to_string());
+    };
+    if let Some(inner) = object.get_mut("curl_cffi").map(std::mem::take) {
+        object.remove("curl_cffi");
+        apply_curl_cffi_object_into(inner, object, true)?;
+    }
+    fold_request_aliases(object, true)?;
+    Ok(())
 }
 
 /// ABI 1, added 2026-11-12.
@@ -1599,6 +1884,10 @@ pub extern "C" fn rci_request_with(
             if text.trim().is_empty() {
                 return Ok(Vec::new());
             }
+            // `rci_request_with` adds headers only (its signature carries no
+            // removal marker), so a `[[name, value], ...]` pair list is the
+            // shape; the options-carrying path is the one that reads objects,
+            // lines and null-as-remove.
             serde_json::from_str::<Vec<(String, String)>>(text).map_err(|error| format!("invalid headers_json: {error}"))
         })(),
     };
@@ -1689,6 +1978,8 @@ pub extern "C" fn rci_request_stream(
                 let mut request = handle.client.request(method, url);
                 if !handle.follow_redirects {
                     request = request.redirect(redirect::Policy::none());
+                } else if handle.follow_first_only {
+                    request = request.follow_method(rust_curl_impersonate::FollowMethod::FirstOnly);
                 }
                 if let Some(proxy) = proxy.as_deref() {
                     request = request.proxy(proxy_with_auth(proxy, proxy_auth.as_ref())?);
@@ -1715,20 +2006,14 @@ pub extern "C" fn rci_request_stream(
                 let final_url = response.uri().to_string();
                 let headers = collect_headers(response.headers());
                 *handle.last_headers.lock().expect("last headers") = headers.clone();
+                // ABI 12: the response's `Set-Cookie` fields, parsed by the
+                // library's RFC 6265 code, exactly as `rci_request_with_options`
+                // reports them — so a streaming consumer reads the same
+                // attribute rows instead of re-splitting the header in its own
+                // language. Computed before the body is drained.
+                let cookies = response_cookies(&final_url, &headers);
                 if let Some(head) = head {
-                    // The pointers are valid for this call only, which is the
-                    // documented contract; a callback that keeps them keeps
-                    // its own copy.
-                    let version_c = CString::new(version).unwrap_or_default();
-                    let url_c = CString::new(final_url.clone()).unwrap_or_default();
-                    let headers_c = CString::new(serde_json::to_string(&headers).unwrap_or_else(|_| "[]".to_string())).unwrap_or_default();
-                    head(
-                        userdata as *mut std::ffi::c_void,
-                        status,
-                        version_c.as_ptr(),
-                        url_c.as_ptr(),
-                        headers_c.as_ptr(),
-                    );
+                    call_head_callback(head, userdata as *mut std::ffi::c_void, status, version, &final_url, &headers);
                 }
                 let mut body = response.bytes_stream();
                 use futures_util::StreamExt;
@@ -1747,7 +2032,7 @@ pub extern "C" fn rci_request_stream(
                         }
                     }
                 }
-                Ok("{}".to_string())
+                Ok(serde_json::json!({ "cookies": cookies }).to_string())
             })
         })
     }));
@@ -1756,18 +2041,249 @@ pub extern "C" fn rci_request_stream(
 
 /// The handle-level Basic credentials, when it has any.
 fn handle_auth(handle: &RciClient) -> Option<(String, String)> {
+    handle_inner_auth(handle)
+}
+
+/// The same, for a caller that holds the shared state rather than the
+/// `RciClient` wrapper (a job's worker thread, or `request_with_options_inner`).
+fn handle_inner_auth(handle: &HandleInner) -> Option<(String, String)> {
     match handle.options.lock() {
         Ok(options) => options.auth.clone(),
         Err(poisoned) => poisoned.into_inner().auth.clone(),
     }
 }
 
-/// curl_cffi's `allow_redirects`: a boolean, or `"safe"` for GET/HEAD only.
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(untagged)]
+/// curl_cffi's `allow_redirects`: a boolean, the `CurlFollow` constant as its
+/// libcurl number (1 all, 2 obeycode, 3 firstonly, 4 safe), or that constant's
+/// name. `firstonly` is curl's `CURLFOLLOW_FIRSTONLY`: the caller's method
+/// applies to the first request only, and a followed 301/302 drops it.
+///
+/// ABI 11: the number and the name are both read here, because every binding
+/// used to translate curl's `CurlFollow` enum itself before handing a name
+/// over. An unknown number or name is still an error.
+#[derive(Clone, Debug, PartialEq)]
 enum AllowRedirects {
     Bool(bool),
     Named(String),
+}
+
+impl AllowRedirects {
+    /// libcurl's `CURLFOLLOW_*` numbers: 1 all, 2 obeycode, 3 firstonly,
+    /// 4 safe. A number outside that set is not a redirect policy.
+    fn from_number(number: i64) -> Result<Self, String> {
+        match number {
+            1 => Ok(AllowRedirects::Named("all".to_string())),
+            2 => Ok(AllowRedirects::Named("obeycode".to_string())),
+            3 => Ok(AllowRedirects::Named("firstonly".to_string())),
+            4 => Ok(AllowRedirects::Named("safe".to_string())),
+            other => Err(format!(
+                "allow_redirects number {other} is not CURLFOLLOW_ALL(1), OBEYCODE(2), FIRSTONLY(3) or SAFE(4)"
+            )),
+        }
+    }
+
+    /// The policy as curl_cffi spells it in a `curl_cffi` object: `true`,
+    /// `false`, or one of `all`/`obeycode`/`firstonly`/`safe`.
+    fn canonical(&self) -> Result<Self, String> {
+        const NAMES: [&str; 4] = ["all", "obeycode", "firstonly", "safe"];
+        match self {
+            AllowRedirects::Bool(_) => Ok(self.clone()),
+            AllowRedirects::Named(name) => {
+                let normalized = name.trim().to_ascii_lowercase();
+                NAMES
+                    .iter()
+                    .find(|candidate| **candidate == normalized)
+                    .map(|spelling| AllowRedirects::Named(spelling.to_string()))
+                    .ok_or_else(|| {
+                        format!("allow_redirects must be true, false, \"safe\", \"all\", \"obeycode\" or \"firstonly\", not {name:?}")
+                    })
+            }
+        }
+    }
+}
+
+/// The redirect policy type refuses to keep a raw `CurlFollow` number: it
+/// canonicalizes on the way in, so every consumer sees a bool or a name.
+impl<'de> serde::Deserialize<'de> for AllowRedirects {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Number(i64),
+            Named(String),
+        }
+        match Raw::deserialize(deserializer)? {
+            Raw::Bool(value) => Ok(AllowRedirects::Bool(value)),
+            Raw::Number(number) => AllowRedirects::from_number(number).map_err(serde::de::Error::custom),
+            Raw::Named(name) => AllowRedirects::Named(name).canonical().map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+impl serde::Serialize for AllowRedirects {
+    /// Always the canonical spelling (a bool or a name), never the raw number.
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            AllowRedirects::Bool(value) => serializer.serialize_bool(*value),
+            AllowRedirects::Named(name) => serializer.serialize_str(name),
+        }
+    }
+}
+
+/// A header list: `[["name", "v"|null], ...]`, a JSON object, or curl_cffi's
+/// `["Name: v", ...]` lines. ABI 11, so a `requests`-shaped binding stops
+/// flattening a dict or a line list to pairs in its own language.
+fn deserialize_header_list<'de, D>(deserializer: D) -> Result<Option<HeaderListOut>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = <Option<serde_json::Value> as serde::Deserialize>::deserialize(deserializer)?;
+    let Some(value) = value else { return Ok(None) };
+    Ok(Some(json_pairs_optional(&value).map_err(serde::de::Error::custom)?))
+}
+
+/// `json_pairs` for a value that also accepts `null` entries (a removed header).
+fn json_pairs_optional(value: &serde_json::Value) -> Result<Vec<(String, Option<String>)>, String> {
+    match value {
+        serde_json::Value::Object(object) => Ok(object.iter().map(|(name, value)| (name.clone(), optional_text(value))).collect()),
+        serde_json::Value::Array(list) => list
+            .iter()
+            .map(|item| match item {
+                serde_json::Value::Array(pair) if pair.len() >= 2 => {
+                    Ok((pair[0].as_str().unwrap_or_default().to_string(), optional_text(&pair[1])))
+                }
+                serde_json::Value::Object(pair) => Ok((
+                    pair.get("name").map(value_text).unwrap_or_default(),
+                    pair.get("value").map(optional_text).unwrap_or_default(),
+                )),
+                serde_json::Value::String(line) => {
+                    let (name, value) = line.split_once(':').unwrap_or((line.as_str(), ""));
+                    Ok((name.trim().to_string(), Some(value.trim().to_string())))
+                }
+                _ => Err("expected a [name, value] pair or a \"Name: value\" line".to_string()),
+            })
+            .collect(),
+        _ => Err("expected an object or an array of pairs".to_string()),
+    }
+}
+
+/// Value text for headers: `null` is "no value" (remove), anything else its
+/// JSON text.
+fn optional_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Null => None,
+        other => Some(value_text(other)),
+    }
+}
+
+/// A name/value list: pairs or a JSON object, flattened in key order (ABI 11).
+fn deserialize_pair_list<'de, D>(deserializer: D) -> Result<Option<Vec<(String, String)>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = <Option<serde_json::Value> as serde::Deserialize>::deserialize(deserializer)?;
+    let Some(value) = value else { return Ok(None) };
+    Ok(Some(json_pairs(&value).map_err(serde::de::Error::custom)?))
+}
+
+/// curl's `CURL_HTTP_VERSION_*` number or curl_cffi's `"v1"`-style name -> the
+/// ABI's version string, so a binding stops translating the enum itself.
+fn deserialize_http_version<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = <Option<serde_json::Value> as serde::Deserialize>::deserialize(deserializer)?;
+    let Some(value) = value else { return Ok(None) };
+    Ok(curl_cffi_http_version(&value).or_else(|| value.as_str().map(str::to_string)))
+}
+
+/// Multipart fields: the ABI's `[name, value, [file_name, mime]|null]` triples,
+/// or curl_cffi's `files={"name": (file_name, bytes)}` mapping / `{"name":
+/// bytes}` / `["name", value, [file_name, mime]]` list (ABI 11).
+fn deserialize_multipart_fields<'de, D>(deserializer: D) -> Result<Option<Vec<MultipartField>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = <Option<serde_json::Value> as serde::Deserialize>::deserialize(deserializer)?;
+    let Some(value) = value else { return Ok(None) };
+    Ok(Some(json_multipart_fields(&value).map_err(serde::de::Error::custom)?))
+}
+
+/// A mapping or list of multipart parts as `[(name, value, file)]`. A string
+/// value is a plain text field; a `[file_name, mime]` pair's first element is
+/// the part's `Content-Type`; a list item of `[name, value, [file_name, mime]]`
+/// is read verbatim (the ABI's own spelling), so both sides agree.
+fn json_multipart_fields(value: &serde_json::Value) -> Result<Vec<MultipartField>, String> {
+    // The ABI's own part: `[name, value, [file_name, mime]|null]`. `value` is
+    // base64 (or `@path` to stream), and a `[file_name, mime]` triple names the
+    // file and its Content-Type; `null` is a plain text field.
+    fn triple(item: &serde_json::Value) -> Result<MultipartField, String> {
+        let pair = item.as_array().ok_or_else(|| "files item must be [name, value, [file_name, mime]|null]".to_string())?;
+        if pair.len() < 2 {
+            return Err("files item must be [name, value, [file_name, mime]|null]".to_string());
+        }
+        let name = pair[0].as_str().unwrap_or_default().to_string();
+        let value = match &pair[1] {
+            serde_json::Value::String(text) => text.clone(),
+            other => value_text(other),
+        };
+        let file = match pair.get(2) {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Array(descriptor)) => Some((
+                descriptor.first().and_then(serde_json::Value::as_str).unwrap_or(&name).to_string(),
+                descriptor.get(1).and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
+            )),
+            Some(other) => {
+                return Err(format!(
+                    "files[{name:?}]: the file descriptor must be [file_name, mime] or null, not {other}"
+                ))
+            }
+        };
+        Ok((name, value, file))
+    }
+    /// curl_cffi's mapping value: `(file_name, bytes)`, a bare `bytes` string
+    /// (a file with no file name), `(file_name, mime, bytes)`, or an `@path`.
+    /// Everything under `files=` is a file part, as in curl_cffi.
+    fn mapping_part(name: &str, value: &serde_json::Value) -> Result<MultipartField, String> {
+        match value {
+            serde_json::Value::Array(pair) => {
+                let file_name = pair.first().and_then(serde_json::Value::as_str).unwrap_or(name).to_string();
+                // `(file_name, mime, bytes)` when the middle element looks like
+                // a mime; curl_cffi itself uses `(file_name, bytes)`.
+                let (mime, payload) = match (pair.get(1), pair.get(2)) {
+                    (Some(second), Some(third)) if second.as_str().is_some_and(|text| text.contains('/')) => {
+                        (second.as_str().unwrap_or_default().to_string(), third.clone())
+                    }
+                    (Some(second), _) => (String::new(), second.clone()),
+                    (None, _) => (String::new(), serde_json::Value::Null),
+                };
+                let text = match &payload {
+                    serde_json::Value::String(text) => text.clone(),
+                    other => value_text(other),
+                };
+                Ok((name.to_string(), text, Some((file_name, mime))))
+            }
+            other => {
+                let text = match other {
+                    serde_json::Value::String(text) => text.clone(),
+                    value => value_text(value),
+                };
+                Ok((name.to_string(), text, Some((name.to_string(), String::new()))))
+            }
+        }
+    }
+    match value {
+        serde_json::Value::Object(object) => object.iter().map(|(name, value)| mapping_part(name, value)).collect(),
+        serde_json::Value::Array(list) => list.iter().map(triple).collect(),
+        other => Err(format!("files must be an object or a list of triples, not {other}")),
+    }
 }
 
 /// Resolve `url` against the handle's `base_url` when it is relative.
@@ -1775,6 +2291,39 @@ enum AllowRedirects {
 /// A URL with a scheme is sent as-is. `/path` keeps the base's scheme, host and
 /// port; `path` (no leading slash) is joined onto the base's directory, the
 /// way `urljoin` does.
+/// Resolve `url` against a request-level `base_url`, falling back to the
+/// handle's own `base_url` (and its `params`) when the request names none.
+fn resolve_request_url_with(handle: &HandleInner, url: &str, request_base: Option<&str>) -> String {
+    match request_base {
+        Some(base) => join_base_url(base, url),
+        None => resolve_request_url(handle, url),
+    }
+}
+
+/// Join a relative `url` onto `base` the way RFC 3986 §5.2 does — the rule
+/// `urllib.parse.urljoin` and curl_cffi's `base_url` implement — without the
+/// handle's `params` (a request that names its own `base_url` names its own
+/// query too).
+///
+/// A URL with a scheme, or a network-path reference (`//host/x`), is returned
+/// as written. `/path` takes the base's scheme/host/port and replaces its path
+/// (`..`/`.` are normalized). A bare relative path joins onto the base's
+/// directory and replaces its query. This used to be a naive string concat,
+/// which mis-resolved `base?token=1` + `x` and `base` + `/x` and never
+/// normalized `..` — every `requests`-shaped wrapper compensated with its own
+/// `urljoin`, so the concat was dead weight. The real algorithm belongs here.
+fn join_base_url(base: &str, url: &str) -> String {
+    let Ok(base) = url::Url::parse(base) else {
+        return url.to_string();
+    };
+    // `Url::join` is RFC 3986 §5.3 (it normalizes dot segments, replaces the
+    // path for an absolute one, drops the query for a bare path, and keeps an
+    // absolute/fragment-only reference as written). A reference it rejects is
+    // most likely already an absolute URL the transport understands, so it is
+    // sent as written.
+    base.join(url).map(|joined| joined.to_string()).unwrap_or_else(|_| url.to_string())
+}
+
 fn resolve_request_url(handle: &HandleInner, url: &str) -> String {
     let (base, params) = match handle.options.lock() {
         Ok(options) => (options.base_url.clone(), options.params.clone()),
@@ -1788,16 +2337,12 @@ fn resolve_request_url(handle: &HandleInner, url: &str) -> String {
         None => url,
     };
     let Some(base) = base else { return with_params(url.to_string()) };
+    // An absolute URL keeps the handle's `params` applied; a relative one
+    // resolves first, then takes them.
     if url.contains("://") || url.starts_with("//") {
         return url.to_string();
     }
-    let base = base.trim_end_matches('/');
-    if url.starts_with('/') {
-        return with_params(format!("{base}{url}"));
-    }
-    // A relative path joins onto the base's directory, of which `base` with
-    // one trailing slash added is the whole of it.
-    with_params(format!("{base}/{url}"))
+    with_params(join_base_url(&base, url))
 }
 
 /// Run a request future, but stop it when the handle is terminated.
@@ -1915,9 +2460,42 @@ fn redirect_history_json(lines: &[String]) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// A `Set-Cookie` field as the response reports it, parsed with the library's
+/// own RFC 6265 code so every binding sees the same attributes without
+/// re-implementing the parse in its own language.
+///
+/// `uri` is the URL that produced the response: it supplies the default path
+/// and the origin a `Domain=` must match. `expires` is a Unix time, `0` for a
+/// session cookie.
+fn response_cookies(final_url: &str, headers: &[(String, String)]) -> Vec<serde_json::Value> {
+    let Ok(uri) = final_url.parse::<rust_curl_impersonate::Uri>() else {
+        return Vec::new();
+    };
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+        .filter_map(|(_, value)| rust_curl_impersonate::parse_set_cookie(&uri, value))
+        .map(|cookie| {
+            serde_json::json!({
+                "name": cookie.name,
+                "value": cookie.value,
+                "domain": cookie.domain,
+                "path": cookie.path,
+                "secure": cookie.secure,
+                "http_only": cookie.http_only,
+                "host_only": cookie.host_only,
+                "expires": cookie.expires,
+            })
+        })
+        .collect()
+}
+
 impl FetchedResponse {
     fn json(&self, meta: &ResponseMeta<'_>) -> String {
-        let (text, encoding, distinct) = decode_body_text(&self.bytes, &self.headers, meta.default_encoding);
+        let (decoded_text, encoding, distinct) = {
+            let (text, encoding, distinct) = decode_body_text(&self.bytes, &self.headers, meta.default_encoding);
+            (text, encoding, distinct)
+        };
         let mut object = serde_json::json!({
             "status": self.status,
             "version": version_name(self.version),
@@ -1925,6 +2503,10 @@ impl FetchedResponse {
             "headers": self.headers,
             "ok": (200..400).contains(&self.status),
             "reason": status_reason(self.status),
+            // curl_cffi's Response.cookies, parsed from the response's
+            // `Set-Cookie` fields with the library's RFC 6265 code, so a
+            // binding never re-implements the attribute parse.
+            "cookies": response_cookies(&self.final_url, &self.headers),
             // curl_cffi's Response.request: what the transport actually sent.
             "request": sent_request_json(self.request.as_ref(), self.upload_size),
             "request_size": self.request_size,
@@ -1935,7 +2517,12 @@ impl FetchedResponse {
             // The decoded body when it differs from `body` (a non-UTF-8
             // charset, or bytes UTF-8 could not carry); null when `body`
             // already is the text.
-            "text": distinct.then_some(text),
+            "text": distinct.then(|| decoded_text.clone()),
+            // ABI 9: the final text, always a string — `body` when the body is
+            // UTF-8, otherwise the charset-decoded form above. curl_cffi's
+            // `Response.text` is exactly this, so a binding returns it as-is
+            // instead of branching on four keys.
+            "decoded_text": decoded_text,
             "encoding": encoding,
             "cached": meta.cached,
             "infos": curl_infos_json(meta.curl_infos, self, meta.used_proxy),
@@ -2187,6 +2774,16 @@ fn logging_redirect_policy(log: std::sync::Arc<Mutex<Vec<String>>>, limit: usize
     })
 }
 
+/// `max_redirects`: a hop count, or `-1` for unlimited. curl_cffi spells
+/// "unlimited" `-1`; a plain `usize` would reject it at parse time.
+fn redirect_limit<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = <Option<i64> as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(value.map(|hops| if hops < 0 { usize::MAX } else { hops as usize }))
+}
+
 /// The handle's options, cloned out of the lock.
 fn handle_option_snapshot(handle: &HandleInner) -> Options {
     match handle.options.lock() {
@@ -2278,6 +2875,7 @@ fn derived_client(handle: &HandleInner, options: &RequestOptions) -> Result<Opti
         && options.pkcs12_base64.is_none()
         && options.impersonate.is_none()
         && options.verify.is_none()
+        && options.ca_pem.is_none()
         && options.discard_cookies.is_none()
         && !h3_perk
     {
@@ -2304,6 +2902,9 @@ fn derived_client(handle: &HandleInner, options: &RequestOptions) -> Result<Opti
     if let Some(verify) = options.verify {
         // curl_cffi's `verify=` is the inverse of curl's `insecure`.
         base.insecure = Some(!verify);
+    }
+    if let Some(pem) = &options.ca_pem {
+        base.ca_pem = Some(pem.clone());
     }
     if let Some(discard) = options.discard_cookies {
         base.discard_cookies = Some(discard);
@@ -2337,7 +2938,42 @@ fn derived_client(handle: &HandleInner, options: &RequestOptions) -> Result<Opti
     build_client(profile, &mut base, Some(handle.client.shares())).map(Some)
 }
 
-/// Shared body of [`rci_request`] and [`rci_request_with`].
+/// Join the `Cookie` header values a request would send, with curl_cffi's
+/// wire shape and the protocol's split.
+///
+/// curl_cffi installs every cookie into libcurl's jar one at a time and its
+/// cookie engine reads the jar back last-in first-out, so `{"a": 1, "b": 2}`
+/// goes out as `b=2; a=1` — a byte sequence a fingerprint can see. This
+/// repository's jar keeps first-set order, so every binding that wants
+/// curl_cffi's bytes has re-implemented the reversal (and the domain/path/
+/// secure filtering) in its own language. `rci_cookie_header` produces the
+/// header values from the handle's jar, the request's own cookies and the
+/// HTTP version the connection will use, so no binding has to repeat it.
+fn cookie_header_values(
+    handle: &HandleInner,
+    url: &str,
+    request_cookies: Option<&[(String, String)]>,
+    protocol: &str,
+) -> Result<Vec<String>, String> {
+    let version = match protocol.trim().to_ascii_lowercase().as_str() {
+        "1" | "1.1" | "http/1.1" | "http1" | "http1.1" => Some(Version::HTTP_11),
+        "2" | "2.0" | "http/2.0" | "h2" | "http2" => Some(Version::HTTP_2),
+        "3" | "3.0" | "http/3.0" | "h3" | "http3" => Some(Version::HTTP_3),
+        "" => None,
+        other => {
+            return Err(format!("cookie protocol must be \"1.1\", \"2\" or \"3\", not {other:?}"));
+        }
+    };
+    let extra: Vec<(String, String)> = request_cookies.map(|pairs| pairs.to_vec()).unwrap_or_default();
+    // No version named is the HTTP/1.1 spelling (one combined header), which is
+    // what a caller building a header by hand wants. The split for HTTP/2 and
+    // HTTP/3 follows the handle's `split_cookies`, exactly as the transport
+    // applies it after the connection negotiates a version.
+    let version = version.unwrap_or(Version::HTTP_11);
+    handle.client.cookie_header_values(url, &extra, version)
+}
+
+/// The shared body of [`rci_request`] and [`rci_request_with`].
 fn request_core(
     handle: *mut RciClient,
     method: *const c_char,
@@ -2374,6 +3010,8 @@ fn request_core(
                 let mut request = handle.client.request(method, url);
                 if !handle.follow_redirects {
                     request = request.redirect(redirect::Policy::none());
+                } else if handle.follow_first_only {
+                    request = request.follow_method(rust_curl_impersonate::FollowMethod::FirstOnly);
                 }
                 if let Some(proxy) = proxy.as_deref() {
                     request = request.proxy(proxy_with_auth(proxy, proxy_auth.as_ref())?);
@@ -2395,24 +3033,32 @@ fn request_core(
                 // which is what curl's `CURLOPT_WRITEFUNCTION` returning
                 // non-zero achieves.
                 let fetched = terminate_guard(handle, async {
-                    let response = request.send().await.map_err(|error| error.to_string())?;
-                    let status = response.status().as_u16();
-                    let version = response.version();
-                    let final_url = response.uri().to_string();
-                    let headers = collect_headers(response.headers());
-                    let remote = response.remote_addr();
-                    let local = response.local_addr();
-                    let header_size = header_bytes(status, version_name(version), response.headers());
-                    let sent = response.sent_request().cloned();
-                    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
-                    Ok::<_, String>((status, version, final_url, headers, remote, local, header_size, sent, bytes))
+                    let response = request.send().await.map_err(|error| transport_error(&error))?;
+                    let meta = exchange_meta(response).await?;
+                    if let Some(cap) = snapshot.max_filesize.filter(|cap| *cap > 0) {
+                        if meta.bytes.len() as u64 > cap {
+                            return Err(format!("response body ({} bytes) exceeds max_filesize ({cap})", meta.bytes.len()));
+                        }
+                    }
+                    Ok::<_, String>(meta)
                 })
                 .await;
-                let (status, version, final_url, headers, remote, local, header_size, sent, bytes) = match fetched {
+                let meta = match fetched {
                     Ok(Ok(value)) => value,
                     Ok(Err(error)) => return Err(error),
                     Err(terminated) => return Err(terminated),
                 };
+                let ExchangeMeta {
+                    status,
+                    version,
+                    final_url,
+                    headers,
+                    remote,
+                    local,
+                    header_size,
+                    sent,
+                    bytes,
+                } = meta;
                 *handle.last_headers.lock().expect("last headers") = headers.clone();
                 let redirect_count = handle.client.redirect_history().len().saturating_sub(redirects_before);
                 let history: Vec<String> = handle.client.redirect_history().into_iter().skip(redirects_before).collect();
@@ -2488,8 +3134,186 @@ pub extern "C" fn rci_http3_get(profile: *const c_char, addr: *const c_char, hos
             let runtime = &handle.runtime;
             let socket_addr = resolve_addr(runtime, addr)?;
             let response = runtime.block_on(handle.client.http3_get(socket_addr, host, path))?;
-            http3_json(&response.headers, &response.body)
+            let target = if path.starts_with('/') {
+                path.to_string()
+            } else {
+                format!("/{path}")
+            };
+            let url = format!("https://{host}{target}");
+            let mut value: serde_json::Value =
+                serde_json::from_str(&http3_json(&response.headers, &response.body)?).map_err(|error| error.to_string())?;
+            if let Some(object) = value.as_object_mut() {
+                object.insert(
+                    "cookies".to_string(),
+                    serde_json::Value::Array(response_cookies(&url, &response.headers)),
+                );
+            }
+            Ok(value.to_string())
         })
+    }));
+    into_c_string(text)
+}
+
+/// Stream an HTTP/3 request: `head` fires once when the response HEADERS frame
+/// is decoded, and `chunk` for every DATA frame as it arrives.
+///
+/// ABI 5, added 2026-12-04.
+/// `handle` is a real handle (its preset must carry a QUIC config);
+/// `addr`/`host` are the QUIC peer and authority; `method`, `headers_json`
+/// (`[["name","value"]]`, NULL for none) and `body` (NULL for none) are the
+/// request. Returns the ABI's ordinary response JSON after the stream
+/// finishes; a non-zero return from `chunk` aborts the read and is reported
+/// as an error.
+#[no_mangle]
+pub extern "C" fn rci_http3_stream(
+    handle: *mut RciClient,
+    addr: *const c_char,
+    method: *const c_char,
+    host: *const c_char,
+    path: *const c_char,
+    headers_json: *const c_char,
+    body: *const c_char,
+    head: Option<RciHeadCallback>,
+    chunk: Option<RciChunkCallback>,
+    userdata: *mut std::ffi::c_void,
+) -> *mut c_char {
+    let text = guarded(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return Err("null client handle".to_string());
+        }
+        // SAFETY: the handle is valid for the duration of the call by contract.
+        let handle = unsafe { &*handle };
+        let addr = unsafe { opt_str(addr) }?;
+        let method = unsafe { opt_str(method) }?.to_string();
+        let host = unsafe { opt_str(host) }?.to_string();
+        let path = unsafe { opt_str(path) }?.to_string();
+        let mut headers: Vec<(String, Option<String>)> = match headers_json {
+            pointer if pointer.is_null() => Vec::new(),
+            pointer => {
+                let text = unsafe { opt_str(pointer) }?;
+                if text.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    let pairs: Vec<(String, String)> =
+                        serde_json::from_str(text).map_err(|error| format!("invalid headers_json: {error}"))?;
+                    pairs.into_iter().map(|(name, value)| (name, Some(value))).collect::<Vec<(String, Option<String>)>>()
+                }
+            }
+        };
+        let body = if body.is_null() {
+            Vec::new()
+        } else {
+            unsafe { CStr::from_ptr(body) }.to_bytes().to_vec()
+        };
+        // `Session(auth=...)` applies to every request, the streaming QUIC
+        // exchange included; the per-request header list can still override it.
+        if let Some((user, password)) = handle_auth(handle) {
+            let pair = format!("{user}:{password}");
+            headers.push((
+                "authorization".to_string(),
+                Some(format!("Basic {}", encode_base64(pair.as_bytes()))),
+            ));
+        }
+        let sockaddr = resolve_addr(&handle.runtime, addr)?;
+        let started = std::time::Instant::now();
+        let url = format!("https://{host}{path}");
+        let cookies = handle.client.http3_cookie_headers(&url, &[]).unwrap_or_default();
+        // The callbacks and their state stay on this thread; the wrapper only
+        // needs the future to be Send, so the raw `userdata` is wrapped with a
+        // pointer that is Send (the handle contract is single-threaded anyway).
+        #[derive(Clone, Copy)]
+        struct SendUserdata(*mut std::ffi::c_void);
+        impl SendUserdata {
+            // A method call captures the wrapper itself, so the closure borrows
+            // a wrapper that is Sync rather than a bare pointer.
+            fn get(self) -> *mut std::ffi::c_void {
+                self.0
+            }
+        }
+        // SAFETY: the pointer is only dereferenced by the caller's callbacks,
+        // which run synchronously on the thread inside the runtime.
+        unsafe impl Send for SendUserdata {}
+        unsafe impl Sync for SendUserdata {}
+        let userdata = SendUserdata(userdata);
+        let mut status = 0u16;
+        let mut fields: Vec<(String, String)> = Vec::new();
+        let mut download = 0usize;
+        let mut failure: Option<String> = None;
+        let mut head_fired = false;
+        off_runtime(|| {
+            handle.runtime.block_on(async {
+                handle
+                    .client
+                    .http3_stream_via(
+                        sockaddr,
+                        &method,
+                        &host,
+                        &path,
+                        &headers,
+                        &cookies,
+                        &body,
+                        None,
+                        |head_fields: Vec<(String, String)>| {
+                            head_fired = true;
+                            for (name, value) in &head_fields {
+                                if let Some(name) = name.strip_prefix(':') {
+                                    if name == "status" {
+                                        status = value.parse().unwrap_or(0);
+                                    }
+                                } else {
+                                    fields.push((name.clone(), value.clone()));
+                                }
+                            }
+                            if let Some(callback) = head {
+                                let headers_text = serde_json::to_string(&fields).unwrap_or_else(|_| "[]".to_string());
+                                let version = CString::new("HTTP/3.0").expect("static");
+                                let url_text = CString::new(url.clone()).unwrap_or_default();
+                                let headers_c = CString::new(headers_text).unwrap_or_default();
+                                // SAFETY: called on this thread with the
+                                // strings alive for the duration of the call.
+                                callback(userdata.get(), status, version.as_ptr(), url_text.as_ptr(), headers_c.as_ptr());
+                            }
+                        },
+                        |data: &[u8]| -> Result<(), String> {
+                            download += data.len();
+                            if let Some(callback) = chunk {
+                                let code = callback(userdata.get(), data.as_ptr(), data.len());
+                                if code != 0 {
+                                    let message = format!("a chunk callback aborted the stream ({code})");
+                                    failure = Some(message.clone());
+                                    return Err(message);
+                                }
+                            }
+                            Ok(())
+                        },
+                    )
+                    .await
+                    .map_err(|error| failure.clone().unwrap_or(error))?;
+                Ok::<(), String>(())
+            })
+        })?;
+        if !head_fired {
+            return Err("response had no headers".to_string());
+        }
+        let header_size = fields.iter().map(|(name, value)| name.len() + value.len() + 4).sum::<usize>();
+        Ok(serde_json::json!({
+            "status": status,
+            "version": "HTTP/3.0",
+            "url": url,
+            "headers": fields,
+            "ok": (200..400).contains(&status),
+            "reason": status_reason(status),
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+            "download_size": download,
+            "upload_size": body.len(),
+            "header_size": header_size,
+            "response_size": header_size + download,
+            "redirect_count": 0,
+            "history": [],
+            "body": "",
+            "body_is_text": true,
+        })
+        .to_string())
     }));
     into_c_string(text)
 }
@@ -2513,6 +3337,9 @@ pub fn http3_json(headers: &[(String, String)], body: &[u8]) -> Result<String, S
         "headers": pairs,
         "ok": (200..400).contains(&status),
         "reason": status_reason(status),
+        // ABI 9: the same key every other response carries, so a binding has
+        // one `text` path.
+        "decoded_text": String::from_utf8_lossy(body).into_owned(),
     });
     if let (Some(object), Some(fields)) = (object.as_object_mut(), body_fields(body).as_object()) {
         for (key, value) in fields {
@@ -2521,20 +3348,256 @@ pub fn http3_json(headers: &[(String, String)], body: &[u8]) -> Result<String, S
     }
     Ok(object.to_string())
 }
-
 // ---------------------------------------------------------------------------
 // WebSocket
 // ---------------------------------------------------------------------------
 
+/// Called once after the handshake succeeds (curl_cffi's `on_open`).
+pub type RciEventCallback = extern "C" fn(userdata: *mut std::ffi::c_void);
+/// Called for every received frame (curl_cffi's `on_message`): `kind` is 1
+/// text, 2 binary, 3 ping, 4 pong, 5 close; `bytes` is the payload.
+pub type RciMessageCallback = extern "C" fn(userdata: *mut std::ffi::c_void, kind: i32, bytes: *const u8, length: usize);
+/// Called with an error's text (curl_cffi's `on_error`).
+pub type RciTextCallback = extern "C" fn(userdata: *mut std::ffi::c_void, text: *const c_char);
+/// Called once when the socket closes (curl_cffi's `on_close`).
+pub type RciCloseCallback = extern "C" fn(userdata: *mut std::ffi::c_void, code: u16, reason: *const c_char);
+
+/// The connection-level options `rci_websocket_open_with_options` accepts.
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct WebSocketOptions {
+    #[serde(default)]
+    headers: Vec<(String, String)>,
+    #[serde(default)]
+    cookies: Vec<(String, String)>,
+    #[serde(default)]
+    auth: Option<(String, String)>,
+    #[serde(default)]
+    bearer: Option<String>,
+    #[serde(default)]
+    params: Vec<(String, String)>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    interface: Option<String>,
+    #[serde(default)]
+    proxy: Option<String>,
+    #[serde(default)]
+    proxy_auth: Option<(String, String)>,
+    #[serde(default)]
+    protocols: Vec<String>,
+    #[serde(default)]
+    max_message_size: Option<usize>,
+    #[serde(default)]
+    max_frame_size: Option<usize>,
+    #[serde(default)]
+    read_buffer_size: Option<usize>,
+    #[serde(default)]
+    write_buffer_size: Option<usize>,
+    #[serde(default)]
+    max_write_buffer_size: Option<usize>,
+    #[serde(default)]
+    accept_unmasked_frames: Option<bool>,
+}
+
 /// Open a WebSocket handshake through the handle's emulated client.
 ///
 /// ABI 3, added 2026-12-03.
-/// `headers_json` is an optional JSON array of `[name, value]` pairs; NULL for
-/// none. The socket is kept on the handle for the send/recv calls below, so a
-/// second open replaces it without closing the first; call
+/// `headers_json` is an optional JSON array of `[name, value]` pairs; NULL
+/// for none. See [`rci_websocket_open_with_options`] for the connection-level
+/// option set.
+/// (The ABI 6 option keys live on the function below.)
+///   "headers":[["name","value"],...]    extra handshake headers
+///   "cookies":[["name","value"],...]    request cookies laid over the jar
+///   "auth":["user","pass"], "bearer":"token"
+///   "params":[["k","v"],...]            appended to the URL query
+///   "timeout_ms":30000, "interface":"eth0", "proxy":"socks5://127.0.0.1:1"
+///   "protocols":["chat","superchat"]    Sec-WebSocket-Protocol values
+///   "max_message_size":1048576, "max_frame_size":4096
+///   "read_buffer_size"/"write_buffer_size"/"max_write_buffer_size":n
+///   "accept_unmasked_frames":true
+/// A second open replaces the previous socket without closing it; call
 /// [`rci_websocket_close`] first.
 #[no_mangle]
 pub extern "C" fn rci_websocket_open(handle: *mut RciClient, url: *const c_char, headers_json: *const c_char) -> *mut c_char {
+    rci_websocket_open_with_options(handle, url, headers_json, std::ptr::null())
+}
+
+/// Open a WebSocket handshake with the full connection-level option set.
+///
+/// ABI 5, added 2026-12-04.
+/// `options_json` may be NULL or `{}`. Keys, all optional:
+///   "headers":[["name","value"],...]    extra handshake headers
+///   "cookies":[["name","value"],...]    request cookies laid over the jar
+///   "auth":["user","pass"], "bearer":"token"
+///   "params":[["k","v"],...]            appended to the URL query
+///   "timeout_ms":30000, "interface":"eth0", "proxy":"socks5://127.0.0.1:1"
+///   "protocols":["chat","superchat"]    Sec-WebSocket-Protocol values
+///   "max_message_size":1048576, "max_frame_size":4096
+///   "read_buffer_size"/"write_buffer_size"/"max_write_buffer_size":n
+///   "accept_unmasked_frames":true
+/// NULL or `{}` behaves exactly like `rci_websocket_open`.
+#[no_mangle]
+pub extern "C" fn rci_websocket_open_with_options(
+    handle: *mut RciClient,
+    url: *const c_char,
+    headers_json: *const c_char,
+    options_json: *const c_char,
+) -> *mut c_char {
+    open_websocket(handle, url, headers_json, options_json, None)
+}
+
+/// Open a WebSocket with optional `on_open`/`on_message`/`on_error`/`on_close`
+/// callbacks (curl_cffi's `ws_connect` callbacks). The callbacks run on the
+/// thread that drives the socket: `on_message` for every frame until a close,
+/// then `on_close` with the peer's code and reason. `on_error` is given the
+/// text of an error; after it, `on_close` still runs with code 0.
+///
+/// ABI 5, added 2026-12-04.
+#[no_mangle]
+pub extern "C" fn rci_websocket_open_with_callbacks(
+    handle: *mut RciClient,
+    url: *const c_char,
+    headers_json: *const c_char,
+    options_json: *const c_char,
+    on_open: Option<RciEventCallback>,
+    on_message: Option<RciMessageCallback>,
+    on_error: Option<RciTextCallback>,
+    on_close: Option<RciCloseCallback>,
+    userdata: *mut std::ffi::c_void,
+) -> *mut c_char {
+    let callbacks = WsCallbacks {
+        on_open,
+        on_message,
+        on_error,
+        on_close,
+        userdata,
+    };
+    open_websocket(handle, url, headers_json, options_json, Some(callbacks))
+}
+
+/// Run the socket's receive loop until a close frame, handing each frame to
+/// the callbacks registered at open. `rci_websocket_recv` is the polled form;
+/// this is the callback form curl_cffi's `run_forever` uses. Returns when the
+/// peer closes the socket.
+///
+/// The socket is put back on the handle while a callback runs, so a callback
+/// may call `rci_websocket_send` (or `ping`/`pong`) on the same handle. A
+/// callback that calls `rci_websocket_recv` consumes the next frame before
+/// this loop sees it; a callback that closes the socket ends the loop.
+///
+/// ABI 5, added 2026-12-04.
+#[no_mangle]
+pub extern "C" fn rci_websocket_run(handle: *mut RciClient) -> *mut c_char {
+    let text = guarded(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return Err("null client handle".to_string());
+        }
+        // SAFETY: the handle is valid for the duration of the call by contract.
+        let handle = unsafe { &*handle };
+        let callbacks = handle.websocket_callbacks.lock().expect("callbacks");
+        let Some(callbacks) = *callbacks else {
+            return Err("no callbacks registered; open with rci_websocket_open_with_callbacks".to_string());
+        };
+        off_runtime(|| {
+            handle.runtime.block_on(async {
+                let mut socket = handle.socket.lock().expect("socket").take().ok_or_else(unsupported_socket)?;
+                loop {
+                    let frame = socket.recv().await;
+                    // A callback may send on the same handle, so the socket goes
+                    // back on the handle for the duration of the dispatch and is
+                    // taken again afterwards. A callback that closed the socket
+                    // leaves the slot empty, which ends the loop.
+                    *handle.socket.lock().expect("socket") = Some(socket);
+                    let outcome = dispatch_frame(frame, &callbacks);
+                    let Some(next) = handle.socket.lock().expect("socket").take() else {
+                        // The callback closed the socket (or a nested recv hit
+                        // its end); there is nothing left to drive.
+                        return Ok("{}".to_string());
+                    };
+                    socket = next;
+                    match outcome {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(message) => {
+                            if let Some(on_error) = callbacks.on_error {
+                                let message = CString::new(message).unwrap_or_default();
+                                on_error(callbacks.userdata, message.as_ptr());
+                            }
+                            break;
+                        }
+                    }
+                }
+                drop(socket);
+                Ok("{}".to_string())
+            })
+        })
+    }));
+    into_c_string(text)
+}
+
+/// The callback set registered by `rci_websocket_open_with_callbacks`.
+///
+/// The `userdata` pointer is the caller's; the callbacks only run on the
+/// thread that calls `rci_websocket_run`, so the `Send`/`Sync` impls below are
+/// the same single-thread promise the rest of the handle makes.
+#[derive(Clone, Copy)]
+struct WsCallbacks {
+    on_open: Option<RciEventCallback>,
+    on_message: Option<RciMessageCallback>,
+    on_error: Option<RciTextCallback>,
+    on_close: Option<RciCloseCallback>,
+    userdata: *mut std::ffi::c_void,
+}
+
+// SAFETY: the callbacks are called only from the handle's own runtime thread
+// inside `rci_websocket_run`, never concurrently, which is the handle's
+// single-thread contract.
+unsafe impl Send for WsCallbacks {}
+// SAFETY: as above.
+unsafe impl Sync for WsCallbacks {}
+
+/// Hand one received frame to the callbacks; `Ok(true)` means the loop is done.
+fn dispatch_frame(
+    frame: Option<Result<rust_curl_impersonate::Message, rust_curl_impersonate::Error>>,
+    callbacks: &WsCallbacks,
+) -> Result<bool, String> {
+    let kind_and_bytes = match frame {
+        Some(Ok(rust_curl_impersonate::Message::Text(text))) => (1i32, text.as_bytes().to_vec(), None),
+        Some(Ok(rust_curl_impersonate::Message::Binary(bytes))) => (2i32, bytes.to_vec(), None),
+        Some(Ok(rust_curl_impersonate::Message::Ping(bytes))) => (3i32, bytes.to_vec(), None),
+        Some(Ok(rust_curl_impersonate::Message::Pong(bytes))) => (4i32, bytes.to_vec(), None),
+        Some(Ok(rust_curl_impersonate::Message::Close(frame))) => {
+            let (code, reason) = frame.map(|f| (u16::from(f.code), f.reason.as_str().to_string())).unwrap_or((0, String::new()));
+            (5i32, reason.into_bytes(), Some(code))
+        }
+        None => (5i32, Vec::new(), Some(0)),
+        Some(Err(error)) => return Err(error.to_string()),
+    };
+    let (kind, bytes, close_code) = kind_and_bytes;
+    if let Some(on_message) = callbacks.on_message {
+        // SAFETY: the bytes live for the call; the callback is the caller's.
+        on_message(callbacks.userdata, kind, bytes.as_ptr(), bytes.len());
+    }
+    if kind == 5 {
+        let code = close_code.unwrap_or(0);
+        let reason = CString::new(String::from_utf8_lossy(&bytes).to_string()).unwrap_or_default();
+        if let Some(on_close) = callbacks.on_close {
+            on_close(callbacks.userdata, code, reason.as_ptr());
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// The shared body of the open functions.
+fn open_websocket(
+    handle: *mut RciClient,
+    url: *const c_char,
+    headers_json: *const c_char,
+    options_json: *const c_char,
+    callbacks: Option<WsCallbacks>,
+) -> *mut c_char {
     let text = guarded(std::panic::AssertUnwindSafe(|| {
         if handle.is_null() {
             return Err("null client handle".to_string());
@@ -2554,21 +3617,159 @@ pub extern "C" fn rci_websocket_open(handle: *mut RciClient, url: *const c_char,
                 }
             }
         };
+        let options: WebSocketOptions = match options_json {
+            pointer if pointer.is_null() => WebSocketOptions::default(),
+            pointer => {
+                let text = unsafe { opt_str(pointer) }?;
+                if text.trim().is_empty() {
+                    WebSocketOptions::default()
+                } else {
+                    serde_json::from_str(text).map_err(|error| format!("invalid websocket options: {error}"))?
+                }
+            }
+        };
+        // A handshake with a query is a different URL; `params` applies first.
+        let url = if options.params.is_empty() {
+            url
+        } else {
+            append_query(&url, &options.params)
+        };
         let snapshot = handle_option_snapshot(handle);
-        let proxy = snapshot.proxies.as_ref().and_then(|proxies| select_proxy(proxies, &url).map(str::to_string));
-        let proxy_auth = snapshot.proxy_auth;
+        let proxy =
+            options.proxy.clone().or_else(|| snapshot.proxies.as_ref().and_then(|proxies| select_proxy(proxies, &url).map(str::to_string)));
+        let proxy_auth = options.proxy_auth.clone().or_else(|| snapshot.proxy_auth.clone());
+        let cookies = options.cookies.clone();
+        // `Session(auth=...)` applies to the handshake too; a per-connection
+        // `auth=` wins. curl_cffi's `ws_connect` inherits the session's auth.
+        let auth = options.auth.clone().or_else(|| handle_inner_auth(handle));
+        let client = &handle.client;
         off_runtime(|| {
             handle.runtime.block_on(async {
-                let mut builder = handle.client.websocket(url);
+                let mut builder = client.websocket(url.clone());
+                // The handshake's own cookies go on the header: WebSocketRequestBuilder
+                // has no cookie provider of its own. The handle's jar is applied
+                // by the client, so these are the request's extras.
+                if !cookies.is_empty() {
+                    let pair = cookies.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join("; ");
+                    builder = builder.header(rust_curl_impersonate::header::COOKIE, pair);
+                }
+                if let Some((user, password)) = &auth {
+                    builder = builder.basic_auth(user, Some(password));
+                }
+                if let Some(token) = &options.bearer {
+                    builder = builder.bearer_auth(token);
+                }
                 if let Some(proxy) = proxy.as_deref() {
                     builder = builder.proxy(proxy_with_auth(proxy, proxy_auth.as_ref())?);
                 }
-                for (name, value) in headers {
+                if let Some(interface) = &options.interface {
+                    builder = builder.interface(interface.clone());
+                }
+                if !options.protocols.is_empty() {
+                    builder = builder.protocols(options.protocols.clone());
+                }
+                if let Some(max) = options.max_message_size {
+                    builder = builder.max_message_size(max);
+                }
+                if let Some(max) = options.max_frame_size {
+                    builder = builder.max_frame_size(max);
+                }
+                if let Some(size) = options.read_buffer_size {
+                    builder = builder.read_buffer_size(size);
+                }
+                if let Some(size) = options.write_buffer_size {
+                    builder = builder.write_buffer_size(size);
+                }
+                if let Some(size) = options.max_write_buffer_size {
+                    builder = builder.max_write_buffer_size(size);
+                }
+                if let Some(accept) = options.accept_unmasked_frames {
+                    builder = builder.accept_unmasked_frames(accept);
+                }
+                for (name, value) in options.headers.iter().chain(headers.iter()) {
                     builder = builder.header(name, value);
                 }
-                let response = builder.send().await.map_err(|error| error.to_string())?;
+                // The handshake itself is bounded by the timeout, as
+                // curl_cffi's `timeout` parameter is.
+                let handshake = builder.send();
+                let response = match options.timeout_ms {
+                    Some(ms) => match tokio::time::timeout(std::time::Duration::from_millis(ms), handshake).await {
+                        Ok(result) => result.map_err(|error| error.to_string())?,
+                        Err(_) => return Err(format!("the WebSocket handshake did not complete within {ms} ms")),
+                    },
+                    None => handshake.await.map_err(|error| error.to_string())?,
+                };
                 let socket = response.into_websocket().await.map_err(|error| error.to_string())?;
                 *handle.socket.lock().expect("socket") = Some(socket);
+                *handle.websocket_callbacks.lock().expect("callbacks") = callbacks;
+                if let Some(callbacks) = callbacks {
+                    if let Some(on_open) = callbacks.on_open {
+                        on_open(callbacks.userdata);
+                    }
+                }
+                Ok("{}".to_string())
+            })
+        })
+    }));
+    into_c_string(text)
+}
+
+/// Send one frame of any kind (text, binary, ping or pong) on the open socket.
+///
+/// ABI 5, added 2026-12-04.
+/// `kind_json` is `{"kind":"text"|"binary"|"ping"|"pong"}`; an omitted `kind`
+/// is `"text"`. `payload` is `length` bytes; a text frame must be UTF-8. Ping
+/// and pong frames carry their bytes verbatim.
+#[no_mangle]
+pub extern "C" fn rci_websocket_send_kind(
+    handle: *mut RciClient,
+    payload: *mut std::ffi::c_void,
+    length: usize,
+    kind_json: *const c_char,
+) -> *mut c_char {
+    let text = guarded(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return Err("null client handle".to_string());
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct FrameKind {
+            #[serde(default)]
+            kind: Option<String>,
+        }
+        let kind = match kind_json {
+            pointer if pointer.is_null() => None,
+            pointer => {
+                let text = unsafe { opt_str(pointer) }?;
+                if text.trim().is_empty() {
+                    None
+                } else {
+                    let parsed: FrameKind = serde_json::from_str(text).map_err(|error| format!("invalid kind_json: {error}"))?;
+                    parsed.kind
+                }
+            }
+        };
+        let kind = kind.unwrap_or_else(|| "text".to_string());
+        let kind = kind.trim().to_ascii_lowercase();
+        // SAFETY: the handle and payload are valid for the call by contract.
+        let handle = unsafe { &*handle };
+        let bytes = unsafe { opt_bytes(payload.cast(), length) }?;
+        let message = match kind.as_str() {
+            "text" => {
+                let text = std::str::from_utf8(bytes).map_err(|error| format!("a text WebSocket frame must be UTF-8: {error}"))?;
+                rust_curl_impersonate::Message::Text(text.into())
+            }
+            "binary" => rust_curl_impersonate::Message::Binary(rust_curl_impersonate::Bytes::copy_from_slice(bytes)),
+            "ping" => rust_curl_impersonate::Message::Ping(rust_curl_impersonate::Bytes::copy_from_slice(bytes)),
+            "pong" => rust_curl_impersonate::Message::Pong(rust_curl_impersonate::Bytes::copy_from_slice(bytes)),
+            other => return Err(format!("a WebSocket frame kind is text, binary, ping or pong, not {other:?}")),
+        };
+        off_runtime(|| {
+            handle.runtime.block_on(async {
+                let mut socket = handle.socket.lock().expect("socket").take().ok_or_else(unsupported_socket)?;
+                let result = socket.send(message).await.map_err(|error| error.to_string());
+                *handle.socket.lock().expect("socket") = Some(socket);
+                result?;
                 Ok("{}".to_string())
             })
         })
@@ -2637,18 +3838,37 @@ pub extern "C" fn rci_websocket_recv(handle: *mut RciClient) -> *mut c_char {
                 let mut socket = handle.socket.lock().expect("socket").take().ok_or_else(unsupported_socket)?;
                 let received = socket.recv().await;
                 *handle.socket.lock().expect("socket") = Some(socket);
+                let mut close = None;
                 let (kind, payload) = match received {
                     Some(Ok(rust_curl_impersonate::Message::Text(text))) => ("text", text.as_bytes().to_vec()),
                     Some(Ok(rust_curl_impersonate::Message::Binary(bytes))) => ("binary", bytes.to_vec()),
                     Some(Ok(rust_curl_impersonate::Message::Ping(bytes))) => ("ping", bytes.to_vec()),
                     Some(Ok(rust_curl_impersonate::Message::Pong(bytes))) => ("pong", bytes.to_vec()),
-                    Some(Ok(rust_curl_impersonate::Message::Close(_))) | None => ("close", Vec::new()),
+                    Some(Ok(rust_curl_impersonate::Message::Close(frame))) => {
+                        // curl_cffi exposes close_code/close_reason; a close
+                        // with no frame means the peer did not say why.
+                        close = frame.map(|frame| {
+                            serde_json::json!({
+                                "code": u16::from(frame.code),
+                                "reason": frame.reason.as_str(),
+                            })
+                        });
+                        ("close", Vec::new())
+                    }
+                    None => ("close", Vec::new()),
                     Some(Err(error)) => return Err(error.to_string()),
                 };
                 let mut object = serde_json::json!({ "kind": kind });
-                if let (Some(object), Some(fields)) = (object.as_object_mut(), body_fields(&payload).as_object()) {
-                    for (key, value) in fields {
-                        object.insert(key.clone(), value.clone());
+                if let Some(fields) = object.as_object_mut() {
+                    if let Some(body) = body_fields(&payload).as_object() {
+                        for (key, value) in body {
+                            fields.insert(key.clone(), value.clone());
+                        }
+                    }
+                    // ABI 9: frames follow the response's rule too.
+                    fields.insert("decoded_text".to_string(), String::from_utf8_lossy(&payload).into_owned().into());
+                    if let Some(close) = close {
+                        fields.insert("close".to_string(), close);
                     }
                 }
                 Ok(object.to_string())
@@ -2658,22 +3878,31 @@ pub extern "C" fn rci_websocket_recv(handle: *mut RciClient) -> *mut c_char {
     into_c_string(text)
 }
 
-/// Close the open socket, if any, and drop it.
+/// Close the open socket with a code and reason, if any, and drop it.
 ///
-/// ABI 3, added 2026-12-03.
+/// ABI 5, added 2026-12-04.
+/// `code` is an RFC 6455 close code; `0` means the normal `1000`. `reason`
+/// is NUL-terminated UTF-8, or NULL for none.
 #[no_mangle]
-pub extern "C" fn rci_websocket_close(handle: *mut RciClient) -> *mut c_char {
+pub extern "C" fn rci_websocket_close_with(handle: *mut RciClient, code: u16, reason: *const c_char) -> *mut c_char {
     let text = guarded(std::panic::AssertUnwindSafe(|| {
         if handle.is_null() {
             return Err("null client handle".to_string());
         }
+        let code = if code == 0 { 1000 } else { code };
         // SAFETY: the handle is valid for the duration of the call by contract.
         let handle = unsafe { &*handle };
+        // A NULL reason means a bare close frame: no text, not an error.
+        let reason = if reason.is_null() {
+            String::new()
+        } else {
+            unsafe { opt_str(reason) }?.to_string()
+        };
         let socket = handle.socket.lock().expect("socket").take();
         if let Some(socket) = socket {
             off_runtime(|| {
                 handle.runtime.block_on(async {
-                    let _ = socket.close(1000u16, "").await;
+                    let _ = socket.close(code, reason).await;
                 })
             });
         }
@@ -2682,9 +3911,22 @@ pub extern "C" fn rci_websocket_close(handle: *mut RciClient) -> *mut c_char {
     into_c_string(text)
 }
 
+/// Close the open socket, if any, and drop it.
+///
+/// ABI 3, added 2026-12-03.
+/// Equivalent to `rci_websocket_close_with(handle, 1000, NULL)`.
+#[no_mangle]
+pub extern "C" fn rci_websocket_close(handle: *mut RciClient) -> *mut c_char {
+    rci_websocket_close_with(handle, 1000, std::ptr::null())
+}
+
 // ---------------------------------------------------------------------------
 // Per-request options (ABI 4)
 // ---------------------------------------------------------------------------
+
+/// A header list: `(name, Some(value))` sends a header, `(name, None)` removes
+/// it (curl_cffi's `headers={"Name": None}`).
+type HeaderListOut = Vec<(String, Option<String>)>;
 
 /// One multipart field: `(name, value, Some((file_name, content_type)))` is a
 /// file part whose value is base64; `(name, value, None)` is a text field.
@@ -2698,45 +3940,68 @@ type MultipartField = (String, String, Option<(String, String)>);
 struct RequestOptions {
     /// Per-request headers. A `null` value (`["Content-Type", null]`) removes
     /// that header from the request (curl_cffi's `headers={"Content-Type": None}`);
-    /// an empty string sends an empty value.
-    #[serde(default)]
+    /// an empty string sends an empty value. ABI 11: a JSON object or a
+    /// `"Name: value"` line list also work, and are normalized to pairs.
+    #[serde(default, deserialize_with = "deserialize_header_list")]
     headers: Option<Vec<(String, Option<String>)>>,
     /// Raw body: UTF-8 text (encoded as sent) or lowercase hex when `body_hex`.
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
     body_hex: Option<bool>,
-    /// Query parameters appended to the URL; `[["k","v"], ...]` in order.
+    /// ABI 9: the wire form of `body` — `"text"`, `"hex"` or `"base64"`.
+    /// Naming it is clearer than `body_hex: true`, and base64 lets a binding
+    /// send bytes without a hex loop. `body_hex` is the ABI 8 spelling of
+    /// `"hex"` and still works.
     #[serde(default)]
+    body_encoding: Option<String>,
+    /// Query parameters appended to the URL; `[["k","v"], ...]` in order, or a
+    /// JSON object (ABI 11), which is flattened in key order.
+    #[serde(default, deserialize_with = "deserialize_pair_list")]
     params: Option<Vec<(String, String)>>,
+    /// curl_cffi's `quote=`: encode `params` (the default, `true`) or join them
+    /// verbatim (`false`) for a caller that already encoded them.
+    #[serde(default)]
+    quote: Option<bool>,
     /// A JSON value serialised into the body with `Content-Type: application/json`.
     #[serde(default)]
     json: Option<serde_json::Value>,
     /// Multipart fields: `[["name","value",null], ["upload","base64",["filename","mime"]]]`.
     /// The third element is `null` for a plain text field, or a
-    /// `[file_name, content_type]` pair for a file part whose value is base64.
-    #[serde(default)]
+    /// `[file_name, content_type]` pair for a file part whose value is base64,
+    /// or `@path` when the file is streamed from disk as the request is sent.
+    #[serde(default, deserialize_with = "deserialize_multipart_fields")]
     files: Option<Vec<MultipartField>>,
     /// Form fields serialised into the body with
-    /// `Content-Type: application/x-www-form-urlencoded`.
-    #[serde(default)]
+    /// `Content-Type: application/x-www-form-urlencoded`; pairs or a JSON
+    /// object (ABI 11).
+    #[serde(default, deserialize_with = "deserialize_pair_list")]
     form: Option<Vec<(String, String)>>,
     /// `Basic` credentials; encoded as `Authorization: Basic ...`.
     #[serde(default)]
     auth: Option<(String, String)>,
     /// Cookies for this request alone, merged over the handle's jar as
     /// curl_cffi's `cookies=` does; a same-named jar cookie is replaced.
-    #[serde(default)]
+    /// Pairs or a JSON object (ABI 11).
+    #[serde(default, deserialize_with = "deserialize_pair_list")]
     cookies: Option<Vec<(String, String)>>,
     /// curl_cffi's `discard_cookies` for this request: record `Set-Cookie`
     /// but keep no jar, so later requests carry nothing. It builds a derived
     /// client.
     #[serde(default)]
     discard_cookies: Option<bool>,
+    /// Total timeout for this one request, in milliseconds.
     #[serde(default)]
     timeout_ms: Option<u64>,
+    /// Bound connection establishment (DNS + TCP + TLS) alone for this one
+    /// request, in milliseconds (curl_cffi's `timeout=(connect, read)`). It
+    /// builds a derived client, because the transport keeps the connect bound
+    /// on the client.
+    #[serde(default)]
+    connect_timeout_ms: Option<u64>,
     /// Redirects: unset keeps the handle's policy, `true`/`false` override it
-    /// for this one request, and `"safe"` follows only for GET and HEAD.
+    /// for this one request, and `"safe"` follows only for GET and HEAD. A
+    /// libcurl `CurlFollow` number is accepted too (ABI 11).
     #[serde(default)]
     allow_redirects: Option<AllowRedirects>,
     /// Send the same request over HTTP/3. The profile must carry a QUIC
@@ -2746,17 +4011,24 @@ struct RequestOptions {
     /// Override the advertised `Accept-Encoding` for this one request.
     #[serde(default)]
     accept_encoding: Option<String>,
-    /// Cap on redirects for this request; unset keeps the handle's policy.
-    #[serde(default)]
+    /// Cap on redirects for this request; unset keeps the handle's policy,
+    /// and `-1` is unlimited (curl_cffi's spelling).
+    #[serde(default, deserialize_with = "redirect_limit")]
     max_redirects: Option<usize>,
     /// Force HTTP/1.1 for this request alone, whatever the profile would
     /// negotiate. The transport takes the version per request, so the client
     /// is not rebuilt.
     #[serde(default)]
     http1_only: Option<bool>,
-    /// curl_cffi's per-request `http_version`: `"1.1"`, `"2.0"`, `"2tls"` or
-    /// `"2_prior_knowledge"`. HTTP/2 over cleartext is h2c prior knowledge.
-    #[serde(default)]
+    /// curl_cffi's per-request `http_version`: `"1.1"`, `"2.0"`, `"2tls"`,
+    /// `"2_prior_knowledge"`, or `"3"`/`"v3"`/`"v3only"`. A version of 3 is
+    /// not sent over TCP: the ABI derives the QUIC peer from the URL (port
+    /// 443 unless the authority names one) and sends the request over HTTP/3,
+    /// which is curl_cffi's `http_version="v3"`. `"v3"` falls back to the
+    /// handle's HTTP/2-or-1.1 path on a QUIC failure (`CURL_HTTP_VERSION_V3`),
+    /// `"v3only"` does not. An explicit `http3` object cannot be combined
+    /// with a 3 (it names the peer itself).
+    #[serde(default, deserialize_with = "deserialize_http_version")]
     http_version: Option<String>,
     /// Per-request TLS list overrides, applied on top of the handle's
     /// emulation: the request keeps the handle's pools and cookies.
@@ -2905,9 +4177,18 @@ struct RequestOptions {
     /// hostname checks, `true` requires them. It builds a derived client.
     #[serde(default)]
     verify: Option<bool>,
+    /// Extra trust roots (PEM) for this request alone (curl_cffi's
+    /// `verify="path/to/ca.pem"`); it builds a derived client.
+    #[serde(default)]
+    ca_pem: Option<String>,
     /// A `Referer` header for this request (curl_cffi's `referer=`).
     #[serde(default)]
     referer: Option<String>,
+    /// ABI 10: cap the response body at this many bytes (curl_cffi's
+    /// `max_filesize`); a larger body is the entry `{"error": "...",
+    /// "kind": "incomplete_read"}`. `0` is no cap.
+    #[serde(default)]
+    max_filesize: Option<u64>,
     /// A download rate cap in bytes per second (curl_cffi's `max_recv_speed`).
     /// 0 (the default) is no cap. The whole-body call averages the rate; the
     /// streaming call paces each chunk.
@@ -2928,6 +4209,10 @@ struct RequestOptions {
     /// Numeric `CURLOPT_*` codes for this one request.
     #[serde(default)]
     curl_options: Option<serde_json::Map<String, serde_json::Value>>,
+    /// curl_cffi's `base_url` on a request: a relative URL is resolved against
+    /// it, the same way the handle's `base_url` is (ABI 11).
+    #[serde(default)]
+    base_url: Option<String>,
     // -- connector overrides that need their own client (curl_cffi accepts the
     //    handle-level `dns`/`doh_url`/`interface`/`cert` on a request too) ----
     #[serde(default)]
@@ -2959,6 +4244,16 @@ struct RequestHttp3 {
     /// unset/false is the strict form (`v3only`, CURL_HTTP_VERSION_V3ONLY).
     #[serde(default)]
     fallback: bool,
+    /// Follow a QUIC response's redirect (curl_cffi's default
+    /// `allow_redirects=True`); unset means not following. A hop is taken
+    /// only to another `http(s)://` location, so a wrapped-3xx (`Location` on
+    /// a 200) needs `redirect_on_3xx`.
+    #[serde(default)]
+    follow_redirects: bool,
+    /// Follow a redirect on a non-3xx status, as curl_cffi's
+    /// `redirect_on_3xx=False` does.
+    #[serde(default)]
+    redirect_on_3xx: bool,
 }
 
 /// Parse the `options_json` of [`rci_request_with_options`].
@@ -2966,19 +4261,521 @@ fn parse_request_options(text: &str) -> Result<RequestOptions, String> {
     if text.trim().is_empty() {
         return Ok(RequestOptions::default());
     }
-    let mut options: RequestOptions = serde_json::from_str(text).map_err(|error| format!("invalid request options: {error}"))?;
+    let mut value: serde_json::Value = serde_json::from_str(text).map_err(|error| format!("invalid request options: {error}"))?;
+    normalize_request_level(&mut value)?;
+    let mut options: RequestOptions = serde_json::from_value(value).map_err(|error| format!("invalid request options: {error}"))?;
     options.apply_curl_options()?;
     Ok(options)
 }
 
+/// The preamble the three options-carrying request entries share: parse the
+/// method, the `options_json`, resolve the URL against the request/handle
+/// `base_url`, and refuse a non-HTTP scheme. `rci_request_upload`,
+/// `rci_request_stream_with_options` and `rci_request_with_options` each wrote
+/// these four statements verbatim; the per-entry work (body source rules,
+/// `validate_curl_infos`, the derived client) stays in each of them.
+fn parse_request_call(
+    handle: &HandleInner,
+    method: *const c_char,
+    url: *const c_char,
+    options_json: *const c_char,
+) -> Result<(Method, RequestOptions, String), String> {
+    let method = Method::from_bytes(unsafe { opt_str(method) }?.as_bytes()).map_err(|error| error.to_string())?;
+    let options = match options_json {
+        pointer if pointer.is_null() => RequestOptions::default(),
+        pointer => parse_request_options(unsafe { opt_str(pointer) }?)?,
+    };
+    let url = resolve_request_url_with(handle, unsafe { opt_str(url) }?, options.base_url.as_deref());
+    ensure_http_scheme(&url)?;
+    Ok((method, options, url))
+}
+
+/// ABI 11: fold the curl_cffi spellings a `requests`-shaped caller passes
+/// straight to the request options into the ABI's own keys.
+///
+/// The raw object is edited in place so the strict `RequestOptions` deserializer
+/// below sees only its own keys. This is the language-independent half of what
+/// every binding used to do for itself: seconds -> `timeout_ms`, `verify` ->
+/// `insecure`/`ca_pem`, a `cert` path -> base64 PEM, `extra_fp` names -> knobs,
+/// `allow_redirects`/`follow` numbers -> names, a `RetryStrategy` object ->
+/// retry keys, `trust_env` -> `no_system_proxy`, and the nested `curl_cffi`
+/// object (the caller's raw curl_cffi arguments) expanded by the same rules.
+fn normalize_request_level(value: &mut serde_json::Value) -> Result<(), String> {
+    let Some(object) = value.as_object_mut() else {
+        return Err("request options must be a JSON object".to_string());
+    };
+    // The nested `curl_cffi` object (the caller's raw curl_cffi arguments):
+    // expand it, then fold the top-level spellings. `apply_curl_cffi_object_into`
+    // fills only the keys the caller did not write itself, so an explicit
+    // top-level key wins.
+    if let Some(inner) = object.get_mut("curl_cffi").map(std::mem::take) {
+        object.remove("curl_cffi");
+        apply_curl_cffi_object_into(inner, object, false)?;
+    }
+    fold_request_aliases(object, false)?;
+    Ok(())
+}
+
+/// ABI 11: fold the `requests`-shaped request arguments into [`RequestOptions`]
+/// keys, then let the strict struct deserialize them.
+///
+/// `explicit` is the object the caller wrote before the `curl_cffi` expansion;
+/// a key it names wins over what that expansion produced. Each spelling reads
+/// a curl_cffi argument that used to be translated in every binding's language:
+/// `timeout` (seconds, or a `(connect, read)` pair), `verify` (a bool or a CA
+/// path), `cert` (a path or a `(cert, key)` pair), `allow_redirects` (a bool or
+/// a `CurlFollow` name/number), `extra_fp` (curl_cffi's names), `trust_env`,
+/// `max_filesize`, `default_encoding`, `quote`, `interface`, `dns`, `doh_url`,
+/// `discard_cookies`, `referer`, `accept_encoding`.
+/// A `requests`-shaped key the ABI spells differently: read the curl_cffi
+/// form out of `source` and merge it into the raw `options_json` (`target`)
+/// under the ABI's own key, unless the caller named that key explicitly.
+///
+/// Shared by the request and handle levels. `explicit` is the object the
+/// caller wrote before a `curl_cffi` expansion; a key it names wins over what
+/// the expansion produced.
+fn fold_request_aliases(object: &mut serde_json::Map<String, serde_json::Value>, handle: bool) -> Result<(), String> {
+    // Snapshot the alias keys before translating them, so the translation can
+    // read what the caller wrote while the map is edited in place.
+    let source: serde_json::Map<String, serde_json::Value> = object.clone();
+    for (key, value) in &source {
+        match key.as_str() {
+            // seconds, or a [connect, read] pair -> milliseconds. A request
+            // has only the total; a handle also carries the connect bound
+            // (curl_cffi's `Session(timeout=(connect, read))`), so the pair's
+            // first element becomes `connect_timeout_ms` there.
+            "timeout" => {
+                if !object.contains_key("timeout_ms") {
+                    object.insert("timeout_ms".to_string(), serde_json::Value::from(curl_cffi_timeout_ms(value)));
+                }
+                if handle && !object.contains_key("connect_timeout_ms") {
+                    if let serde_json::Value::Array(pair) = value {
+                        if let Some(connect) = pair.first().and_then(serde_json::Value::as_f64) {
+                            object.insert(
+                                "connect_timeout_ms".to_string(),
+                                serde_json::Value::from((connect.max(0.0) * 1000.0) as u64),
+                            );
+                        }
+                    }
+                }
+            }
+            // false -> skip the chain/hostname checks; a path -> extra roots.
+            // A handle names the skip `insecure` (the inverse of `verify`);
+            // a request names it `verify`.
+            "verify" => {
+                // The alias key itself is in the map, so only the ABI's other
+                // spellings count as "already set by the caller".
+                let already =
+                    (!handle && object.contains_key("verify")) || object.contains_key("ca_pem") || object.contains_key("insecure");
+                if !already {
+                    match value {
+                        serde_json::Value::Bool(false) => {
+                            if handle {
+                                object.insert("insecure".to_string(), serde_json::Value::Bool(true));
+                            } else {
+                                object.insert("verify".to_string(), serde_json::Value::Bool(false));
+                            }
+                        }
+                        serde_json::Value::String(path) => {
+                            object.insert(
+                                "ca_pem".to_string(),
+                                serde_json::Value::String(
+                                    std::fs::read_to_string(path).map_err(|error| format!("verify: {path}: {error}"))?,
+                                ),
+                            );
+                        }
+                        _ => {} // true is the default
+                    }
+                }
+            }
+            // a PEM path, or a [cert, key] pair of paths -> base64 PEM/key.
+            "cert" => {
+                if !object.contains_key("cert_pem_base64") {
+                    let (cert, key) = match value {
+                        serde_json::Value::String(path) => (Some(path.as_str()), None),
+                        serde_json::Value::Array(pair) => (
+                            pair.first().and_then(serde_json::Value::as_str),
+                            pair.get(1).and_then(serde_json::Value::as_str),
+                        ),
+                        _ => return Err("cert must be a path or a [cert, key] pair".to_string()),
+                    };
+                    if let Some(cert) = cert {
+                        object.insert(
+                            "cert_pem_base64".to_string(),
+                            serde_json::Value::String(read_certificate_file(cert, 10025)?),
+                        );
+                    }
+                    if let Some(key) = key {
+                        object.insert(
+                            "key_pem_base64".to_string(),
+                            serde_json::Value::String(read_certificate_file(key, 10087)?),
+                        );
+                    }
+                }
+            }
+            // a bool or CurlFollow name/number -> a bool or a name. A handle
+            // spells the policy `follow_redirects`; a request `allow_redirects`.
+            "allow_redirects" | "follow" => {
+                let abi_key = if handle { "follow_redirects" } else { "allow_redirects" };
+                if !object.contains_key(abi_key) {
+                    let policy = AllowRedirects::deserialize_value(value)?;
+                    object.insert(
+                        abi_key.to_string(),
+                        serde_json::to_value(policy).map_err(|error| error.to_string())?,
+                    );
+                }
+            }
+            // `extra_fp`: curl_cffi's ExtraFingerprints names -> knobs. The
+            // alias key is itself in the map, so it is always expanded; an
+            // explicit knob the caller also wrote wins (the `or_insert`).
+            "extra_fp" => {
+                let expanded = extra_fp_request_options(value)?;
+                if let Some(expanded) = expanded.as_object() {
+                    for (key, value) in expanded {
+                        object.entry(key.clone()).or_insert(value.clone());
+                    }
+                }
+            }
+            // curl_cffi's `trust_env=False` -> the ABI's `no_system_proxy`.
+            // Only a handle has that key; a request accepts no system-proxy
+            // switch, matching curl_cffi (`trust_env` is a Session argument).
+            "trust_env" if handle => {
+                if !object.contains_key("no_system_proxy") {
+                    if let Some(false) = value.as_bool() {
+                        object.insert("no_system_proxy".to_string(), serde_json::Value::Bool(true));
+                    }
+                }
+            }
+            // a `RetryStrategy` object (`{count, delay, jitter, backoff}`) ->
+            // the ABI's retry keys. A request has no retry knob (it is a
+            // handle's connection policy), so on a request these keys are
+            // dropped rather than mistaken for a per-request option.
+            // An int `retry` is the ABI's own key (a count); only the
+            // RetryStrategy object shape is expanded and then dropped.
+            "retry" if handle && value.is_object() => {
+                if let Some(strategy) = value.as_object() {
+                    // The alias key itself is in the map, so overwrite it with
+                    // the count the strategy names.
+                    if let Some(count) = strategy.get("count").cloned() {
+                        object.insert("retry".to_string(), count);
+                    }
+                    if let Some(delay) = strategy.get("delay").and_then(serde_json::Value::as_f64) {
+                        object
+                            .entry("retry_delay_ms".to_string())
+                            .or_insert_with(|| serde_json::Value::from((delay.max(0.0) * 1000.0) as u64));
+                    }
+                    if let Some(jitter) = strategy.get("jitter").and_then(serde_json::Value::as_f64) {
+                        object
+                            .entry("retry_jitter_ms".to_string())
+                            .or_insert_with(|| serde_json::Value::from((jitter.max(0.0) * 1000.0) as u64));
+                    }
+                    if let Some(backoff) = strategy.get("backoff").cloned() {
+                        if object.contains_key("retry_backoff") {
+                            // Explicit key wins.
+                        } else {
+                            object.insert("retry_backoff".to_string(), backoff);
+                        }
+                    }
+                }
+            }
+            _ => continue,
+        }
+        // The alias is no longer a key of its own, unless its ABI spelling is
+        // the same key (`verify` and `allow_redirects` on a request, where the
+        // value the fold wrote back is exactly what the struct reads), or the
+        // alias is already an ABI key (an int `retry` on a handle).
+        // `retry` is the ABI key whether it was an int or expanded from a
+        // strategy, so it is kept either way.
+        let same_key = (!handle && matches!(key.as_str(), "verify" | "allow_redirects")) || key == "retry";
+        if !same_key {
+            object.remove(key);
+        }
+    }
+    Ok(())
+}
+
+impl AllowRedirects {
+    /// Parse an `allow_redirects` value from raw JSON (a bool, a name, or
+    /// curl's number), refusing an unknown spelling.
+    fn deserialize_value(value: &serde_json::Value) -> Result<Self, String> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Number(i64),
+            Named(String),
+        }
+        let raw: Raw = serde_json::from_value(value.clone())
+            .map_err(|_| format!("allow_redirects must be a bool, a CurlFollow name or its number, not {value}"))?;
+        match raw {
+            Raw::Bool(value) => Ok(AllowRedirects::Bool(value)),
+            Raw::Number(number) => AllowRedirects::from_number(number),
+            Raw::Named(name) => AllowRedirects::Named(name).canonical(),
+        }
+    }
+}
+
+/// Translate a curl_cffi-shaped argument object into [`RequestOptions`] keys
+/// (ABI 10).
+///
+/// Every `requests`-shaped binding used to re-implement this in its language:
+/// seconds vs milliseconds, `verify` vs `insecure`, a certificate path read as
+/// PEM, an `extra_fp` object flattened into individual knobs, curl's
+/// `http_version` numbers. The translation is language-independent and must
+/// agree everywhere, so it lives here. An explicit top-level key wins over
+/// what this object expands to, so a caller may mix the two spellings.
+/// The milliseconds `timeout` names: a number of seconds, or a [connect, read]
+/// pair whose second element is the total.
+fn curl_cffi_timeout_ms(value: &serde_json::Value) -> u64 {
+    match value {
+        serde_json::Value::Number(number) => (number.as_f64().unwrap_or(0.0).max(0.0) * 1000.0) as u64,
+        serde_json::Value::Array(pair) => (pair.get(1).and_then(serde_json::Value::as_f64).unwrap_or(0.0).max(0.0) * 1000.0) as u64,
+        _ => 0,
+    }
+}
+
+/// curl's `CURL_HTTP_VERSION_*` numbers and curl_cffi's `"v1"`-style names ->
+/// the ABI's version string.
+fn curl_cffi_http_version(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Number(number) => match number.as_i64()? {
+            // curl's `CURL_HTTP_VERSION_*`: 0 none, 1 V1_0, 2 V1_1, 3 V2_0,
+            // 4 V2TLS (2 for https, 1.1 for http), 5 V2_PRIOR_KNOWLEDGE,
+            // 30 V3 (with fallback), 31 V3ONLY.
+            1 => Some("1.0".into()),
+            2 => Some("1.1".into()),
+            3 => Some("2.0".into()),
+            4 => Some("2tls".into()),
+            5 => Some("2_prior_knowledge".into()),
+            30 => Some("3".into()),
+            31 => Some("3only".into()),
+            _ => None,
+        },
+        serde_json::Value::String(text) => Some(match text.as_str() {
+            "v1" => "1.1".into(),
+            "v2" => "2.0".into(),
+            "v2tls" => "2tls".into(),
+            "v2_prior_knowledge" => "2_prior_knowledge".into(),
+            "v3" => "3".into(),
+            "v3only" => "3only".into(),
+            other => other.to_string(),
+        }),
+        _ => None,
+    }
+}
+
+/// curl_cffi's `ExtraFingerprints` names -> the ABI's request keys, as an
+/// object the ABI's own deserializer reads.
+fn extra_fp_request_options(value: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let object = value.as_object().ok_or_else(|| "extra_fp must be a JSON object".to_string())?;
+    const RENAMES: &[(&str, &str)] = &[
+        ("tls_grease", "grease"),
+        ("tls_permute_extensions", "permute_extensions"),
+        ("tls_cert_compression", "cert_compression"),
+        ("tls_delegated_credential", "delegated_credentials"),
+        ("tls_record_size_limit", "record_size_limit"),
+        ("http2_stream_weight", "http2_stream_weight"),
+        ("http2_stream_exclusive", "http2_stream_exclusive"),
+        ("http2_no_priority", "http2_no_priority"),
+        ("split_cookies", "split_cookies"),
+        ("http3_tls_extension_order", "http3_extension_order"),
+        ("quic_cid", "quic_cid"),
+        ("quic_transport_parameters", "quic_transport_parameters"),
+        ("quic_initial_packet_number", "initial_packet_number"),
+    ];
+    let mut mapped = serde_json::Map::new();
+    for (source, target) in RENAMES {
+        // A dataclass's default (`""`, `None`, `0`) is "unset", not a value:
+        // curl_cffi's own `set_extra_fp` skips a falsy field, and passing
+        // `delegated_credentials: ""` to BoringSSL is an INVALID_SIGNATURE_ALGORITHM.
+        let Some(value) = object.get(*source) else { continue };
+        if value.is_null() {
+            continue;
+        }
+        if let Some(text) = value.as_str() {
+            if text.is_empty() {
+                continue;
+            }
+        }
+        // A dataclass's zero default is "unset" too (curl_cffi's `set_extra_fp`
+        // guards `tls_record_size_limit` with `if fp.tls_record_size_limit:`).
+        if let Some(number) = value.as_f64() {
+            if number == 0.0 {
+                continue;
+            }
+        }
+        mapped.insert((*target).to_string(), value.clone());
+    }
+    if let Some(algs) = object.get("tls_signature_algorithms").and_then(serde_json::Value::as_array) {
+        mapped.insert(
+            "sigalgs".into(),
+            serde_json::Value::from(algs.iter().filter_map(serde_json::Value::as_str).collect::<Vec<_>>().join(":")),
+        );
+    }
+    if let Some(version) = object.get("tls_min_version") {
+        if let Some(spec) = curl_cffi_tls_min_version(version) {
+            mapped.insert("tls_min_version".into(), serde_json::Value::from(spec));
+        }
+    }
+    if let Some(spec) = object.get("http3_sig_hash_algs").and_then(serde_json::Value::as_str) {
+        mapped.insert("http3_sigalgs".into(), serde_json::Value::from(spec));
+    }
+    if let Some(webkit) = object.get("form_boundary").and_then(serde_json::Value::as_bool) {
+        mapped.insert(
+            "form_boundary".into(),
+            serde_json::Value::from(if webkit { "webkit" } else { "firefox" }),
+        );
+    }
+    Ok(serde_json::Value::Object(mapped))
+}
+
+/// Expand a raw curl_cffi argument object into the ABI's own JSON keys, merged
+/// into `target`. `handle` selects the handle-level spellings (`trust_env`,
+/// `retry`, `allow_redirects`, `proxy`/`proxies`); the keys are otherwise
+/// identical. This is the single place a curl_cffi argument spelling is
+/// translated, for both the nested `curl_cffi` object and a top-level argument.
+fn apply_curl_cffi_object_into(
+    value: serde_json::Value,
+    target: &mut serde_json::Map<String, serde_json::Value>,
+    handle: bool,
+) -> Result<(), String> {
+    let object = value.as_object().ok_or_else(|| "curl_cffi must be a JSON object".to_string())?;
+    // First copy every key whose name and shape already match between curl_cffi
+    // and the ABI (the strict struct is the authority on their shape). The
+    // spellings that need a translation (`timeout`, `verify`, `cert`,
+    // `allow_redirects`, `extra_fp`, `trust_env`, `retry`) stay, and the one
+    // `fold` below reads the whole map so "already set" means the caller's own
+    // key, not the alias being processed.
+    for (key, value) in object {
+        match key.as_str() {
+            "data" if handle => {}
+            "data" if !target.contains_key("form") && !target.contains_key("body") => match value {
+                serde_json::Value::Object(mapping) => {
+                    target.insert("form".to_string(), serde_json::Value::Object(mapping.clone()));
+                }
+                serde_json::Value::Array(list) if list.iter().all(|item| item.is_array() || item.is_object()) => {
+                    target.insert("form".to_string(), value.clone());
+                }
+                serde_json::Value::String(text) => {
+                    target.insert("body".to_string(), serde_json::Value::String(text.clone()));
+                }
+                _ => {}
+            },
+            "http_version" if !target.contains_key("http_version") => {
+                if let Some(version) = curl_cffi_http_version(value) {
+                    target.insert("http_version".to_string(), serde_json::Value::String(version));
+                }
+            }
+            "form_boundary" if !target.contains_key("form_boundary") => {
+                if let serde_json::Value::Bool(webkit) = value {
+                    target.insert(
+                        "form_boundary".to_string(),
+                        serde_json::Value::String(if *webkit { "webkit" } else { "firefox" }.to_string()),
+                    );
+                } else if let Some(style) = value.as_str() {
+                    target.insert("form_boundary".to_string(), serde_json::Value::String(style.to_string()));
+                }
+            }
+            "params"
+            | "json"
+            | "headers"
+            | "cookies"
+            | "auth"
+            | "files"
+            | "max_filesize"
+            | "default_encoding"
+            | "referer"
+            | "accept_encoding"
+            | "max_recv_speed"
+            | "quote"
+            | "discard_cookies"
+            | "stream_buffer_chunks"
+            | "curl_infos"
+            | "debug"
+            | "interface"
+            | "dns"
+            | "doh_url"
+            | "base_url"
+            | "no_system_proxy"
+            | "proxy"
+            | "proxies"
+            | "proxy_auth" => {
+                target.entry(key.clone()).or_insert(value.clone());
+            }
+            // A request body has no handle-level spelling; accept the key on a
+            // request only, so a whole-kwargs pass-through on a handle works.
+            "form" | "body" | "body_hex" | "body_encoding" if handle => {}
+            // The translated spellings: left for the fold below.
+            "timeout" | "verify" | "cert" | "allow_redirects" | "follow" | "extra_fp" | "trust_env" | "retry" => {
+                target.entry(key.clone()).or_insert(value.clone());
+            }
+            other => return Err(format!("curl_cffi object: unknown key {other:?}")),
+        }
+    }
+    fold_request_aliases(target, handle)?;
+    Ok(())
+}
+
+/// curl_cffi's `CurlSslVersion` bit flag (6 = TLS 1.2, 7 = TLS 1.3) or a
+/// `"1.2"`/`"1.3"` string -> the ABI's TLS floor.
+fn curl_cffi_tls_min_version(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Number(number) => match number.as_i64()? {
+            0 | 6 => Some("1.2".to_string()),
+            7 => Some("1.3".to_string()),
+            _ => None,
+        },
+        serde_json::Value::String(text) if !text.is_empty() => Some(text.clone()),
+        _ => None,
+    }
+}
+
+/// A mapping, a list of `[name, value]` pairs, or curl_cffi's `"Name: value"`
+/// line list, as `[(name, value)]`; a `null` value becomes the empty string.
+///
+/// ABI 11: `params`/`form` accept a JSON object, because every `requests`-
+/// shaped binding used to flatten a dict to pairs in its own language. A
+/// non-string value travels as its JSON text (`1` -> `1`, `true` -> `true`).
+fn json_pairs(value: &serde_json::Value) -> Result<Vec<(String, String)>, String> {
+    match value {
+        serde_json::Value::Object(object) => Ok(object.iter().map(|(name, value)| (name.clone(), value_text(value))).collect()),
+        serde_json::Value::Array(list) => list
+            .iter()
+            .map(|item| match item {
+                serde_json::Value::Array(pair) if pair.len() >= 2 => Ok((value_text(&pair[0]), value_text(&pair[1]))),
+                serde_json::Value::Object(pair) => Ok((
+                    pair.get("name").map(value_text).unwrap_or_default(),
+                    pair.get("value").map(value_text).unwrap_or_default(),
+                )),
+                serde_json::Value::String(line) => {
+                    let (name, value) = line.split_once(':').unwrap_or((line.as_str(), ""));
+                    Ok((name.trim().to_string(), value.trim().to_string()))
+                }
+                _ => Err("expected a [name, value] pair or a \"Name: value\" line".to_string()),
+            })
+            .collect(),
+        _ => Err("expected an object or an array of pairs".to_string()),
+    }
+}
+
+fn value_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
 /// A multipart form from `files`: a `null` third element is a text field, a
-/// `[file_name, content_type]` pair is a base64 file part. The boundary is the
-/// handle's preset one when the profile names it, so the multipart body keeps
-/// the browser's boundary style.
+/// `[file_name, content_type]` pair is a file part whose value is either
+/// base64 bytes or an `@path` that is read from disk as the body is sent.
+/// The boundary is the handle's preset one when the profile names it, so the
+/// multipart body keeps the browser's boundary style. The returned length is
+/// the encoded size when every part has one (a file's comes from its
+/// metadata), so `upload_size` reports the real body size.
 fn multipart_form(
     client: &rust_curl_impersonate::Client,
     files: &[MultipartField],
-) -> Result<(rust_curl_impersonate::MultipartForm, usize), String> {
+) -> Result<(rust_curl_impersonate::MultipartForm, Option<usize>), String> {
     let mut form = client.multipart().unwrap_or_default();
     for (name, value, file) in files {
         match file {
@@ -2986,8 +4783,17 @@ fn multipart_form(
                 form = form.text(name.clone(), value.clone());
             }
             Some((file_name, content_type)) => {
-                let bytes = decode_base64(value)?;
-                let mut part = rust_curl_impersonate::MultipartPart::bytes(bytes).file_name(file_name.clone());
+                let mut part = if let Some(path) = value.strip_prefix('@') {
+                    // `@path` is curl's upload syntax: the file is read as the
+                    // request is sent, so a large upload never sits in memory.
+                    let standard = std::fs::File::open(path).map_err(|error| format!("file {name}: cannot open {path}: {error}"))?;
+                    let length = standard.metadata().map_err(|error| format!("file {name}: {error}"))?.len();
+                    rust_curl_impersonate::MultipartPart::stream_with_length(tokio::fs::File::from_std(standard), length)
+                        .file_name(file_name.clone())
+                } else {
+                    let bytes = decode_base64(value)?;
+                    rust_curl_impersonate::MultipartPart::bytes(bytes).file_name(file_name.clone())
+                };
                 if !content_type.is_empty() {
                     part = part.mime_str(content_type).map_err(|error| format!("file {name}: {error}"))?;
                 }
@@ -2995,10 +4801,8 @@ fn multipart_form(
             }
         }
     }
-    // The encoded length is knowable because every part here has a known size,
-    // so `upload_size` reports the real body size rather than 0.
-    let length = form.compute_length().unwrap_or(0);
-    Ok((form, length as usize))
+    let length = form.compute_length().map(|length| length as usize);
+    Ok((form, length))
 }
 
 /// The JA3 a request names, expanded once so the TLS lists and the version
@@ -3136,9 +4940,40 @@ fn overrides_is_empty(overrides: &rust_curl_impersonate::Overrides) -> bool {
         && overrides.quic_transport_parameters.is_none()
 }
 
+/// The body sources a [`RequestOptions`] names, in precedence order: `json`,
+/// `form`, `files`, then a plain `body`.
+///
+/// curl_cffi (and every `requests`-shaped binding) accepts exactly one, because
+/// a request has one body; a request that named two used to silently send the
+/// first, and each binding had to reject the combination in its own language.
+/// The check is here so every binding gets one message.
+fn check_single_body_source(options: &RequestOptions) -> Result<(), String> {
+    let mut named: Vec<&str> = Vec::new();
+    if options.json.is_some() {
+        named.push("json");
+    }
+    if options.form.is_some() {
+        named.push("form");
+    }
+    if options.files.as_ref().is_some_and(|files| !files.is_empty()) {
+        named.push("files");
+    }
+    if options.body.is_some() || options.body_hex.is_some() {
+        named.push("body");
+    }
+    if named.len() > 1 {
+        return Err(format!(
+            "more than one body source set ({}); a request takes exactly one of body, json, form or files",
+            named.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 /// The body a [`RequestOptions`] describes, as bytes plus the content type
 /// the serialisation implies.
 fn request_body(options: &RequestOptions) -> Result<(Vec<u8>, Option<&'static str>), String> {
+    check_single_body_source(options)?;
     if let Some(json) = &options.json {
         let text = serde_json::to_string(json).map_err(|error| error.to_string())?;
         return Ok((text.into_bytes(), Some("application/json")));
@@ -3153,10 +4988,15 @@ fn request_body(options: &RequestOptions) -> Result<(Vec<u8>, Option<&'static st
         return Ok((query.join("&").into_bytes(), Some("application/x-www-form-urlencoded")));
     }
     let Some(body) = &options.body else { return Ok((Vec::new(), None)) };
-    if options.body_hex.unwrap_or(false) {
-        return Ok((hex_decode(body)?, None));
+    // `body_encoding` (ABI 9) names the wire form explicitly; the ABI 1–8
+    // `body_hex` boolean still works, so a binding written against it keeps
+    // sending the same bytes.
+    match options.body_encoding.as_deref().unwrap_or(if options.body_hex.unwrap_or(false) { "hex" } else { "text" }) {
+        "text" => Ok((body.clone().into_bytes(), None)),
+        "hex" => Ok((hex_decode(body)?, None)),
+        "base64" => Ok((decode_base64(body)?, None)),
+        other => Err(format!("body_encoding must be \"text\", \"hex\" or \"base64\", not {other:?}")),
     }
-    Ok((body.clone().into_bytes(), None))
 }
 
 /// The bytes a cache key hashes: the body that is sent. A multipart form's
@@ -3223,21 +5063,58 @@ fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
 /// Append `params` to `url`. An existing `?` is kept and a `#fragment` moves
 /// after the query.
 fn append_query(url: &str, params: &[(String, String)]) -> String {
+    append_query_quoted(url, params, true)
+}
+
+/// `append_query` with curl_cffi's `quote=` switch: when `quote` is false the
+/// values are joined verbatim (`?a=1&b=x y`), which is for a caller that
+/// already encoded them.
+///
+/// A parameter replaces an existing one instead of appending a duplicate, as
+/// curl_cffi's `update_url_params` does: a name that appears once in the URL
+/// and once in `params` keeps one pair at the URL's position; any other name is
+/// appended. Without this, `url="?a=1"` with `params=[["a","9"]]` would send
+/// `a=1&a=9` where curl_cffi sends `a=9`.
+fn append_query_quoted(url: &str, params: &[(String, String)], quote: bool) -> String {
     let (base, fragment) = match url.split_once('#') {
         Some((base, fragment)) => (base, Some(fragment)),
         None => (url, None),
     };
-    let mut pairs: Vec<String> = Vec::new();
-    if let Some((_path, existing)) = base.split_once('?') {
-        if !existing.is_empty() {
-            pairs.push(existing.to_string());
+    let (path, existing) = match base.split_once('?') {
+        Some((path, existing)) => (path, existing),
+        None => (base, ""),
+    };
+    // Every existing pair, kept in its encoded spelling as `(name, "name=value")`.
+    let mut pairs: Vec<(String, String)> = existing
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((name, value)) => (name.to_string(), format!("{name}={value}")),
+            None => (pair.to_string(), pair.to_string()),
+        })
+        .collect();
+    for (name, value) in params {
+        // `name` is matched in the URL's own spelling: a caller that passes an
+        // already-encoded name and `quote:false` matches it directly, and one
+        // that passes a raw name matches the encoded form when the URL was
+        // built by this function.
+        let encoded_name = if quote { url_escape(name) } else { name.clone() };
+        let encoded = if quote {
+            format!("{}={}", encoded_name, url_escape(value))
+        } else {
+            format!("{encoded_name}={value}")
+        };
+        let matches: Vec<usize> =
+            pairs.iter().enumerate().filter(|(_, (key, _))| *key == encoded_name || *key == *name).map(|(index, _)| index).collect();
+        // curl_cffi's `update_url_params`: replace only when the name occurs
+        // once on each side; otherwise append, so a repeated key stays repeated.
+        if matches.len() == 1 && params.iter().filter(|(key, _)| key == name).count() == 1 {
+            pairs[matches[0]] = (encoded_name, encoded);
+        } else {
+            pairs.push((encoded_name, encoded));
         }
     }
-    for (name, value) in params {
-        pairs.push(format!("{}={}", url_escape(name), url_escape(value)));
-    }
-    let joined = pairs.join("&");
-    let path = base.split('?').next().unwrap_or(base);
+    let joined = pairs.iter().map(|(_name, pair)| pair.as_str()).collect::<Vec<&str>>().join("&");
     let mut out = if joined.is_empty() {
         path.to_string()
     } else {
@@ -3266,6 +5143,10 @@ pub fn detailed_response_json(
     upload_size: usize,
     header_size: usize,
 ) -> String {
+    let (decoded_text, encoding, distinct) = {
+        let (text, encoding, distinct) = decode_body_text(bytes, headers, None);
+        (text, encoding, distinct)
+    };
     let mut object = serde_json::json!({
         "status": status,
         "version": version_name(version),
@@ -3273,6 +5154,9 @@ pub fn detailed_response_json(
         "headers": headers,
         "ok": (200..400).contains(&status),
         "reason": status_reason(status),
+        "text": distinct.then(|| decoded_text.clone()),
+        "decoded_text": decoded_text,
+        "encoding": encoding,
         "elapsed_ms": elapsed_ms,
         "download_size": bytes.len(),
         "upload_size": upload_size,
@@ -3372,6 +5256,11 @@ pub struct RciRequestJob {
 struct JobState {
     finished: std::sync::atomic::AtomicBool,
     result: Mutex<Option<String>>,
+    /// Paired with `finished`: the worker holds this lock while it sets the
+    /// flag and the result, then drops it and notifies. A waiter takes the
+    /// lock, re-checks `finished`, and only then waits, so a completion that
+    /// lands between the check and the wait is not missed.
+    ready: (Mutex<()>, std::sync::Condvar),
 }
 
 /// Start a request on a background thread; returns a job at once.
@@ -3413,6 +5302,7 @@ pub extern "C" fn rci_request_start(
     let state = std::sync::Arc::new(JobState {
         finished: std::sync::atomic::AtomicBool::new(copied.is_err()),
         result: Mutex::new(copied.as_ref().err().map(json_error)),
+        ready: (Mutex::new(()), std::sync::Condvar::new()),
     });
     // SAFETY: the handle is valid for this call by contract; cloning its state
     // keeps it alive if the caller frees the handle meanwhile.
@@ -3435,8 +5325,13 @@ pub extern "C" fn rci_request_start(
                 rci_string_free(text);
                 value.unwrap_or_else(|error| json_error(error.to_string()))
             };
+            // Hold the ready lock while publishing, so a waiter that just took
+            // it either sees `finished` set or is waiting for the notify.
+            let guard = job_state.ready.0.lock().expect("job ready");
             *job_state.result.lock().expect("job result") = Some(json);
             job_state.finished.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(guard);
+            job_state.ready.1.notify_all();
         });
     }
     Box::into_raw(Box::new(RciRequestJob {
@@ -3459,8 +5354,287 @@ pub extern "C" fn rci_request_poll(job: *mut RciRequestJob) -> *mut c_char {
     if !job.state.finished.load(std::sync::atomic::Ordering::SeqCst) {
         return std::ptr::null_mut();
     }
-    let result = job.state.result.lock().expect("job result").clone();
-    into_c_string(result.unwrap_or_else(|| json_error("the job finished without a result")))
+    into_c_string(job_result(&job.state))
+}
+
+/// Block until the request finishes or `timeout_ms` elapses, returning the
+/// response JSON exactly as [`rci_request_poll`] would once it is ready.
+///
+/// Every binding used to reimplement this loop (`poll`, `sleep 1 ms`, repeat
+/// until a 30 s deadline); the wait is a condition variable here, so the
+/// sleeping, the missed-notify race and the per-language timer all go away.
+/// `timeout_ms` is clamped to at least 1 ms. Returns NULL on timeout (after
+/// which `rci_request_poll` still answers), the finished job's JSON, or
+/// `{"error":...}`.
+///
+/// ABI 10, added 2026-12-08.
+#[no_mangle]
+pub extern "C" fn rci_request_wait(job: *mut RciRequestJob, timeout_ms: u64) -> *mut c_char {
+    if job.is_null() {
+        return into_c_string(json_error("null request job"));
+    }
+    // SAFETY: the job pointer is valid for the call by contract.
+    let job = unsafe { &*job };
+    let state = &job.state;
+    let deadline = std::time::Duration::from_millis(timeout_ms.max(1));
+    let guard = state.ready.0.lock().expect("job ready");
+    // `wait_timeout_while` re-checks after every wake, so a spurious wake or a
+    // completion that lands just before the wait both resolve correctly.
+    let (guard, wait_result) = state
+        .ready
+        .1
+        .wait_timeout_while(guard, deadline, |_| !state.finished.load(std::sync::atomic::Ordering::SeqCst))
+        .expect("job ready");
+    drop(guard);
+    if wait_result.timed_out() && !state.finished.load(std::sync::atomic::Ordering::SeqCst) {
+        return std::ptr::null_mut();
+    }
+    into_c_string(job_result(state))
+}
+
+/// The finished job's JSON object, from the state's result slot.
+fn job_result(state: &JobState) -> String {
+    let result = state.result.lock().expect("job result").clone();
+    result.unwrap_or_else(|| json_error("the job finished without a result"))
+}
+
+/// Download a file over FTP or FTPS, with the profile's TLS fingerprint on
+/// both the control and data channels.
+///
+/// `url` is `ftp://`, `ftps://` (implicit TLS), `ftpes://` or
+/// `ftps-explicit://` (explicit TLS, `AUTH TLS`). The URL may carry
+/// `user:pass@`; `user` / `password` override it. Returns the ordinary
+/// response object (`status` 226 for a completed RETR, `url`, `body`,
+/// `body_is_text`, sizes), or `{"error":"..."}`.
+///
+/// `ca_pem` (or NULL) adds extra trust roots, the same shape as the client's.
+///
+/// ABI 6, added 2026-12-04.
+#[no_mangle]
+pub extern "C" fn rci_ftp_get(
+    profile: *const c_char,
+    url: *const c_char,
+    user: *const c_char,
+    password: *const c_char,
+    ca_pem: *const c_char,
+) -> *mut c_char {
+    let text = guarded(std::panic::AssertUnwindSafe(|| {
+        let name = unsafe { opt_str(profile) }?;
+        let url = unsafe { opt_str(url) }?;
+        let user = if user.is_null() { None } else { Some(unsafe { opt_str(user) }?) };
+        let password = if password.is_null() {
+            None
+        } else {
+            Some(unsafe { opt_str(password) }?)
+        };
+        let profile = Profile::find(name).ok_or_else(|| format!("unknown profile {name}"))?;
+        let mut client = rust_curl_impersonate::ftp::FtpClient::from_url(profile, url).map_err(|error| error.to_string())?;
+        if let (Some(user), Some(password)) = (user, password) {
+            client = client.credentials(user, password);
+        }
+        if !ca_pem.is_null() {
+            let pem = unsafe { opt_str(ca_pem) }?;
+            if !pem.trim().is_empty() {
+                let store = rust_curl_impersonate::CertStore::builder()
+                    .set_default_paths()
+                    .add_stack_pem_certs(pem)
+                    .build()
+                    .map_err(|error| format!("ca_pem: {error}"))?;
+                client = client.with_cert_store(store).map_err(|error| error.to_string())?;
+            }
+        }
+        let started = std::time::Instant::now();
+        off_runtime(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|error| error.to_string())?;
+            let bytes = runtime.block_on(client.get()).map_err(|error| error.to_string())?;
+            let mut object = serde_json::json!({
+                "status": 226,
+                "version": "FTP",
+                "url": url,
+                "headers": [],
+                "ok": true,
+                "reason": "transfer complete",
+                "download_size": bytes.len(),
+                "response_size": bytes.len(),
+                "redirect_url": serde_json::Value::Null,
+                "history": [],
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "cached": false,
+            });
+            if let (Some(object), Some(fields)) = (object.as_object_mut(), body_fields(&bytes).as_object()) {
+                for (key, value) in fields {
+                    object.insert(key.clone(), value.clone());
+                }
+            }
+            Ok(object.to_string())
+        })
+    }));
+    into_c_string(text)
+}
+
+/// Run one non-HTTP protocol exchange with the profile's TLS fingerprint,
+/// for the schemes `rci_ftp_get` does not cover: SMTP, IMAP, POP3, LDAP,
+/// MQTT and RTSP.
+///
+/// `url` selects the protocol and the TLS form (`http`-style scheme rules:
+/// `smtp://` = STARTTLS, `smtps://` = implicit, and likewise imap(s),
+/// pop3(s), ldap(s), mqtt(s), rtsp(s)).
+///
+/// `action_json` (NULL for defaults) carries the protocol's parameters:
+///
+/// * SMTP: `{"from":"a@b","to":["c@d"],"subject":"s","body":"t"}` (plus the
+///   usual `timeout_ms`, `ehlo_name`, `sni`, `ca_pem`).
+/// * IMAP/POP3: `{"command":"CAPABILITY"}` (IMAP) or `{"command":"RETR 1"}`
+///   (POP3), plus `timeout_ms`, `sni`.
+/// * MQTT: `{}` (a CONNECT with the URL's credentials).
+/// * LDAP: `{}` (anonymous or simple bind, StartTLS on `ldap://`).
+/// * RTSP: `{}` (a DESCRIBE).
+///
+/// Top-level `ca_pem` (or NULL) adds extra trust roots. Returns a JSON object
+/// with the protocol's `status` (or reply text), `lines` when the server
+/// replied with several, and `version` naming the protocol; `{"error":"..."}`
+/// on failure. The `http`-only request functions reject these schemes; route
+/// them here.
+///
+/// ABI 6, added 2026-12-04.
+#[no_mangle]
+pub extern "C" fn rci_protocol_run(
+    profile: *const c_char,
+    url: *const c_char,
+    action_json: *const c_char,
+    ca_pem: *const c_char,
+) -> *mut c_char {
+    let text = guarded(std::panic::AssertUnwindSafe(|| {
+        let name = unsafe { opt_str(profile) }?;
+        let url = unsafe { opt_str(url) }?;
+        let action: serde_json::Value = match action_json {
+            pointer if pointer.is_null() => serde_json::json!({}),
+            pointer => {
+                let text = unsafe { opt_str(pointer) }?;
+                if text.trim().is_empty() {
+                    serde_json::json!({})
+                } else {
+                    serde_json::from_str(text).map_err(|error| format!("invalid action_json: {error}"))?
+                }
+            }
+        };
+        let ca = match ca_pem {
+            pointer if pointer.is_null() => None,
+            pointer => {
+                let pem = unsafe { opt_str(pointer) }?;
+                if pem.trim().is_empty() {
+                    None
+                } else {
+                    Some(pem.to_string())
+                }
+            }
+        };
+        let timeout_ms = action.get("timeout_ms").and_then(serde_json::Value::as_u64);
+        let timeout = std::time::Duration::from_millis(timeout_ms.unwrap_or(30_000));
+        let sni = action.get("sni").and_then(serde_json::Value::as_str);
+        let profile = Profile::find(name).ok_or_else(|| format!("unknown profile {name}"))?;
+        let scheme = url.split_once("://").map(|(scheme, _)| scheme.to_ascii_lowercase()).unwrap_or_default();
+        let store = match ca {
+            Some(pem) => Some(
+                rust_curl_impersonate::CertStore::builder()
+                    .set_default_paths()
+                    .add_stack_pem_certs(pem)
+                    .build()
+                    .map_err(|error| format!("ca_pem: {error}"))?,
+            ),
+            None => None,
+        };
+        off_runtime(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|error| error.to_string())?;
+            runtime.block_on(async {
+                use rust_curl_impersonate::protocol;
+                if protocol::smtp::is_smtp_scheme(&scheme) {
+                    let mut client = protocol::smtp::SmtpClient::from_url(profile, url).map_err(|error| error.to_string())?;
+                    if let Some(store) = store.clone() {
+                        client = client.with_cert_store(store).map_err(|error| error.to_string())?;
+                    }
+                    if let Some(sni) = sni {
+                        client = client.sni(sni);
+                    }
+                    client = client.timeout(timeout);
+                    let from = action.get("from").and_then(serde_json::Value::as_str).unwrap_or("");
+                    let to: Vec<String> = action
+                        .get("to")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|list| list.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect())
+                        .unwrap_or_default();
+                    let to_refs: Vec<&str> = to.iter().map(String::as_str).collect();
+                    let subject = action.get("subject").and_then(serde_json::Value::as_str).unwrap_or("");
+                    let body = action.get("body").and_then(serde_json::Value::as_str).unwrap_or("");
+                    client = client.message(from, &to_refs, subject, body);
+                    if let Some(name) = action.get("ehlo_name").and_then(serde_json::Value::as_str) {
+                        client = client.ehlo_name(name);
+                    }
+                    let reply = client.send().await.map_err(|error| error.to_string())?;
+                    Ok(serde_json::json!({
+                        "status": reply.final_reply.code,
+                        "version": "SMTP",
+                        "lines": [reply.greeting.text, reply.ehlo.text, reply.final_reply.text],
+                        "starttls": reply.starttls.is_some(),
+                    })
+                    .to_string())
+                } else if protocol::mail::is_mail_scheme(&scheme) {
+                    let mut client = protocol::mail::MailClient::from_url(profile, url).map_err(|error| error.to_string())?;
+                    if let Some(store) = store.clone() {
+                        client = client.with_cert_store(store).map_err(|error| error.to_string())?;
+                    }
+                    if let Some(sni) = sni {
+                        client = client.sni(sni);
+                    }
+                    client = client.timeout(timeout);
+                    let command = action.get("command").and_then(serde_json::Value::as_str).unwrap_or("CAPABILITY");
+                    let reply = client.run(command).await.map_err(|error| error.to_string())?;
+                    Ok(serde_json::json!({
+                        "status": reply.status.code,
+                        "version": if scheme.starts_with("imap") { "IMAP" } else { "POP3" },
+                        "lines": reply.lines,
+                        "greeting": reply.greeting,
+                    })
+                    .to_string())
+                } else if protocol::ldap::is_ldap_scheme(&scheme) {
+                    let mut client = protocol::ldap::LdapClient::from_url(profile, url).map_err(|error| error.to_string())?;
+                    if let Some(store) = store.clone() {
+                        client = client.with_cert_store(store).map_err(|error| error.to_string())?;
+                    }
+                    if let Some(sni) = sni {
+                        client = client.sni(sni);
+                    }
+                    client.bind().await.map_err(|error| error.to_string())?;
+                    Ok(serde_json::json!({"status": 0, "version": "LDAP", "ok": true}).to_string())
+                } else if protocol::mqtt::is_mqtt_scheme(&scheme) {
+                    let mut client = protocol::mqtt::MqttClient::from_url(profile, url).map_err(|error| error.to_string())?;
+                    if let Some(store) = store.clone() {
+                        client = client.with_cert_store(store).map_err(|error| error.to_string())?;
+                    }
+                    if let Some(sni) = sni {
+                        client = client.sni(sni);
+                    }
+                    client.connect().await.map_err(|error| error.to_string())?;
+                    Ok(serde_json::json!({"status": 0, "version": "MQTT", "ok": true}).to_string())
+                } else if protocol::rtsp::is_rtsp_scheme(&scheme) {
+                    let mut client = protocol::rtsp::RtspClient::from_url(profile, url).map_err(|error| error.to_string())?;
+                    if let Some(store) = store.clone() {
+                        client = client.with_cert_store(store).map_err(|error| error.to_string())?;
+                    }
+                    if let Some(sni) = sni {
+                        client = client.sni(sni);
+                    }
+                    let status = client.describe().await.map_err(|error| error.to_string())?;
+                    Ok(serde_json::json!({"status": 200, "version": "RTSP", "line": status}).to_string())
+                } else {
+                    Err(format!(
+                        "scheme {scheme:?} is not a non-HTTP protocol entry; use rci_ftp_get for FTP/FTPS or rci_request for HTTP"
+                    ))
+                }
+            })
+        })
+    }));
+    into_c_string(text)
 }
 
 /// Free a job; a request still running finishes in the background and is
@@ -3525,13 +5699,7 @@ pub extern "C" fn rci_request_upload(
         }
         // SAFETY: the handle is valid for the duration of the call by contract.
         let handle = unsafe { &*handle };
-        let method = Method::from_bytes(unsafe { opt_str(method) }?.as_bytes()).map_err(|error| error.to_string())?;
-        let mut url = resolve_request_url(handle, unsafe { opt_str(url) }?);
-        ensure_http_scheme(&url)?;
-        let options = match options_json {
-            pointer if pointer.is_null() => RequestOptions::default(),
-            pointer => parse_request_options(unsafe { opt_str(pointer) }?)?,
-        };
+        let (method, options, mut url) = parse_request_call(handle, method, url, options_json)?;
         // The body has one source. Naming another is a mistake the caller
         // should see, not a precedence rule to remember.
         for (key, present) in [
@@ -3548,31 +5716,20 @@ pub extern "C" fn rci_request_upload(
             }
         }
         let read = read.ok_or_else(|| "null read callback".to_string())?;
-        if let Some(code) = options.curl_infos.as_ref().and_then(|codes| codes.iter().find(|code| !curl_info_supported(**code))) {
-            return Err(format!("CURLINFO {code} is not supported by this ABI"));
-        }
+        validate_curl_infos(&options)?;
         let snapshot = handle_option_snapshot(handle);
+        // `Session(auth=...)` applies to every request; a per-request `auth=`
+        // still wins. This path used to read only the request's own auth, so a
+        // streaming upload on an authenticated session sent no Authorization.
+        let auth = options.auth.clone().or_else(|| handle_inner_auth(handle));
         let derived = derived_client(handle, &options)?;
         if let Some(params) = &options.params {
-            url = append_query(&url, params);
+            url = append_query_quoted(&url, params, options.quote.unwrap_or(true));
         }
         let safe_method = method == Method::GET || method == Method::HEAD;
         let handle_limit = snapshot.max_redirects.unwrap_or(30);
-        let (follow, redirect_limit, block_private) = match options.allow_redirects.as_ref() {
-            Some(AllowRedirects::Bool(false)) => (false, 0, false),
-            Some(AllowRedirects::Named(mode)) if mode.eq_ignore_ascii_case("safe") => {
-                (safe_method, options.max_redirects.unwrap_or(handle_limit), false)
-            }
-            Some(AllowRedirects::Named(mode)) => {
-                return Err(format!("allow_redirects must be true, false or \"safe\", not {mode:?}"));
-            }
-            Some(AllowRedirects::Bool(true)) => (true, options.max_redirects.unwrap_or(handle_limit), false),
-            None => (
-                snapshot.follow_redirects.unwrap_or(true),
-                options.max_redirects.unwrap_or(handle_limit),
-                snapshot.follow_safe.unwrap_or(false),
-            ),
-        };
+        let plan = resolve_redirect_plan(&options, &snapshot, safe_method, handle_limit, handle)?;
+        let (follow, redirect_limit, block_private, first_only) = (plan.follow, plan.limit, plan.block_private, plan.first_only);
         let default_encoding = options.default_encoding.clone().or_else(|| snapshot.default_encoding.clone());
         let proxy = request_proxy(&snapshot, &options, &url)?;
         let proxy_auth = options.proxy_auth.clone().or_else(|| snapshot.proxy_auth.clone());
@@ -3632,6 +5789,9 @@ pub extern "C" fn rci_request_upload(
                 } else {
                     redirect::Policy::none()
                 });
+                if first_only {
+                    request = request.follow_method(rust_curl_impersonate::FollowMethod::FirstOnly);
+                }
                 if let Some(proxy) = proxy.as_deref() {
                     request = request.proxy(proxy_with_auth(proxy, proxy_auth.as_ref())?);
                 }
@@ -3655,7 +5815,7 @@ pub extern "C" fn rci_request_upload(
                         Some(value) => request = request.header(name, value),
                     }
                 }
-                if let Some((user, password)) = &options.auth {
+                if let Some((user, password)) = &auth {
                     request = request.basic_auth(user, Some(password));
                 }
                 if let Some(encoding) = &options.accept_encoding {
@@ -3667,13 +5827,27 @@ pub extern "C" fn rci_request_upload(
                 // The stream is the body: the transport reads it as the
                 // connection drains, so memory stays at one chunk.
                 request = request.body(rust_curl_impersonate::Body::wrap_stream(stream));
+                // The transport keeps the connect bound on the client, and a
+                // derived client would drop the handle's pools (one new TCP
+                // connection per request). The total timeout stays the
+                // request's own; the connect phase is bounded separately
+                // around `send()` below, so a slow response body is never
+                // killed by a short connect bound.
                 if let Some(ms) = options.timeout_ms {
                     request = request.timeout(Duration::from_millis(ms));
                 }
                 let redirects_before = client.redirect_history().len();
                 let started = std::time::Instant::now();
+                let connect_bound = options.connect_timeout_ms.map(Duration::from_millis);
                 let fetched = terminate_guard(handle, async {
-                    let response = match request.send().await {
+                    let response = match connect_bound {
+                        Some(bound) => match tokio::time::timeout(bound, request.send()).await {
+                            Ok(sent) => sent,
+                            Err(_) => return Err(format!("the connection was not established within {} ms", bound.as_millis())),
+                        },
+                        None => request.send().await,
+                    };
+                    let response = match response {
                         Ok(response) => response,
                         Err(error) => {
                             return match *read_failure.lock().expect("read failure") {
@@ -3682,30 +5856,33 @@ pub extern "C" fn rci_request_upload(
                             };
                         }
                     };
-                    let status = response.status().as_u16();
-                    let version = response.version();
-                    let final_url = response.uri().to_string();
-                    let headers = collect_headers(response.headers());
-                    let remote = response.remote_addr();
-                    let local = response.local_addr();
-                    let header_size = header_bytes(status, version_name(version), response.headers());
-                    let sent = response.sent_request().cloned();
-                    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+                    let meta = exchange_meta(response).await?;
                     if let Some(limit) = options.max_recv_speed.filter(|limit| *limit > 0) {
                         let took = started.elapsed();
-                        let owed = std::time::Duration::from_millis(bytes.len() as u64 * 1000 / limit);
+                        let owed = std::time::Duration::from_millis(meta.bytes.len() as u64 * 1000 / limit);
                         if owed > took {
                             tokio::time::sleep(owed - took).await;
                         }
                     }
-                    Ok::<_, String>((status, version, final_url, headers, remote, local, header_size, sent, bytes))
+                    Ok::<_, String>(meta)
                 })
                 .await;
-                let (status, version, final_url, headers, remote, local, header_size, sent, bytes) = match fetched {
+                let meta = match fetched {
                     Ok(Ok(value)) => value,
                     Ok(Err(error)) => return Err(error),
                     Err(terminated) => return Err(terminated),
                 };
+                let ExchangeMeta {
+                    status,
+                    version,
+                    final_url,
+                    headers,
+                    remote,
+                    local,
+                    header_size,
+                    sent,
+                    bytes,
+                } = meta;
                 *handle.last_headers.lock().expect("last headers") = headers.clone();
                 let redirect_count = client.redirect_history().len().saturating_sub(redirects_before);
                 let history: Vec<String> = client.redirect_history().into_iter().skip(redirects_before).collect();
@@ -3755,7 +5932,11 @@ pub extern "C" fn rci_request_upload(
 /// `Content-Type: None` stays removed instead of `json=` adding its header
 /// back, and Basic auth, an `Accept-Encoding` override and `referer` ride
 /// along. A `None` value removes the emulated header of that name.
-fn http3_headers(options: &RequestOptions, content_type: Option<&'static str>) -> Vec<(String, Option<String>)> {
+fn http3_headers(
+    options: &RequestOptions,
+    content_type: Option<&'static str>,
+    auth: Option<&(String, String)>,
+) -> Vec<(String, Option<String>)> {
     let mut headers: Vec<(String, Option<String>)> = Vec::new();
     let mut removed_content_type = false;
     for (name, value) in options.headers.iter().flatten() {
@@ -3769,7 +5950,7 @@ fn http3_headers(options: &RequestOptions, content_type: Option<&'static str>) -
             headers.push(("content-type".to_string(), Some(kind.to_string())));
         }
     }
-    if let Some((user, password)) = &options.auth {
+    if let Some((user, password)) = auth {
         let pair = format!("{user}:{password}");
         headers.push((
             "authorization".to_string(),
@@ -3783,6 +5964,216 @@ fn http3_headers(options: &RequestOptions, content_type: Option<&'static str>) -
         headers.push(("referer".to_string(), Some(referer.clone())));
     }
     headers
+}
+
+/// The streaming counterparts of [`rci_request_with_options`]: the head is
+/// reported once via `head`, the body in chunks via `chunk`, and every
+/// per-request option is honoured (params, json/form bodies, upload streaming
+/// is not — use `rci_request_upload` for a body callback).
+///
+/// ABI 7, added 2026-12-06.
+/// `options_json` takes the same keys as `rci_request_with_options`. It is the
+/// thinning fix: a binding that streams with per-request options used to have
+/// to fall back to buffering the whole body on the `rci_request_with_options`
+/// path, because `rci_request_stream` carries no options. This entry streams
+/// and carries them. Returns `{"aborted":true}` when `chunk` returns non-zero
+/// (its `head` still fired), `{}` on a clean end, or `{"error":"..."}`.
+#[no_mangle]
+pub extern "C" fn rci_request_stream_with_options(
+    handle: *mut RciClient,
+    method: *const c_char,
+    url: *const c_char,
+    options_json: *const c_char,
+    head: Option<RciHeadCallback>,
+    chunk: Option<RciChunkCallback>,
+    userdata: *mut std::ffi::c_void,
+) -> *mut c_char {
+    let text = guarded(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return Err("null client handle".to_string());
+        }
+        // SAFETY: the handle is valid for the duration of the call by contract.
+        let handle = unsafe { &*handle };
+        let (method, options, mut url) = parse_request_call(handle, method, url, options_json)?;
+        // A stream reports the head and body separately; a form/file body would
+        // need the encoder's bytes before `send`, which the streaming path does
+        // not return. A plain body, json or form body is fine.
+        if options.files.as_ref().is_some_and(|files| !files.is_empty()) {
+            return Err(
+                "rci_request_stream_with_options does not take multipart files: send the encoded body, or use rci_request_with_options"
+                    .to_string(),
+            );
+        }
+        if options.http3.is_some()
+            || matches!(
+                options.http_version.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+                Some("3" | "v3" | "v3only" | "3only" | "h3" | "http/3")
+            )
+        {
+            return Err("an HTTP/3 request streams through rci_http3_stream, not this entry".to_string());
+        }
+        validate_curl_infos(&options)?;
+        let snapshot = handle_option_snapshot(handle);
+        // A per-request `impersonate`, `verify:false`, `dns`, `doh_url` or a
+        // client certificate is a connector-level change; it needs a derived
+        // client sharing the handle's pools, cookies and redirect log, or those
+        // options would be silently dropped (as they once were on this path).
+        let derived = derived_client(handle, &options)?;
+        let auth = options.auth.clone().or_else(|| handle_inner_auth(handle));
+        if let Some(params) = &options.params {
+            url = append_query_quoted(&url, params, options.quote.unwrap_or(true));
+        }
+        let (body, content_type) = request_body(&options)?;
+        let proxy = request_proxy(&snapshot, &options, &url)?;
+        let proxy_auth = options.proxy_auth.clone().or_else(|| snapshot.proxy_auth.clone());
+        let safe_method = method == Method::GET || method == Method::HEAD;
+        let handle_limit = snapshot.max_redirects.unwrap_or(30);
+        let plan = resolve_redirect_plan(&options, &snapshot, safe_method, handle_limit, handle)?;
+        let (follow, redirect_limit, block_private, first_only) = (plan.follow, plan.limit, plan.block_private, plan.first_only);
+        let request_https = url.starts_with("https://");
+        // A raw pointer is not `Send`; its address is, and the callbacks run on
+        // the thread inside the runtime.
+        let userdata = userdata as usize;
+        off_runtime(move || {
+            handle.runtime.block_on(async {
+                let client = derived.as_ref().unwrap_or(&handle.client);
+                let mut request = client.request(method.clone(), url);
+                if let Some(cookies) = options.cookies.as_deref() {
+                    request = request.cookie_provider(client.request_cookie_store(cookies.to_vec()));
+                }
+                let overrides = request_overrides(&options, uri_ja3(options.ja3.as_deref())?)?;
+                if !overrides_is_empty(&overrides) {
+                    request = request.emulation(client.request_emulation_over(&overrides)?);
+                }
+                request = request.redirect(if follow {
+                    logging_redirect_policy(client.redirect_log(), redirect_limit, block_private)
+                } else {
+                    redirect::Policy::none()
+                });
+                if first_only {
+                    request = request.follow_method(rust_curl_impersonate::FollowMethod::FirstOnly);
+                }
+                if let Some(proxy) = proxy.as_deref() {
+                    request = request.proxy(proxy_with_auth(proxy, proxy_auth.as_ref())?);
+                }
+                if let Some(interface) = &options.interface {
+                    request = request.interface(interface.clone());
+                }
+                if options.http1_only == Some(true) {
+                    request = request.set_version(rust_curl_impersonate::Version::HTTP_11);
+                }
+                if let Some(spec) = options.http_version.as_deref() {
+                    request = apply_request_http_version(request, spec, request_https)?;
+                }
+                let mut removed_content_type = false;
+                for (name, value) in options.headers.iter().flatten() {
+                    let header = rust_curl_impersonate::header::HeaderName::try_from(name.as_str()).ok();
+                    match value {
+                        None => {
+                            if let Some(header) = header {
+                                if header == rust_curl_impersonate::header::CONTENT_TYPE {
+                                    removed_content_type = true;
+                                }
+                                request = request.remove_header(header);
+                            }
+                        }
+                        Some(value) => {
+                            if header.is_some_and(|header| header == rust_curl_impersonate::header::CONTENT_TYPE) {
+                                removed_content_type = false;
+                            }
+                            request = request.header(name, value);
+                        }
+                    }
+                }
+                if let Some((user, password)) = &auth {
+                    request = request.basic_auth(user, Some(password));
+                }
+                if let Some(kind) = content_type {
+                    if !removed_content_type {
+                        request = request.header(rust_curl_impersonate::header::CONTENT_TYPE, kind);
+                    }
+                }
+                if let Some(encoding) = &options.accept_encoding {
+                    request = request.header(rust_curl_impersonate::header::ACCEPT_ENCODING, encoding);
+                }
+                if let Some(referer) = &options.referer {
+                    request = request.header(rust_curl_impersonate::header::REFERER, referer);
+                }
+                if !body.is_empty() {
+                    request = request.body(body);
+                }
+                if let Some(ms) = options.timeout_ms {
+                    request = request.timeout(Duration::from_millis(ms));
+                }
+                let connect_bound = options.connect_timeout_ms.map(Duration::from_millis);
+                // The guard covers the head and every chunk: a terminate while
+                // the body is arriving stops the stream.
+                let guarded_send = terminate_guard(handle, async {
+                    match connect_bound {
+                        Some(bound) => match tokio::time::timeout(bound, request.send()).await {
+                            Ok(sent) => sent.map_err(|error| transport_error(&error)),
+                            Err(_) => Err(format!("the connection was not established within {} ms", bound.as_millis())),
+                        },
+                        None => request.send().await.map_err(|error| transport_error(&error)),
+                    }
+                })
+                .await;
+                let response = match guarded_send {
+                    Ok(response) => response?,
+                    Err(terminated) => return Err(terminated),
+                };
+                let status = response.status().as_u16();
+                let version = version_name(response.version());
+                let final_url = response.uri().to_string();
+                let headers = collect_headers(response.headers());
+                *handle.last_headers.lock().expect("last headers") = headers.clone();
+                // ABI 12: the parsed `Set-Cookie` rows, as the buffered entry
+                // reports them (see `rci_request_stream`).
+                let cookies = response_cookies(&final_url, &headers);
+                if let Some(head) = head {
+                    call_head_callback(head, userdata as *mut std::ffi::c_void, status, version, &final_url, &headers);
+                }
+                let mut body = response.bytes_stream();
+                use futures_util::StreamExt;
+                // curl's `MAX_RECV_SPEED` in the streaming model: pace each
+                // chunk against the bytes received so far, so a capped download
+                // stays capped without buffering the whole body.
+                let mut received: u64 = 0;
+                let rate_deadline = std::time::Instant::now();
+                loop {
+                    let next = match terminate_guard(handle, body.next()).await {
+                        Ok(inner) => inner,
+                        Err(terminated) => return Err(terminated),
+                    };
+                    let Some(next) = next else { break };
+                    let bytes = next.map_err(|error| transport_error(&error))?;
+                    // `max_filesize` in the streaming model: stop as soon as the
+                    // cap is crossed, so a huge body never reaches the caller.
+                    if let Some(cap) = options.max_filesize.or(snapshot.max_filesize).filter(|cap| *cap > 0) {
+                        received += bytes.len() as u64;
+                        if received > cap {
+                            return Err(format!("response body exceeds max_filesize ({cap})"));
+                        }
+                    }
+                    if let Some(limit) = options.max_recv_speed.filter(|limit| *limit > 0) {
+                        received += bytes.len() as u64;
+                        let owed = std::time::Duration::from_millis(received * 1000 / limit);
+                        let took = rate_deadline.elapsed();
+                        if owed > took {
+                            tokio::time::sleep(owed - took).await;
+                        }
+                    }
+                    if let Some(chunk) = chunk {
+                        if chunk(userdata as *mut std::ffi::c_void, bytes.as_ptr(), bytes.len()) != 0 {
+                            return Ok(serde_json::json!({ "aborted": true }).to_string());
+                        }
+                    }
+                }
+                Ok(serde_json::json!({ "cookies": cookies }).to_string())
+            })
+        })
+    }));
+    into_c_string(text)
 }
 
 /// Send a request with per-request options.
@@ -3813,6 +6204,106 @@ pub extern "C" fn rci_request_with_options(
     request_with_options_inner(&inner, method, url, options_json)
 }
 
+/// The redirect policy a request runs with, resolved once from a request's
+/// `allow_redirects`/`max_redirects` and the handle's own policy.
+///
+/// The three options-carrying entry points (`rci_request_with_options`,
+/// `rci_request_upload`, `rci_request_stream_with_options`) all resolve the
+/// same plan, so this is the one place the precedence and the mode names live.
+struct RedirectPlan {
+    follow: bool,
+    limit: usize,
+    block_private: bool,
+    /// curl's `CURLFOLLOW_FIRSTONLY`: only the first hop keeps the caller's
+    /// method (a followed 301/302 drops it for GET).
+    first_only: bool,
+}
+
+/// Resolve [`RedirectPlan`] from the request options and the handle snapshot.
+///
+/// Precedence: an explicit per-request `allow_redirects` (a bool or a
+/// `CurlFollow` name) wins; then `max_redirects`; then the handle's own policy
+/// (`follow_redirects`, `follow_safe`, `follow_first_only`). `safe` follows a
+/// redirect only for GET/HEAD. An unknown mode name is an error.
+fn resolve_redirect_plan(
+    options: &RequestOptions,
+    snapshot: &Options,
+    safe_method: bool,
+    handle_limit: usize,
+    handle: &HandleInner,
+) -> Result<RedirectPlan, String> {
+    let limit = options.max_redirects.unwrap_or(handle_limit);
+    let plan = match options.allow_redirects.as_ref() {
+        Some(AllowRedirects::Bool(false)) => RedirectPlan {
+            follow: false,
+            limit: 0,
+            block_private: false,
+            first_only: false,
+        },
+        // curl_cffi's "safe": follow a redirect only for GET and HEAD.
+        Some(AllowRedirects::Named(mode)) if mode.eq_ignore_ascii_case("safe") => RedirectPlan {
+            follow: safe_method,
+            limit,
+            block_private: false,
+            first_only: false,
+        },
+        // CurlFollow::ALL and OBEYCODE follow like `true`: the follower honours
+        // the status (301/302 switch POST to GET, 303 switches to GET), which
+        // is exactly OBEYCODE.
+        Some(AllowRedirects::Named(mode)) if mode.eq_ignore_ascii_case("all") || mode.eq_ignore_ascii_case("obeycode") => RedirectPlan {
+            follow: true,
+            limit,
+            block_private: false,
+            first_only: false,
+        },
+        // CurlFollow::FIRSTONLY: the caller's method is for the first hop only;
+        // a followed 301/302 drops it for GET (curl's `http_ignorecustom`). A
+        // 307/308 replay still keeps it, and a 303 is GET regardless.
+        Some(AllowRedirects::Named(mode)) if mode.eq_ignore_ascii_case("firstonly") => RedirectPlan {
+            follow: true,
+            limit,
+            block_private: false,
+            first_only: true,
+        },
+        Some(AllowRedirects::Named(mode)) => {
+            return Err(format!(
+                "allow_redirects must be true, false, \"safe\", \"all\", \"obeycode\" or \"firstonly\", not {mode:?}"
+            ));
+        }
+        Some(AllowRedirects::Bool(true)) => RedirectPlan {
+            follow: true,
+            limit,
+            block_private: false,
+            first_only: false,
+        },
+        None => {
+            // The handle's own policy, the way curl_cffi forwards a Session's
+            // `allow_redirects` into every request.
+            let follow = match &snapshot.follow_redirects {
+                None => true,
+                Some(AllowRedirects::Bool(follow)) => *follow,
+                Some(AllowRedirects::Named(_)) => true,
+            };
+            RedirectPlan {
+                follow,
+                limit,
+                block_private: snapshot.follow_safe.unwrap_or(false),
+                first_only: handle.follow_first_only,
+            }
+        }
+    };
+    Ok(plan)
+}
+
+/// Reject a `curl_infos` list that names a code this ABI does not report, so a
+/// binding gets one message rather than a silently missing key.
+fn validate_curl_infos(options: &RequestOptions) -> Result<(), String> {
+    match options.curl_infos.as_ref().and_then(|codes| codes.iter().find(|code| !curl_info_supported(**code))) {
+        Some(code) => Err(format!("CURLINFO {code} is not supported by this ABI")),
+        None => Ok(()),
+    }
+}
+
 /// The body of [`rci_request_with_options`], over shared handle state.
 ///
 /// Split out so [`rci_request_start`] can keep the state alive across its
@@ -3827,16 +6318,8 @@ fn request_with_options_inner(
 ) -> *mut c_char {
     let text = guarded(std::panic::AssertUnwindSafe(|| {
         let handle = handle.as_ref();
-        let method = Method::from_bytes(unsafe { opt_str(method) }?.as_bytes()).map_err(|error| error.to_string())?;
-        let mut url = resolve_request_url(handle, unsafe { opt_str(url) }?);
-        ensure_http_scheme(&url)?;
-        let options = match options_json {
-            pointer if pointer.is_null() => RequestOptions::default(),
-            pointer => parse_request_options(unsafe { opt_str(pointer) }?)?,
-        };
-        if let Some(code) = options.curl_infos.as_ref().and_then(|codes| codes.iter().find(|code| !curl_info_supported(**code))) {
-            return Err(format!("CURLINFO {code} is not supported by this ABI"));
-        }
+        let (method, options, mut url) = parse_request_call(handle, method, url, options_json)?;
+        validate_curl_infos(&options)?;
         let snapshot = handle_option_snapshot(handle);
         // `dns`, `doh_url` and a client certificate are connector settings, so
         // a request that names them gets a derived client sharing this
@@ -3849,43 +6332,63 @@ fn request_with_options_inner(
         let (form, form_bytes) = match &options.files {
             Some(files) if !files.is_empty() => {
                 let (form, length) = multipart_form(derived.as_ref().unwrap_or(&handle.client), files)?;
-                (Some(form), length)
+                (Some(form), length.unwrap_or(0))
             }
             _ => (None, 0),
         };
         let cache_body = request_cache_body(&options, &body);
         if let Some(params) = &options.params {
-            url = append_query(&url, params);
+            url = append_query_quoted(&url, params, options.quote.unwrap_or(true));
         }
         let cache_key = handle.cache_key(&method, &url, &cache_body);
         // The redirect plan: an explicit `allow_redirects` wins, then
         // `max_redirects`, then the handle's own setting.
         let safe_method = method == Method::GET || method == Method::HEAD;
         let handle_limit = snapshot.max_redirects.unwrap_or(30);
-        let (follow, redirect_limit, block_private) = match options.allow_redirects.as_ref() {
-            Some(AllowRedirects::Bool(false)) => (false, 0, false),
-            // curl_cffi's "safe": follow a redirect only for GET and HEAD.
-            Some(AllowRedirects::Named(mode)) if mode.eq_ignore_ascii_case("safe") => {
-                (safe_method, options.max_redirects.unwrap_or(handle_limit), false)
-            }
-            Some(AllowRedirects::Named(mode)) => {
-                return Err(format!("allow_redirects must be true, false or \"safe\", not {mode:?}"));
-            }
-            Some(AllowRedirects::Bool(true)) => (true, options.max_redirects.unwrap_or(handle_limit), false),
-            None => (
-                snapshot.follow_redirects.unwrap_or(true),
-                options.max_redirects.unwrap_or(handle_limit),
-                snapshot.follow_safe.unwrap_or(false),
-            ),
-        };
+        let plan = resolve_redirect_plan(&options, &snapshot, safe_method, handle_limit, handle)?;
+        let (follow, redirect_limit, block_private, first_only) = (plan.follow, plan.limit, plan.block_private, plan.first_only);
         let default_encoding = options.default_encoding.clone().or_else(|| snapshot.default_encoding.clone());
         let proxy = request_proxy(&snapshot, &options, &url)?;
         let proxy_auth = options.proxy_auth.clone().or_else(|| snapshot.proxy_auth.clone());
         let handle_has_proxy = snapshot.proxy.is_some();
         let used_proxy = handle_has_proxy || proxy.is_some();
         let debug_enabled = options.debug.unwrap_or(false);
-        let http3 = options.http3.as_ref().map(|http3| (http3.addr.clone(), url.clone()));
-        let h3_headers = http3_headers(&options, content_type);
+        // curl_cffi's `http_version="v3"`/`"v3only"` asks for HTTP/3 without a
+        // separate `http3` object: derive the QUIC peer from the URL. An
+        // explicit `http3` object always wins (it carries the proxy host).
+        let version_v3 = options.http_version.as_deref().map(str::trim).map(str::to_ascii_lowercase);
+        let wants_v3 = matches!(version_v3.as_deref(), Some("3" | "http/3" | "h3" | "v3" | "3only" | "v3only"));
+        // `v3` is curl's CURL_HTTP_VERSION_V3 (fall back to the handle's HTTP/2
+        // or 1.1 on a QUIC failure); `v3only` is CURL_HTTP_VERSION_V3ONLY.
+        let v3_fallback = matches!(version_v3.as_deref(), Some("3" | "http/3" | "h3" | "v3"));
+        let http3 = match (options.http3.as_ref(), wants_v3) {
+            (Some(_), true) => {
+                return Err("http3 and http_version 3 cannot be combined: name the QUIC peer once".to_string());
+            }
+            (Some(explicit), false) => Some((explicit.addr.clone(), url.clone())),
+            // `v3only` on a non-https URL has no QUIC peer to try, so it is an
+            // error. `v3` falls back to the handle's HTTP/2-or-1.1 path for a
+            // non-https URL too, exactly as curl's CURL_HTTP_VERSION_V3 does on
+            // a cleartext request.
+            (None, true) if !url.starts_with("https://") && !v3_fallback => {
+                return Err(format!("http_version 3 needs an https URL, not {url}"));
+            }
+            (None, true) if !url.starts_with("https://") => None,
+            (None, true) => {
+                let host = url_host(&url)?;
+                let port = url_authority_port(&url).unwrap_or(443);
+                Some((format!("{host}:{port}"), url.clone()))
+            }
+            (None, false) => None,
+        };
+        // curl_cffi merges `Session(auth=...)` into every request and a
+        // per-request `auth=` overrides it. The other request entry points
+        // already do this; this path used to send the handle's credentials
+        // nowhere, so `Session(auth=...)` produced no Authorization header as
+        // soon as a caller passed any option. Resolved once here so the
+        // HTTP/3 and the wreq paths share it.
+        let auth = options.auth.clone().or_else(|| handle_inner_auth(handle));
+        let h3_headers = http3_headers(&options, content_type, auth.as_ref());
         let request_url = url.clone();
         off_runtime(move || {
             handle.runtime.block_on(async {
@@ -3918,96 +6421,167 @@ fn request_with_options_inner(
                     // own cookies laid over it, split the preset's way.
                     let cookies = client.http3_cookie_headers(&request_url, &options.cookies.clone().unwrap_or_default())?;
                     let started = std::time::Instant::now();
-                    let fallback = options.http3.as_ref().is_some_and(|http3| http3.fallback);
-                    let carried = match resolve_addr(&handle.runtime, &addr) {
-                        Ok(socket) => client
-                            .http3_request_via(
-                                socket,
-                                method.as_str(),
-                                &host,
-                                &path,
-                                &h3_headers,
-                                &cookies,
-                                &body,
-                                proxy.as_deref(),
-                            )
-                            .await
-                            .map(|response| (socket, response)),
-                        Err(error) => Err(error),
-                    };
-                    let carried = match carried {
-                        Ok(ok) => Some(ok),
-                        // `v3` falls back the way curl's CURL_HTTP_VERSION_V3
-                        // does: a QUIC failure is not an error, it is a reason
-                        // to use the handle's HTTP/2 or HTTP/1.1 path below.
-                        Err(_) if fallback => None,
-                        Err(error) => return Err(error),
-                    };
-                    if let Some((socket, response)) = carried {
-                    // HTTP/3 does not go through the wreq request path, so the
-                    // status, headers and body come back from the QUIC
-                    // response itself. Pseudo-headers leave `headers`.
-                    let mut status = 0u16;
-                    let mut pairs: Vec<(String, String)> = Vec::new();
-                    for (name, value) in &response.headers {
-                        if let Some(name) = name.strip_prefix(':') {
-                            if name == "status" {
-                                status = value.parse().unwrap_or(0);
+                    let fallback = options.http3.as_ref().is_some_and(|http3| http3.fallback) || v3_fallback;
+                    // Follow a redirect only when the request asked for it:
+                    // every hop is another QUIC exchange to a resolved
+                    // authority. `redirect_on_3xx` follows on any status,
+                    // including curl_cffi's wrapped Location convention.
+                    let follow = options.http3.as_ref().is_some_and(|http3| http3.follow_redirects || http3.redirect_on_3xx);
+                    let redirect_any = options.http3.as_ref().is_some_and(|http3| http3.redirect_on_3xx);
+                    let mut current = request_url.clone();
+                    let mut hop_method = method.as_str().to_string();
+                    let mut hop_body = body.clone();
+                    let mut history: Vec<serde_json::Value> = Vec::new();
+                    let mut attempts = 0usize;
+                    let carried = loop {
+                        attempts += 1;
+                        let hop_host = if current == request_url {
+                            host.clone()
+                        } else {
+                            url_host(&current).unwrap_or_default()
+                        };
+                        let hop_path = if current == request_url { path.clone() } else { url_path(&current) };
+                        let hop_addr = if current == request_url {
+                            addr.clone()
+                        } else {
+                            match url_host(&current) {
+                                Ok(name) => format!("{name}:{}", if current.starts_with("https://") { 443 } else { 80 }),
+                                Err(error) => return Err(error),
                             }
+                        };
+                        // Inside the handle's runtime already: resolving with
+                        // it would `block_on` a runtime from within itself and
+                        // panic. The async resolver is the same lookup.
+                        let hop = match tokio::net::lookup_host(&hop_addr)
+                            .await
+                            .map_err(|error| format!("resolve {hop_addr}: {error}"))
+                            .and_then(|mut addrs| addrs.next().ok_or_else(|| format!("{hop_addr} resolved to no address")))
+                        {
+                            Ok(socket) => client
+                                .http3_request_via(
+                                    socket,
+                                    &hop_method,
+                                    &hop_host,
+                                    &hop_path,
+                                    &h3_headers,
+                                    &cookies,
+                                    &hop_body,
+                                    proxy.as_deref(),
+                                )
+                                .await
+                                .map(|response| (socket, response)),
+                            Err(error) => Err(error),
+                        };
+                        let hop = match hop {
+                            Ok(hop) => hop,
+                            // `v3` falls back the way curl's CURL_HTTP_VERSION_V3
+                            // does: a QUIC failure is not an error, it is a reason
+                            // to use the handle's HTTP/2 or HTTP/1.1 path below.
+                            Err(_) if fallback => break None,
+                            Err(error) => return Err(error),
+                        };
+                        let (socket, response) = hop;
+                        let status: u16 = response
+                            .headers
+                            .iter()
+                            .find(|(name, _)| name.strip_prefix(':') == Some("status"))
+                            .and_then(|(_, value)| value.parse().ok())
+                            .unwrap_or(0);
+                        let location =
+                            response.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("location")).map(|(_, value)| value.clone());
+                        let is_redirect = location.is_some() && (redirect_any || (300..400).contains(&status));
+                        if follow && is_redirect {
+                            if attempts > handle_limit {
+                                return Err(format!("too many redirects (> {handle_limit})"));
+                            }
+                            let location = location.expect("checked above");
+                            let next = redirect_url_of(&current, &[(String::from("location"), location)]).unwrap_or_default();
+                            history.push(serde_json::json!({ "status": status, "url": current.clone() }));
+                            // A 303 changes the method to GET and drops the body.
+                            if status == 303 {
+                                hop_method = "GET".to_string();
+                                hop_body.clear();
+                            }
+                            current = next;
                             continue;
                         }
-                        pairs.push((name.clone(), value.clone()));
-                    }
-                    // `Set-Cookie` reaches the handle's jar, as it does when a
-                    // response comes through wreq.
-                    let set_cookies: Vec<rust_curl_impersonate::header::HeaderValue> = response
-                        .headers
-                        .iter()
-                        .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
-                        .filter_map(|(_, value)| rust_curl_impersonate::header::HeaderValue::from_str(value).ok())
-                        .collect();
-                    if !set_cookies.is_empty() {
-                        if let Ok(uri) = request_url.parse::<rust_curl_impersonate::Uri>() {
-                            client.cookie_store().set_cookies(&mut set_cookies.iter(), &uri);
+                        break Some((socket, response, current, hop_body, history));
+                    };
+                    if let Some((socket, response, final_url, hop_body, history)) = carried {
+                        // HTTP/3 does not go through the wreq request path, so the
+                        // status, headers and body come back from the QUIC
+                        // response itself. Pseudo-headers leave `headers`.
+                        let mut status = 0u16;
+                        let mut pairs: Vec<(String, String)> = Vec::new();
+                        for (name, value) in &response.headers {
+                            if let Some(name) = name.strip_prefix(':') {
+                                if name == "status" {
+                                    status = value.parse().unwrap_or(0);
+                                }
+                                continue;
+                            }
+                            pairs.push((name.clone(), value.clone()));
                         }
-                    }
-                    *handle.last_headers.lock().expect("last headers") = pairs.clone();
-                    let header_size = pairs.iter().map(|(name, value)| name.len() + value.len() + 4).sum::<usize>();
-                    let mut object = serde_json::json!({
-                        "status": status,
-                        "version": "HTTP/3.0",
-                        "url": request_url,
-                        "headers": pairs,
-                        "ok": (200..400).contains(&status),
-                        "reason": status_reason(status),
-                        "elapsed_ms": started.elapsed().as_millis() as u64,
-                        "download_size": response.body.len(),
-                        "upload_size": body.len(),
-                        "header_size": header_size,
-                        // The header block plus the body, as curl_cffi reports it.
-                        "response_size": header_size + response.body.len(),
-                        "request": serde_json::Value::Null,
-                        "request_size": 0,
-                        "redirect_url": serde_json::Value::Null,
-                        // HTTP/3 answers one exchange on this path, so no hop
-                        // is followed and the list is empty.
-                        "history": [],
-                        "text": serde_json::Value::Null,
-                        "encoding": "utf-8",
-                        "cached": false,
-                        "infos": {},
-                        "debug": [],
-                        "redirect_count": 0,
-                        "primary_ip": socket.ip().to_string(),
-                        "primary_port": socket.port(),
-                        "local_ip": serde_json::Value::Null,
-                        "local_port": serde_json::Value::Null,
-                    });
-                    if let (Some(object), Some(fields)) = (object.as_object_mut(), body_fields(&response.body).as_object()) {
-                        for (key, value) in fields {
-                            object.insert(key.clone(), value.clone());
+                        // `Set-Cookie` reaches the handle's jar, as it does when a
+                        // response comes through wreq.
+                        let set_cookies: Vec<rust_curl_impersonate::header::HeaderValue> = response
+                            .headers
+                            .iter()
+                            .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+                            .filter_map(|(_, value)| rust_curl_impersonate::header::HeaderValue::from_str(value).ok())
+                            .collect();
+                        if !set_cookies.is_empty() {
+                            if let Ok(uri) = request_url.parse::<rust_curl_impersonate::Uri>() {
+                                client.cookie_store().set_cookies(&mut set_cookies.iter(), &uri);
+                            }
                         }
-                    }
+                        *handle.last_headers.lock().expect("last headers") = pairs.clone();
+                        let header_size = pairs.iter().map(|(name, value)| name.len() + value.len() + 4).sum::<usize>();
+                        // ABI 9: the same charset decode the HTTP/1.1-or-2 path
+                        // applies (`Response.text`), so a binding reads one key.
+                        let (decoded_text, encoding, _) = decode_body_text(&response.body, &pairs, None);
+                        let mut object = serde_json::json!({
+                            "status": status,
+                            "version": "HTTP/3.0",
+                            "url": final_url,
+                            "headers": pairs,
+                            "ok": (200..400).contains(&status),
+                            "reason": status_reason(status),
+                            "elapsed_ms": started.elapsed().as_millis() as u64,
+                            "download_size": response.body.len(),
+                            "upload_size": hop_body.len(),
+                            "header_size": header_size,
+                            // The header block plus the body, as curl_cffi reports it.
+                            "response_size": header_size + response.body.len(),
+                            "request": serde_json::Value::Null,
+                            "request_size": 0,
+                            // The first hop's Location, as curl_cffi's
+                            // redirect_url reports it, or null when no hop
+                            // was followed.
+                            "redirect_url": history.first().map(|hop| hop["url"].clone()).unwrap_or(serde_json::Value::Null),
+                            "history": history,
+                            "text": serde_json::Value::Null,
+                            // ABI 9: HTTP/3 decodes the body the same way the
+                            // HTTP/1.1-or-2 path does, so `decoded_text` is
+                            // always a string here too.
+                            "decoded_text": decoded_text,
+                            "encoding": encoding,
+                            "cached": false,
+                            "infos": {},
+                            "debug": [],
+                            "redirect_count": history.len(),
+
+                            "primary_ip": socket.ip().to_string(),
+                            "primary_port": socket.port(),
+                            "local_ip": serde_json::Value::Null,
+                            "local_port": serde_json::Value::Null,
+                            "cookies": response_cookies(&final_url, &pairs),
+                        });
+                        if let (Some(object), Some(fields)) = (object.as_object_mut(), body_fields(&response.body).as_object()) {
+                            for (key, value) in fields {
+                                object.insert(key.clone(), value.clone());
+                            }
+                        }
                         return Ok(object.to_string());
                     }
                 }
@@ -4045,6 +6619,11 @@ fn request_with_options_inner(
                 } else {
                     redirect::Policy::none()
                 });
+                // FIRSTONLY: the caller's method applies to the first request
+                // only, curl's `CURLFOLLOW_FIRSTONLY` / `http_ignorecustom`.
+                if first_only {
+                    request = request.follow_method(rust_curl_impersonate::FollowMethod::FirstOnly);
+                }
                 if let Some(proxy) = proxy.as_deref() {
                     request = request.proxy(proxy_with_auth(proxy, proxy_auth.as_ref())?);
                 }
@@ -4084,7 +6663,7 @@ fn request_with_options_inner(
                         }
                     }
                 }
-                if let Some((user, password)) = &options.auth {
+                if let Some((user, password)) = &auth {
                     request = request.basic_auth(user, Some(password));
                 }
                 if let Some(kind) = content_type {
@@ -4113,35 +6692,60 @@ fn request_with_options_inner(
                 }
                 let redirects_before = client.redirect_history().len();
                 let started = std::time::Instant::now();
+                // curl_cffi's `timeout=(connect, read)`: the connect phase gets
+                // its own bound, and the total timeout still applies to the
+                // response. Both are per request, so the client is not rebuilt
+                // (that would drop the handle's pools). Only the connection
+                // establishment is bounded here; the body read runs under the
+                // request's own `timeout`.
+                let connect_bound = options.connect_timeout_ms.map(Duration::from_millis);
                 // The guard covers send and body read; see `terminate_guard`.
                 let fetched = terminate_guard(handle, async {
-                    let response = request.send().await.map_err(|error| error.to_string())?;
-                    let status = response.status().as_u16();
-                    let version = response.version();
-                    let final_url = response.uri().to_string();
-                    let headers = collect_headers(response.headers());
-                    let remote = response.remote_addr();
-                    let local = response.local_addr();
-                    let header_size = header_bytes(status, version_name(version), response.headers());
-                    let sent = response.sent_request().cloned();
-                    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+                    let response = match connect_bound {
+                        Some(bound) => match tokio::time::timeout(bound, request.send()).await {
+                            Ok(sent) => sent,
+                            Err(_) => return Err(format!("the connection was not established within {} ms", bound.as_millis())),
+                        },
+                        None => request.send().await,
+                    };
+                    let response = response.map_err(|error| transport_error(&error))?;
+                    let meta = exchange_meta(response).await?;
+                    // curl_cffi's `max_filesize`: a larger body is an error, not
+                    // a partial read. The body is in memory already, so this
+                    // bounds what a caller accepts rather than the transfer.
+                    if let Some(cap) = options.max_filesize.or(snapshot.max_filesize).filter(|cap| *cap > 0) {
+                        if meta.bytes.len() as u64 > cap {
+                            return Err(format!("response body ({} bytes) exceeds max_filesize ({cap})", meta.bytes.len()));
+                        }
+                    }
                     // curl's `MAX_RECV_SPEED` is an average over the transfer:
                     // wait out whatever the cap would still be owed.
                     if let Some(limit) = options.max_recv_speed.filter(|limit| *limit > 0) {
                         let took = started.elapsed();
-                        let owed = std::time::Duration::from_millis(bytes.len() as u64 * 1000 / limit);
+                        let owed = std::time::Duration::from_millis(meta.bytes.len() as u64 * 1000 / limit);
                         if owed > took {
                             tokio::time::sleep(owed - took).await;
                         }
                     }
-                    Ok::<_, String>((status, version, final_url, headers, remote, local, header_size, sent, bytes))
+                    Ok::<_, String>(meta)
                 })
                 .await;
-                let (status, version, final_url, headers, remote, local, header_size, sent, bytes) = match fetched {
+                let meta = match fetched {
                     Ok(Ok(value)) => value,
                     Ok(Err(error)) => return Err(error),
                     Err(terminated) => return Err(terminated),
                 };
+                let ExchangeMeta {
+                    status,
+                    version,
+                    final_url,
+                    headers,
+                    remote,
+                    local,
+                    header_size,
+                    sent,
+                    bytes,
+                } = meta;
                 *handle.last_headers.lock().expect("last headers") = headers.clone();
                 let redirect_count = client.redirect_history().len().saturating_sub(redirects_before);
                 let history: Vec<String> = client.redirect_history().into_iter().skip(redirects_before).collect();
@@ -4191,14 +6795,17 @@ fn request_with_options_inner(
     into_c_string(text)
 }
 
-/// Reject a scheme this client cannot speak. libcurl's non-HTTP protocols
-/// (FTP, SMTP, TELNET, ...) are outside this client's scope, so naming one is
-/// an error rather than a confusing transport failure.
+/// Reject a scheme this request entry cannot speak. FTP and FTPS are served
+/// by `rci_ftp_get` (they need a control/data conversation, not one request),
+/// and the raw TLS calls cover anything else a caller implements itself.
 fn ensure_http_scheme(url: &str) -> Result<(), String> {
     match url.split_once("://").map(|(scheme, _)| scheme.to_ascii_lowercase()) {
         Some(scheme) if scheme == "http" || scheme == "https" => Ok(()),
+        Some(scheme) if rust_curl_impersonate::ftp::is_ftp_scheme(&scheme) => {
+            Err(format!("scheme {scheme:?} is served by rci_ftp_get, not rci_request"))
+        }
         Some(scheme) if !scheme.is_empty() => Err(format!(
-            "unsupported scheme {scheme:?}: this client speaks HTTP/1.1, HTTP/2, HTTP/3 and WebSocket only"
+            "unsupported scheme {scheme:?}: HTTP/1.1, HTTP/2, HTTP/3, WebSocket, FTP/FTPS and the raw TLS calls"
         )),
         _ => Err(format!("url {url} has no scheme")),
     }
@@ -4214,6 +6821,17 @@ fn ensure_websocket_scheme(url: &str) -> Result<(), String> {
 }
 
 /// The host of an absolute URL, for the `:authority` and SNI of HTTP/3.
+/// The port an authority names, or None when it has none (`https://h/p` -> 443).
+fn url_authority_port(url: &str) -> Option<u16> {
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest)?;
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit_once('@').map(|(_, host)| host).unwrap_or(authority);
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split_once(']').and_then(|(_, tail)| tail.strip_prefix(':')).and_then(|port| port.parse().ok());
+    }
+    host.rsplit_once(':').and_then(|(_, port)| port.parse().ok())
+}
+
 fn url_host(url: &str) -> Result<String, String> {
     let after_scheme = url.split_once("://").map(|(_, rest)| rest).ok_or_else(|| format!("url {url} has no scheme"))?;
     let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
@@ -4257,6 +6875,220 @@ pub extern "C" fn rci_client_cookies(handle: *mut RciClient) -> *mut c_char {
     // SAFETY: the handle is valid for the duration of the call by contract.
     let handle = unsafe { &*handle };
     into_c_string(cookies_json(&handle.client))
+}
+
+/// Add or replace one cookie in the handle's jar.
+///
+/// ABI 5, added 2026-12-04.
+/// (The declaration is beside `rci_client_cookies` in `rci.h`.)
+/// `cookie_json` is `{"name":"sid","value":"abc","domain":"example.com","path":"/",
+/// "secure":false,"http_only":false,"expires":0}`; `domain`/`path` default to
+/// `""` (`/` is always matched). An entry with the same name, domain and path
+/// is replaced, as curl's `CURLINFO_COOKIELIST` write form does. Returns
+/// `{}` or `{"error":...}`.
+#[no_mangle]
+pub extern "C" fn rci_client_set_cookie(handle: *mut RciClient, cookie_json: *const c_char) -> *mut c_char {
+    if handle.is_null() {
+        return into_c_string(json_error("null client handle"));
+    }
+    // SAFETY: the caller guarantees valid, NUL-terminated arguments.
+    let text = match unsafe { opt_str(cookie_json) } {
+        Ok(text) => text,
+        Err(error) => return into_c_string(json_error(&error)),
+    };
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CookieInput {
+        name: String,
+        #[serde(default)]
+        value: String,
+        #[serde(default)]
+        domain: String,
+        #[serde(default = "default_cookie_path")]
+        path: String,
+        #[serde(default)]
+        secure: bool,
+        #[serde(default)]
+        http_only: bool,
+        #[serde(default)]
+        expires: i64,
+    }
+    fn default_cookie_path() -> String {
+        "/".to_string()
+    }
+    let input: CookieInput = match serde_json::from_str(text) {
+        Ok(input) => input,
+        Err(error) => return into_c_string(json_error(format!("invalid cookie: {error}"))),
+    };
+    if input.name.is_empty() {
+        return into_c_string(json_error("a cookie needs a name"));
+    }
+    // SAFETY: the handle is valid for the duration of the call by contract.
+    let handle = unsafe { &*handle };
+    handle.client.set_cookie(rust_curl_impersonate::StoredCookie {
+        name: input.name,
+        value: input.value,
+        domain: input.domain.trim_start_matches('.').to_string(),
+        path: input.path,
+        secure: input.secure,
+        http_only: input.http_only,
+        expires: input.expires,
+        // A caller-set cookie with no Domain applies to every host, matching
+        // a binding's `cookies.set(name, value)`.
+        host_only: false,
+    });
+    into_c_string("{}".to_string())
+}
+
+/// Remove cookies from the handle's jar: one by `name` (and optionally
+/// `domain`/`path`), or all of them when only `{"all":true}` is given.
+///
+/// ABI 5, added 2026-12-04.
+/// Returns `{"removed":n}` or `{"error":...}`.
+#[no_mangle]
+pub extern "C" fn rci_client_delete_cookies(handle: *mut RciClient, selector_json: *const c_char) -> *mut c_char {
+    if handle.is_null() {
+        return into_c_string(json_error("null client handle"));
+    }
+    // SAFETY: the caller guarantees valid, NUL-terminated arguments.
+    let text = match unsafe { opt_str(selector_json) } {
+        Ok(text) => text,
+        Err(error) => return into_c_string(json_error(&error)),
+    };
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Selector {
+        #[serde(default)]
+        all: bool,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        domain: Option<String>,
+        #[serde(default)]
+        path: Option<String>,
+    }
+    let selector: Selector = match serde_json::from_str(text) {
+        Ok(selector) => selector,
+        Err(error) => return into_c_string(json_error(format!("invalid cookie selector: {error}"))),
+    };
+    // SAFETY: the handle is valid for the duration of the call by contract.
+    let handle = unsafe { &*handle };
+    if selector.all {
+        let removed = handle.client.clear_cookies();
+        return into_c_string(serde_json::json!({ "removed": removed }).to_string());
+    }
+    let Some(name) = selector.name else {
+        return into_c_string(json_error("a selector needs \"name\" or \"all\":true"));
+    };
+    if selector.domain.is_none() && selector.path.is_none() {
+        // A bare name deletes every cookie with that name, whatever its scope,
+        // which is what a binding's `cookies.delete(name)` means.
+        let jar = handle.client.cookie_jar();
+        let removed = jar.iter().filter(|cookie| cookie.name.eq_ignore_ascii_case(&name)).count();
+        for cookie in jar.iter().filter(|cookie| cookie.name.eq_ignore_ascii_case(&name)) {
+            handle.client.delete_cookie(&cookie.name, &cookie.domain, &cookie.path);
+        }
+        return into_c_string(serde_json::json!({ "removed": removed }).to_string());
+    }
+    let removed = handle.client.delete_cookie(
+        &name,
+        selector.domain.as_deref().unwrap_or(""),
+        selector.path.as_deref().unwrap_or("/"),
+    );
+    into_c_string(serde_json::json!({ "removed": usize::from(removed) }).to_string())
+}
+
+/// The `Cookie` header values a handle would put on the wire for `url`.
+///
+/// ABI 8, added 2026-12-07.
+/// curl_cffi installs each cookie into libcurl's jar and libcurl reads the jar
+/// back last-in first-out, so its `Cookie` header is `c=3; b=2; a=1` for
+/// `{"a":1,"b":2,"c":3}`. The handle's jar here keeps RFC 6265's order, so a
+/// binding that shows `Cookie` bytes has had to reverse it (and filter by
+/// domain/path/secure) in its own language. This returns the values curl_cffi
+/// would send, built from the handle's jar and the request's own cookies.
+///
+/// `options_json` may be NULL or `{}`. Keys:
+///   "cookies":[["name","value"],...]   the request's own cookies (curl_cffi's
+///                                      `cookies=`, laid over the jar)
+///   "protocol":"1.1"|"2"|"3"           the version the connection uses; the
+///                                      default `"1.1"` keeps one combined
+///                                      header, and HTTP/2/3 split when the
+///                                      handle's `split_cookies` says so.
+/// Returns `{"headers":["a=1", ...]}`: one string per `Cookie` header field,
+/// in send order; empty when the jar has nothing for the URL.
+/// `{"error":"..."}` for an unparseable URL, an unknown protocol or a bad
+/// options object.
+/// A relative `url` is resolved against the handle's `base_url` first, so the
+/// jar is scoped to the host the request will actually reach.
+#[no_mangle]
+pub extern "C" fn rci_cookie_header(handle: *mut RciClient, url: *const c_char, options_json: *const c_char) -> *mut c_char {
+    if handle.is_null() {
+        return into_c_string(json_error("null client handle"));
+    }
+    // SAFETY: the handle is valid for the duration of the call by contract.
+    let inner = unsafe { &*handle }.arc();
+    let text = guarded(std::panic::AssertUnwindSafe(|| {
+        #[derive(serde::Deserialize, Default)]
+        #[serde(deny_unknown_fields)]
+        struct CookieHeaderOptions {
+            #[serde(default)]
+            cookies: Option<Vec<(String, String)>>,
+            #[serde(default)]
+            protocol: Option<String>,
+        }
+
+        let url = unsafe { opt_str(url) }?;
+        let options: CookieHeaderOptions = match options_json {
+            pointer if pointer.is_null() => CookieHeaderOptions::default(),
+            pointer => {
+                let text = unsafe { opt_str(pointer) }?;
+                if text.trim().is_empty() {
+                    CookieHeaderOptions::default()
+                } else {
+                    serde_json::from_str(text).map_err(|error| format!("invalid cookie options: {error}"))?
+                }
+            }
+        };
+        let values = cookie_header_values(
+            inner.as_ref(),
+            url,
+            options.cookies.as_deref(),
+            options.protocol.as_deref().unwrap_or(""),
+        )?;
+        Ok(serde_json::json!({ "headers": values }).to_string())
+    }));
+    into_c_string(text)
+}
+
+/// A multipart boundary for a profile, so a binding that builds a
+/// `multipart/form-data` body itself uses the browser's boundary.
+///
+/// ABI 9, added 2026-12-07.
+/// `style` is `"webkit"`, `"firefox"`, or NULL for the profile's own
+/// `form_boundary` (the style `files=` uses inside `rci_request_with_options`).
+/// A profile naming no boundary (`okhttp4_android`) with a NULL style is an
+/// error; the caller must name the style. Returns
+/// `{"boundary":"..."}` or `{"error":"..."}`.
+#[no_mangle]
+pub extern "C" fn rci_form_boundary(profile: *const c_char, style: *const c_char) -> *mut c_char {
+    let text = guarded(std::panic::AssertUnwindSafe(|| {
+        let name = unsafe { opt_str(profile) }?;
+        // A NULL `style` means "use the profile's own form_boundary".
+        let explicit = if style.is_null() { "" } else { unsafe { opt_str(style) }? };
+        let profile = Profile::find(name).ok_or_else(|| format!("unknown profile {name}"))?;
+        let boundary = if explicit.is_empty() {
+            profile.form_boundary().ok_or_else(|| format!("profile {name} names no form_boundary; pass \"webkit\" or \"firefox\""))?
+        } else {
+            match explicit {
+                "webkit" => rust_curl_impersonate::FormBoundary::WebKit,
+                "firefox" => rust_curl_impersonate::FormBoundary::Firefox,
+                other => return Err(format!("form_boundary style must be \"webkit\" or \"firefox\", not {other:?}")),
+            }
+        };
+        Ok(serde_json::json!({ "boundary": boundary.generate() }).to_string())
+    }));
+    into_c_string(text)
 }
 
 /// The cookie jar of one client, for the test that holds its shape.
@@ -4403,6 +7235,256 @@ pub extern "C" fn rci_string_free(pointer: *mut c_char) {
     }
 }
 
+// ======================================================================
+// ABI 6: a profile's ClientHello on a stream the caller owns (non-HTTP)
+// ======================================================================
+
+/// An open TLS stream produced by [`rci_tls_connect`].
+///
+/// It owns the runtime that drives the handshake and the record layer, so it
+/// stays usable from the thread that called `rci_tls_connect` (the usual C
+/// ABI rule: one stream, one thread, no sharing).
+pub struct RciTlsStream {
+    /// The runtime the handshake and record I/O block on. `None` after a
+    /// shutdown, so a later read or write reports a clear error instead of
+    /// blocking forever.
+    runtime: Option<tokio::runtime::Runtime>,
+    stream: Option<rust_curl_impersonate::raw_tls::RawTlsStream<tokio::net::TcpStream>>,
+}
+
+/// Connect a TCP socket to `host:port`, then drive the profile's TLS handshake
+/// on it for `sni` (the SNI and the name the certificate is checked against).
+///
+/// The profile must be installed and carry TLS settings. `alpn_json` is a
+/// JSON array of protocol names (`["smtp"]`), or `null` for the profile's own
+/// ALPN (a browser profile sends `h2`/`http/1.1`); pass `[]` to send none.
+///
+/// Returns an opaque `RciTlsStream *`, or `NULL` with `rci_last_error()`
+/// describing the failure. Free it with `rci_tls_free`.
+///
+/// ABI 6, added 2026-12-04.
+#[no_mangle]
+pub extern "C" fn rci_tls_connect(
+    profile: *const c_char,
+    host: *const c_char,
+    port: u16,
+    sni: *const c_char,
+    alpn_json: *const c_char,
+) -> *mut RciTlsStream {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Box<RciTlsStream>, String> {
+        connect_tls_stream(profile, host, port, sni, alpn_json, None)
+    }))
+    .unwrap_or_else(|_| Err("panic in rust-curl-impersonate".to_string()));
+    match result {
+        Ok(stream) => Box::into_raw(stream),
+        Err(message) => {
+            set_last_error(message);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// `rci_tls_connect` with extra trust roots: the same handshake, but the
+/// certificate also chains to a PEM `ca_pem` (a private CA, a self-signed test
+/// server). `ca_pem` is the full PEM text, NOT a path; pass NULL for the same
+/// behaviour as `rci_tls_connect`.
+///
+/// ABI 6, added 2026-12-04.
+#[no_mangle]
+pub extern "C" fn rci_tls_connect_with_ca(
+    profile: *const c_char,
+    host: *const c_char,
+    port: u16,
+    sni: *const c_char,
+    alpn_json: *const c_char,
+    ca_pem: *const c_char,
+) -> *mut RciTlsStream {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Box<RciTlsStream>, String> {
+        let ca = match ca_pem {
+            pointer if pointer.is_null() => None,
+            pointer => {
+                let text = unsafe { opt_str(pointer) }?;
+                if text.trim().is_empty() {
+                    None
+                } else {
+                    let store = rust_curl_impersonate::CertStore::builder()
+                        .set_default_paths()
+                        .add_stack_pem_certs(text)
+                        .build()
+                        .map_err(|error| format!("ca_pem: {error}"))?;
+                    Some(store)
+                }
+            }
+        };
+        connect_tls_stream(profile, host, port, sni, alpn_json, ca)
+    }))
+    .unwrap_or_else(|_| Err("panic in rust-curl-impersonate".to_string()));
+    match result {
+        Ok(stream) => Box::into_raw(stream),
+        Err(message) => {
+            set_last_error(message);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// The shared body of `rci_tls_connect` / `rci_tls_connect_with_ca`.
+fn connect_tls_stream(
+    profile: *const c_char,
+    host: *const c_char,
+    port: u16,
+    sni: *const c_char,
+    alpn_json: *const c_char,
+    cert_store: Option<rust_curl_impersonate::CertStore>,
+) -> Result<Box<RciTlsStream>, String> {
+    let name = unsafe { opt_str(profile) }?;
+    let host = unsafe { opt_str(host) }?;
+    let sni = unsafe { opt_str(sni) }?;
+    let alpn: Option<Vec<&'static [u8]>> = match alpn_json {
+        pointer if pointer.is_null() => None,
+        pointer => {
+            let text = unsafe { opt_str(pointer) }?;
+            if text.trim().is_empty() || text.trim() == "null" {
+                None
+            } else {
+                let names: Vec<String> = serde_json::from_str(text).map_err(|error| format!("invalid alpn_json: {error}"))?;
+                Some(names.iter().map(|name| intern_alpn(name.as_bytes())).collect())
+            }
+        }
+    };
+    let profile = rust_curl_impersonate::Profile::find(name).ok_or_else(|| format!("unknown profile {name}"))?;
+    let mut tls = rust_curl_impersonate::raw_tls::TlsProfile::from_profile(profile).map_err(|error| error.to_string())?;
+    if let Some(store) = cert_store {
+        tls = tls.with_cert_store(store).map_err(|error| error.to_string())?;
+    }
+    if let Some(alpn) = alpn.as_deref() {
+        tls = tls.with_alpn(Some(alpn)).map_err(|error| error.to_string())?;
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|error| error.to_string())?;
+    let addr = format!("{host}:{port}");
+    let tcp =
+        runtime.block_on(async { tokio::net::TcpStream::connect(&addr).await }).map_err(|error| format!("connect {addr}: {error}"))?;
+    let stream = runtime.block_on(async { tls.connect(sni, tcp).await }).map_err(|error| format!("TLS handshake: {error}"))?;
+    Ok(Box::new(RciTlsStream {
+        runtime: Some(runtime),
+        stream: Some(stream),
+    }))
+}
+
+/// Read up to `length` decrypted bytes into `buffer`. Returns the byte count,
+/// `0` at end of stream, or `-1` on error (the reason is available through
+/// `rci_tls_last_error`).
+///
+/// ABI 6, added 2026-12-04.
+#[no_mangle]
+pub extern "C" fn rci_tls_read(stream: *mut RciTlsStream, buffer: *mut u8, length: usize) -> i64 {
+    if stream.is_null() || buffer.is_null() {
+        set_last_error("null TLS stream or buffer".to_string());
+        return -1;
+    }
+    // SAFETY: the pointers are valid for the call by contract.
+    let stream = unsafe { &mut *stream };
+    let (Some(runtime), Some(tls)) = (stream.runtime.as_ref(), stream.stream.as_mut()) else {
+        set_last_error("the TLS stream is closed".to_string());
+        return -1;
+    };
+    let buffer = unsafe { std::slice::from_raw_parts_mut(buffer, length) };
+    use tokio::io::AsyncReadExt;
+    match runtime.block_on(async { tls.read(buffer).await }) {
+        Ok(count) => count as i64,
+        Err(error) => {
+            set_last_error(format!("TLS read: {error}"));
+            -1
+        }
+    }
+}
+
+/// Write `length` plaintext bytes from `buffer`. Returns the byte count
+/// written, or `-1` on error (see `rci_tls_last_error`). A write of a length
+/// the record layer cannot take in one call is split; the caller loops until
+/// all its bytes are accepted.
+///
+/// ABI 6, added 2026-12-04.
+#[no_mangle]
+pub extern "C" fn rci_tls_write(stream: *mut RciTlsStream, buffer: *const u8, length: usize) -> i64 {
+    if stream.is_null() {
+        set_last_error("null TLS stream".to_string());
+        return -1;
+    }
+    if length > 0 && buffer.is_null() {
+        set_last_error("null buffer".to_string());
+        return -1;
+    }
+    // SAFETY: the caller guarantees `length` readable bytes at `buffer`.
+    let bytes = if length == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(buffer, length) }
+    };
+    let stream = unsafe { &mut *stream };
+    let (Some(runtime), Some(tls)) = (stream.runtime.as_ref(), stream.stream.as_mut()) else {
+        set_last_error("the TLS stream is closed".to_string());
+        return -1;
+    };
+    use tokio::io::AsyncWriteExt;
+    match runtime.block_on(async { tls.write(bytes).await }) {
+        Ok(count) => count as i64,
+        Err(error) => {
+            set_last_error(format!("TLS write: {error}"));
+            -1
+        }
+    }
+}
+
+/// Run the TLS shutdown (a `close_notify`), dropping the record layer. The
+/// `RciTlsStream *` is invalid afterwards; still call `rci_tls_free`.
+///
+/// ABI 6, added 2026-12-04.
+#[no_mangle]
+pub extern "C" fn rci_tls_shutdown(stream: *mut RciTlsStream) {
+    if stream.is_null() {
+        return;
+    }
+    // SAFETY: the stream is valid for the call by contract.
+    let stream = unsafe { &mut *stream };
+    if let Some(runtime) = stream.runtime.take() {
+        if let Some(mut tls) = stream.stream.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = runtime.block_on(async { tls.shutdown().await });
+        }
+    }
+}
+
+/// Free an `RciTlsStream *` from `rci_tls_connect`. NULL is a no-op. A stream
+/// that was not shut down first has its socket closed without `close_notify`.
+///
+/// ABI 6, added 2026-12-04.
+#[no_mangle]
+pub extern "C" fn rci_tls_free(stream: *mut RciTlsStream) {
+    if stream.is_null() {
+        return;
+    }
+    // SAFETY: the pointer came from `Box::into_raw` in this library.
+    let mut boxed = unsafe { Box::from_raw(stream) };
+    if let Some(runtime) = boxed.runtime.take() {
+        if let Some(mut tls) = boxed.stream.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = runtime.block_on(async { tls.shutdown().await });
+        }
+    }
+    // The runtime is dropped outside any caller runtime.
+    off_runtime(move || drop(boxed));
+}
+
+/// ALPN names are `&'static [u8]` in the ClientHello; intern a caller's name
+/// once so repeated connects share it.
+fn intern_alpn(name: &[u8]) -> &'static [u8] {
+    static TABLE: std::sync::LazyLock<Mutex<std::collections::HashMap<Vec<u8>, &'static [u8]>>> =
+        std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+    let mut table = TABLE.lock().expect("alpn intern table");
+    table.entry(name.to_vec()).or_insert_with(|| Box::leak(name.to_vec().into_boxed_slice()))
+}
+
 #[cfg(test)]
 mod internal_tests {
     use super::*;
@@ -4415,6 +7497,25 @@ mod internal_tests {
         assert_eq!(version_name(Version::HTTP_11), "HTTP/1.1");
         assert_eq!(version_name(Version::HTTP_2), "HTTP/2.0");
         assert_eq!(version_name(Version::HTTP_3), "HTTP/3.0");
+    }
+
+    #[test]
+    fn params_replace_an_existing_key_like_curl_cffi() {
+        // curl_cffi's `update_url_params` replaces a key that appears once on
+        // each side, and appends otherwise. A duplicate would send `a=1&a=9`.
+        let pairs = vec![("a".to_string(), "9".to_string())];
+        assert_eq!(append_query("https://h/p?a=1&b=2", &pairs), "https://h/p?a=9&b=2");
+        let extra = [("c".to_string(), "3".to_string())];
+        assert_eq!(append_query("https://h/p?a=1", &extra), "https://h/p?a=1&c=3");
+        let repeated = [("a".to_string(), "9".to_string())];
+        assert_eq!(append_query("https://h/p?a=1&a=2", &repeated), "https://h/p?a=1&a=2&a=9");
+        // A fragment stays after the query, and `quote:false` keeps a caller's
+        // spelling while still replacing the key.
+        let unquoted = [("a".to_string(), "x%20y".to_string())];
+        assert_eq!(
+            append_query_quoted("https://h/p?a=1#frag", &unquoted, false),
+            "https://h/p?a=x%20y#frag"
+        );
     }
 
     #[test]
@@ -4431,7 +7532,7 @@ mod internal_tests {
             referer: Some("https://example.com/".to_string()),
             ..RequestOptions::default()
         };
-        let headers = http3_headers(&options, Some("application/json"));
+        let headers = http3_headers(&options, Some("application/json"), options.auth.as_ref());
         assert_eq!(
             headers,
             vec![
@@ -4445,7 +7546,7 @@ mod internal_tests {
         // Without the removal the content type rides along, as it does on the
         // wreq path.
         options.headers = None;
-        let headers = http3_headers(&options, Some("application/json"));
+        let headers = http3_headers(&options, Some("application/json"), options.auth.as_ref());
         assert!(headers.contains(&("content-type".to_string(), Some("application/json".to_string()))));
     }
 
@@ -4460,9 +7561,146 @@ mod internal_tests {
         let text = body_fields(b"hello");
         assert_eq!(text["body"], "hello");
         assert_eq!(text["body_is_text"], true);
+        // ABI 9: the bytes in base64, independent of whether the body is text.
+        assert_eq!(text["body_base64"], "aGVsbG8=");
         let binary = body_fields(&[0xff, 0x00]);
         assert_eq!(binary["body_is_text"], false);
+        // `body` keeps the ABI 1-8 hex spelling.
         assert_eq!(binary["body"], "ff00");
+        assert_eq!(binary["body_base64"], "/wA=");
+    }
+
+    #[test]
+    fn base64_matches_the_standard_alphabet_and_padding() {
+        for (bytes, expected) in [
+            (&b""[..], ""),
+            (&b"f"[..], "Zg=="),
+            (&b"fo"[..], "Zm8="),
+            (&b"foo"[..], "Zm9v"),
+            (&b"foob"[..], "Zm9vYg=="),
+            (&b"fooba"[..], "Zm9vYmE="),
+            (&b"foobar"[..], "Zm9vYmFy"),
+            (&b"\xff\xfe\x00"[..], "//4A"),
+        ] {
+            assert_eq!(base64(bytes), expected, "base64 of {bytes:?}");
+        }
+    }
+
+    #[test]
+    fn body_encoding_names_the_wire_form() {
+        let mut options = RequestOptions {
+            body: Some("aGVsbG8=".into()),
+            body_encoding: Some("base64".into()),
+            ..RequestOptions::default()
+        };
+        assert_eq!(request_body(&options).unwrap().0, b"hello".to_vec());
+        options.body_encoding = Some("hex".into());
+        options.body = Some("68656c6c6f".into());
+        assert_eq!(request_body(&options).unwrap().0, b"hello".to_vec());
+        options.body_encoding = Some("text".into());
+        options.body = Some("hello".into());
+        assert_eq!(request_body(&options).unwrap().0, b"hello".to_vec());
+        // The ABI 8 spelling still works.
+        options.body_encoding = None;
+        options.body_hex = Some(true);
+        options.body = Some("68656c6c6f".into());
+        assert_eq!(request_body(&options).unwrap().0, b"hello".to_vec());
+        options.body_encoding = Some("binary".into());
+        assert!(request_body(&options).is_err(), "an unknown encoding is an error");
+    }
+
+    #[test]
+    fn a_curl_cffi_object_translates_its_spellings() {
+        // ABI 10: the language-independent translation every binding used to
+        // re-implement. Explicit keys win over what the object expands to.
+        let parse = |json_text: &str| parse_request_options(json_text).unwrap();
+        let timeout = parse(r#"{"curl_cffi":{"timeout":2.5}}"#);
+        assert_eq!(timeout.timeout_ms, Some(2500));
+        let pair = parse(r#"{"curl_cffi":{"timeout":[1,7]}}"#);
+        assert_eq!(pair.timeout_ms, Some(7000));
+
+        let insecure = parse(r#"{"curl_cffi":{"verify":false}}"#);
+        assert_eq!(insecure.verify, Some(false));
+
+        let h1 = parse(r#"{"curl_cffi":{"http_version":2}}"#);
+        assert_eq!(h1.http_version.as_deref(), Some("1.1"));
+        let h2 = parse(r#"{"curl_cffi":{"http_version":"v2"}}"#);
+        assert_eq!(h2.http_version.as_deref(), Some("2.0"));
+        // curl's V2TLS (4, or "v2tls") is 2 for https / 1.1 for http, not a
+        // plain "2.0"; V3 (30) and V3ONLY (31) are HTTP/3 with/without fallback.
+        let v2tls = parse(r#"{"curl_cffi":{"http_version":4}}"#);
+        assert_eq!(v2tls.http_version.as_deref(), Some("2tls"));
+        let v2tls_name = parse(r#"{"curl_cffi":{"http_version":"v2tls"}}"#);
+        assert_eq!(v2tls_name.http_version.as_deref(), Some("2tls"));
+        let v3 = parse(r#"{"curl_cffi":{"http_version":30}}"#);
+        assert_eq!(v3.http_version.as_deref(), Some("3"));
+        let v3only = parse(r#"{"curl_cffi":{"http_version":31}}"#);
+        assert_eq!(v3only.http_version.as_deref(), Some("3only"));
+
+        let form = parse(r#"{"curl_cffi":{"data":{"a":"1","b":"2"}}}"#);
+        assert_eq!(form.form.as_ref().map(|pairs| pairs.len()), Some(2));
+        let raw = parse(r#"{"curl_cffi":{"data":"hello"}}"#);
+        assert_eq!(raw.body.as_deref(), Some("hello"));
+
+        let boundary = parse(r#"{"curl_cffi":{"form_boundary":true}}"#);
+        assert_eq!(boundary.form_boundary.as_deref(), Some("webkit"));
+
+        // extra_fp names flatten into the ABI's knobs.
+        let extra = parse(
+            r#"{"curl_cffi":{"extra_fp":{"tls_grease":true,"tls_signature_algorithms":["a","b"],"tls_min_version":7,"form_boundary":false}}}"#,
+        );
+        assert_eq!(extra.grease, Some(true));
+        assert_eq!(extra.sigalgs.as_deref(), Some("a:b"));
+        assert_eq!(extra.tls_min_version.as_deref(), Some("1.3"));
+        assert_eq!(extra.form_boundary.as_deref(), Some("firefox"));
+
+        // A curl_cffi `ExtraFingerprints` dataclass's defaults (`""`, `None`, `0`)
+        // are "unset", not a value. Passing them through unchanged is
+        // `delegated_credentials: ""`, which BoringSSL rejects as an invalid signature
+        // algorithm, so the empty ones are dropped (curl_cffi's `set_extra_fp`
+        // skips a falsy field the same way).
+        let defaults = parse(
+            r#"{"curl_cffi":{"extra_fp":{"tls_grease":false,"tls_cert_compression":"brotli","tls_signature_algorithms":null,"tls_delegated_credential":"","tls_record_size_limit":0,"http2_stream_weight":220}}}"#,
+        );
+        assert_eq!(defaults.delegated_credentials, None, "an empty delegated_credential is unset");
+        assert_eq!(defaults.record_size_limit, None, "a zero record_size_limit is unset");
+        assert_eq!(defaults.cert_compression.as_deref(), Some("brotli"));
+        assert_eq!(defaults.http2_stream_weight, Some(220));
+        assert_eq!(defaults.sigalgs, None, "a null signature-algorithm list is unset");
+
+        // An explicit top-level key wins.
+        let explicit = parse(r#"{"timeout_ms":1000,"curl_cffi":{"timeout":9}}"#);
+        assert_eq!(explicit.timeout_ms, Some(1000));
+
+        // A typo is an error, not silently ignored.
+        assert!(parse_request_options(r#"{"curl_cffi":{"timmeout":9}}"#).is_err());
+    }
+
+    #[test]
+    fn a_curl_cffi_handle_object_translates_its_spellings() {
+        // ABI 11: the handle-level normalizer folds the curl_cffi spellings a
+        // `requests`-shaped `Session(...)` call passes into the ABI's keys.
+        let text = r#"{"curl_cffi":{"timeout":5,"verify":false,"max_filesize":100,"form_boundary":true,
+            "extra_fp":{"tls_grease":true,"tls_min_version":7}}}"#;
+        let options = parse_handle_options(text).unwrap();
+        assert_eq!(options.timeout_ms, Some(5000));
+        assert_eq!(options.insecure, Some(true));
+        assert_eq!(options.max_filesize, Some(100));
+        assert_eq!(options.form_boundary.as_deref(), Some("webkit"));
+        assert_eq!(options.grease, Some(true));
+        assert_eq!(options.tls_min_version.as_deref(), Some("1.3"));
+
+        // On a handle, curl_cffi's `Session(timeout=(connect, read))` sets both
+        // the total (`read`) and the connect bound (`connect`), in ms.
+        let pair = parse_handle_options(r#"{"timeout":[2,5]}"#).unwrap();
+        assert_eq!(pair.timeout_ms, Some(5000));
+        assert_eq!(pair.connect_timeout_ms, Some(2000));
+        // A plain `timeout` on a handle keeps only the total; `trust_env=false`
+        // becomes `no_system_proxy=true`.
+        let single = parse_handle_options(r#"{"timeout":5,"trust_env":false}"#).unwrap();
+        assert_eq!(single.timeout_ms, Some(5000));
+        assert_eq!(single.connect_timeout_ms, None);
+        assert_eq!(single.no_system_proxy, Some(true));
     }
 
     #[test]

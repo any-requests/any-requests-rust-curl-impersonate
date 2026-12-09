@@ -33,9 +33,9 @@ AGENT = os.path.join(ROOT, "website", "public", "agent.md")
 OPENAPI = os.path.join(ROOT, "website", "public", "agent.openapi.yaml")
 MANIFEST = os.path.join(ROOT, "website", "public", ".claude-plugin", "marketplace.json")
 ARCHIVE = os.path.join(ROOT, "website", "public", "rust-curl-impersonate-native.zip")
-SITE = "https://crawler-requests.github.io/rust-curl-impersonate"
+SITE = "https://any-requests.github.io/any-requests-rust-curl-impersonate"
 MIRROR = os.path.join(ROOT, "website", "public", "skills", "rust-curl-impersonate-native")
-SKILLS_REPO = os.path.join(os.path.dirname(ROOT), "rust-curl-impersonate-skills")
+SKILLS_REPO = os.path.join(os.path.dirname(ROOT), "any-requests-rust-curl-impersonate-skills")
 
 URL = re.compile(r"https?://[^\s`|)\"]+")
 

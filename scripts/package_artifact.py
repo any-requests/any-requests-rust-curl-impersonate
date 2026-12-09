@@ -174,6 +174,15 @@ def stage(target, version, target_dir, out_dir):
 
     shutil.copy2(os.path.join(ROOT, "bindings", "ffi", "rci.h"),
                  os.path.join(stage_dir, "include", "rci.h"))
+    # The append-only contract ships with the header: a consumer can read which
+    # ABI version each function arrived in without cloning the repository.
+    for name in ("abi-lock.json", "abi-shapes.json"):
+        source = os.path.join(ROOT, "bindings", "ffi", name)
+        if os.path.exists(source):
+            shutil.copy2(source, os.path.join(stage_dir, "include", name))
+    timeline = os.path.join(ROOT, "docs", "abi-timeline.md")
+    if os.path.exists(timeline):
+        shutil.copy2(timeline, os.path.join(stage_dir, "ABI_TIMELINE.md"))
     shutil.copy2(os.path.join(ROOT, "LICENSE"), os.path.join(stage_dir, "LICENSE"))
     shutil.copy2(os.path.join(ROOT, "bindings", "ffi", "README.md"),
                  os.path.join(stage_dir, "README.md"))
@@ -190,6 +199,16 @@ def stage(target, version, target_dir, out_dir):
     tests = os.path.join(ROOT, "bindings", "ffi", "python", "tests")
     if os.path.isdir(tests):
         shutil.copytree(tests, os.path.join(python_dir, "tests"),
+                        ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
+    # The curl_cffi-compatible facade, so a curl_cffi user can point PYTHONPATH
+    # at python/ and change nothing but the import.
+    facade = os.path.join(ROOT, "bindings", "ffi", "python", "curl_cffi")
+    if os.path.isdir(facade):
+        shutil.copytree(facade, os.path.join(python_dir, "curl_cffi"),
+                        ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
+    facade_tests = os.path.join(ROOT, "bindings", "ffi", "python", "tests_cffi")
+    if os.path.isdir(facade_tests):
+        shutil.copytree(facade_tests, os.path.join(python_dir, "tests_cffi"),
                         ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
     note = os.path.join(ROOT, "bindings", "ffi", "python", "LIBRARY_PATH.md")
     if os.path.exists(note):
@@ -271,8 +290,13 @@ def stage(target, version, target_dir, out_dir):
 # Files every archive must carry, relative to the archive root.
 REQUIRED = {
     "include/rci.h",
+    "include/abi-lock.json",
+    "include/abi-shapes.json",
+    "ABI_TIMELINE.md",
     "python/demo.py",
     "python/rci_bindings.py",
+    "python/curl_cffi/__init__.py",
+    "python/curl_cffi/requests/session.py",
     "java/pom.xml",
     "include/rci.hpp",
     "go/go.mod",

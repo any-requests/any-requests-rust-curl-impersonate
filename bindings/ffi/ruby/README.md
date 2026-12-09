@@ -1,6 +1,6 @@
 # Ruby binding
 
-A Ruby binding for the rust-curl-impersonate C ABI (ABI v2), on `Fiddle` from
+A Ruby binding for the rust-curl-impersonate C ABI (ABI v6), on `Fiddle` from
 the standard library — no gem, no native extension, nothing to compile.
 
 ```ruby
@@ -23,7 +23,7 @@ client.close
   library reports a non-UTF-8 body; `#text` refuses it instead of returning
   mojibake.
 - **Declarations**: Fiddle has no typed declarations and no reflection, so the
-  17 functions and their argument counts are a table in `rci.rb`.
+  39 functions and their argument counts are a table in `rci.rb`.
   `tests/test_rci.rb` compares that table against `rci.h` — that comparison is
   this binding's drift gate, the one thing Fiddle cannot check by itself.
 

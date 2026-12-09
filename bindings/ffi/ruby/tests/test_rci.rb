@@ -46,7 +46,7 @@ if File.exist?(HEADER)
   bound = Rci::DECLARATIONS.keys.map(&:to_s).uniq
   check('the binding declares every function rci.h declares', (declared - bound).empty?,
         (declared - bound).join(', '))
-  check('rci.h exposes 27 functions', declared.size == 27, declared.size.to_s)
+  check('rci.h exposes 51 functions', declared.size == 51, declared.size.to_s)
 else
   check('rci.h is available to compare against', false, HEADER)
 end
@@ -62,6 +62,9 @@ profiles = rci.profiles
 check('more profiles than presets', profiles.size > targets.size, profiles.size.to_s)
 check('every preset is selectable', (targets - profiles).empty?, (targets - profiles).join(','))
 
+check('form_boundary names the webkit shape', rci.form_boundary('chrome150').start_with?('------WebKitFormBoundary'))
+check('form_boundary names the firefox shape', rci.form_boundary('firefox147').start_with?('------geckoformboundary'))
+expect_error('a profile with no boundary raises', /no form_boundary/) { rci.form_boundary('okhttp4_android') }
 info = rci.profile_info('chrome150')
 check('profile family', info['family'] == 'chrome', info['family'].to_s)
 check('chrome150 has http3', info['has_http3'] == true)
@@ -92,7 +95,10 @@ reflected = JSON.parse(echo.text)
 check('per-request header arrived', reflected['headers']['x-marker'] == 'ruby', reflected['headers']['x-marker'].to_s)
 check('POST body arrived', reflected['body'] == '{"a":1}', reflected['body'].to_s)
 
-expect_error('an unknown option raises', /unknown option/) { rci.client('chrome150', timeoutms: 1000) }
+expect_error('an unknown option raises', /unknown field/) { rci.client('chrome150', timeoutms: 1000) }
+modern_opts = rci.client('chrome150', proxies: { 'all' => 'http://127.0.0.1:1' }, proxy_auth: ['user', 'pass'], no_system_proxy: true)
+check('new ABI options pass through', modern_opts.options['proxies'] == { 'all' => 'http://127.0.0.1:1' }, modern_opts.options.to_s)
+modern_opts.close
 typed = rci.client('chrome150', timeout_ms: 5000, headers: [['accept-language', 'zh-CN']])
 typed.close
 check('a known option is accepted', true)
@@ -100,8 +106,13 @@ check('a known option is accepted', true)
 # -- 4. redirect policy -----------------------------------------------------
 
 redirect = rci.get('chrome150', "#{BASE}/redirect")
-check('a redirect comes back as 302', redirect.status == 302, redirect.status.to_s)
-check('Location is present', !redirect.header('Location').nil?)
+check('a redirect is followed by default', redirect.status == 200, redirect.status.to_s)
+check('the final URL is index.html', redirect.url.end_with?('/index.html'), redirect.url)
+stopping = rci.client('chrome150', follow_redirects: false)
+stopped = stopping.get("#{BASE}/redirect")
+stopping.close
+check('follow_redirects: false returns the 3xx', stopped.status == 302, stopped.status.to_s)
+check('Location is present', !stopped.header('Location').nil?)
 
 expect_error('follow_safe refuses a loopback hop', /blocked/) do
   safe = rci.client('chrome150', follow_safe: true)
@@ -145,6 +156,70 @@ client.get("#{BASE}/index.html")
 check('last headers are introspectable', !client.last_headers.empty?)
 client.close
 expect_error('a closed client raises', /closed/) { client.get("#{BASE}/index.html") }
+
+# -- ABI 5: streaming upload and background jobs -----------------------------
+
+uploaded = rci.client('chrome150')
+chunks = ['hello ', '', 'streamed ', 'body']
+loop_upload = uploaded.request_upload('POST', "#{BASE}/echo") do |_capacity|
+  chunks.shift
+end
+reflected = JSON.parse(loop_upload.text)
+check('a streamed upload arrives whole', reflected['body'] == 'hello streamed body', reflected['body'].to_s)
+check('the server saw chunked framing',
+      reflected['headers']['transfer-encoding'] == 'chunked', reflected['headers']['transfer-encoding'].to_s)
+
+begin
+  uploaded.request_upload('POST', "#{BASE}/echo") do
+    raise 'the upload broke'
+  end
+  check('a failing upload block raises the original exception', false, 'no error was raised')
+rescue RuntimeError => error
+  check('a failing upload block raises the original exception', error.message == 'the upload broke', error.message)
+end
+expect_error('a second body source is refused', /cannot be combined/) do
+  uploaded.request_upload('POST', "#{BASE}/echo", { 'json' => { 'a' => 1 } }) { 'x' }
+end
+uploaded.close
+
+jobbed = rci.client('chrome150')
+job = jobbed.start('GET', "#{BASE}/index.html")
+reply = job.wait
+check('a background job returns the response', reply.status == 200, reply.status.to_s)
+check('the job is finished', job.finished?)
+job.free
+jobbed.close
+
+# -- cookie jar writes (ABI 5) ----------------------------------------------
+
+cookied = rci.client('chrome150')
+cookied.set_cookie('sid', 'manual')
+check('a manually set cookie is in the jar',
+      cookied.cookies.any? { |row| row['name'] == 'sid' && row['value'] == 'manual' })
+check('a manually set cookie is sent',
+      JSON.parse(cookied.get("#{BASE}/echo").text)['headers']['cookie'].to_s.include?('sid=manual'))
+check('deleting by name removes one', cookied.delete_cookies('sid') == 1)
+cookied.set_cookie('a', '1')
+cookied.set_cookie('b', '2')
+check('deleting all removes the rest', cookied.delete_cookies == 2)
+cookied.close
+
+# -- WebSocket (ABI 3 open/send/recv, ABI 5 kind and close code) -------------
+
+ws_client = rci.client('chrome150')
+ws = ws_client.ws_connect("#{BASE.sub('http', 'ws')}/echo")
+ws.send_text('hello')
+check('a WebSocket frame echoes', ws.recv == ['text', 'hello'])
+ws.ping('p')
+check('a ping gets a pong', ws.recv[0] == 'pong')
+ws.close(4000, 'bye')
+closing = ws_client.ws_connect("#{BASE.sub('http', 'ws')}/close-after-echo")
+closing.send_text('bye')
+check('the echo arrives before the server close', closing.recv[0] == 'text')
+check('a server close carries its code and reason',
+      closing.recv[0] == 'close' && closing.close_code == 4000 && closing.close_reason == 'bye',
+      "#{closing.close_code} #{closing.close_reason}")
+ws_client.close
 
 # -- 6. runtime registration ------------------------------------------------
 

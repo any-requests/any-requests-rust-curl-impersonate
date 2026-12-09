@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Copy the installable skill into the published site, or verify it matches.
 
-The site at https://crawler-requests.github.io/rust-curl-impersonate/ is the
+The site at https://any-requests.github.io/any-requests-rust-curl-impersonate/ is the
 URL an agent reads when it lands on this repository: `<repo-url>/agent.md`
 points at the raw files under `/skills/rust-curl-impersonate-native/`.
 
 Those files are copies, and copies drift. Run this from the repository root:
 
-    python3 scripts/sync_agent_mirror.py --from ../rust-curl-impersonate-skills
-    python3 scripts/sync_agent_mirror.py --from ../rust-curl-impersonate-skills --check
+    python3 scripts/sync_agent_mirror.py --from ../any-requests-rust-curl-impersonate-skills
+    python3 scripts/sync_agent_mirror.py --from ../any-requests-rust-curl-impersonate-skills --check
 
 `--from` is the skills repository (the one with `.claude-plugin/marketplace.json`).
 `--check` exits 1 when a published file differs from its source, so a release
@@ -82,8 +82,8 @@ def pairs(source_repo):
 # therefore points at the plugin's own git repository with a `git-subdir`
 # source (the plugin directory inside it), and carries a distinct marketplace
 # name so it never collides with the skills repository's own marketplace.
-PUBLISHED_NAME = "rust-curl-impersonate"
-SITE = "https://crawler-requests.github.io/rust-curl-impersonate"
+PUBLISHED_NAME = "any-requests-rust-curl-impersonate"
+SITE = "https://any-requests.github.io/any-requests-rust-curl-impersonate"
 PLUGIN = "rust-curl-impersonate-native"
 ARCHIVE = os.path.join(ROOT, "website", "public", PLUGIN + ".zip")
 
@@ -96,7 +96,7 @@ def manifest_for_site(source_repo):
     manifest = json.load(open(os.path.join(source_repo, ".claude-plugin", "marketplace.json")))
     manifest["name"] = PUBLISHED_NAME
     manifest["description"] = (
-        "Installable skills for rust-curl-impersonate, published as a catalog so "
+        "Installable skills for any-requests-rust-curl-impersonate, published as a catalog so "
         "an agent can install them from one URL: " + SITE + "/"
     )
     for entry in manifest["plugins"]:
@@ -231,7 +231,7 @@ def check(source_repo):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--from", dest="source", required=True,
-                        help="the rust-curl-impersonate-skills checkout")
+                        help="the any-requests-rust-curl-impersonate-skills checkout")
     parser.add_argument("--check", action="store_true",
                         help="verify the published mirror without writing")
     arguments = parser.parse_args()

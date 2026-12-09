@@ -9,6 +9,7 @@
 use rust_curl_impersonate::{Client, Profile, Version};
 use rust_curl_impersonate_ffi::{activity_json, error_json_for_test, http3_json, last_headers_json, profile_info_json, response_json};
 use serde_json::Value;
+use std::ffi::CStr;
 use std::sync::Mutex;
 
 fn abi_shapes() -> Value {
@@ -71,7 +72,10 @@ fn a_request_response_matches_the_frozen_shape() {
 #[test]
 fn an_http3_response_matches_the_frozen_shape() {
     let headers = vec![(":status".to_string(), "200".to_string()), ("x-quic".to_string(), "h3".to_string())];
-    let sample = parse(&http3_json(&headers, b"<body>").expect("a valid HTTP/3 response maps"));
+    let mut sample = parse(&http3_json(&headers, b"<body>").expect("a valid HTTP/3 response maps"));
+    // `rci_http3_get` adds the parsed Set-Cookie list on top of what
+    // `http3_json` returns; the frozen shape records that key.
+    sample["cookies"] = serde_json::json!([]);
     assert_shape("rci_http3_get", &sample);
 }
 
@@ -81,6 +85,30 @@ fn activity_matches_the_frozen_shape() {
     let client = Client::builder(profile).build().expect("a client builds");
     let sample = parse(&activity_json(&client));
     assert_shape("rci_client_activity", &sample);
+}
+
+#[test]
+fn the_cookie_jar_write_form_matches_its_frozen_shapes() {
+    // `rci_client_set_cookie` answers "{}" and `rci_client_delete_cookies`
+    // answers {"removed":n}; both are frozen so a binding can rely on them.
+    let handle = rust_curl_impersonate_ffi::rci_client_new(c"chrome150".as_ptr());
+    assert!(!handle.is_null());
+    let cookie = c"{\"name\":\"sid\",\"value\":\"abc\",\"domain\":\"\",\"path\":\"/\"}";
+    // SAFETY: every pointer is valid for the call.
+    let set = unsafe { take_owned(rust_curl_impersonate_ffi::rci_client_set_cookie(handle, cookie.as_ptr())) };
+    assert_shape("rci_client_set_cookie", &parse(&set));
+    let selector = c"{\"all\":true}";
+    // SAFETY: as above.
+    let deleted = unsafe { take_owned(rust_curl_impersonate_ffi::rci_client_delete_cookies(handle, selector.as_ptr())) };
+    assert_shape("rci_client_delete_cookies", &parse(&deleted));
+    rust_curl_impersonate_ffi::rci_client_free(handle);
+}
+
+/// Reads a library-owned string and releases it.
+unsafe fn take_owned(pointer: *mut std::os::raw::c_char) -> String {
+    let text = CStr::from_ptr(pointer).to_str().unwrap().to_string();
+    rust_curl_impersonate_ffi::rci_string_free(pointer);
+    text
 }
 
 #[test]
@@ -156,7 +184,31 @@ fn the_compile_time_guard_pins_every_exported_function() {
         "rci_request_upload",
         "rci_request_start",
         "rci_request_poll",
+        "rci_request_wait",
         "rci_request_job_free",
+        "rci_client_set_cookie",
+        "rci_client_delete_cookies",
+        "rci_websocket_send_kind",
+        "rci_websocket_close_with",
+        "rci_websocket_open_with_options",
+        "rci_http3_stream",
+        "rci_websocket_open_with_callbacks",
+        "rci_websocket_run",
+        // ABI 6
+        "rci_tls_connect",
+        "rci_tls_connect_with_ca",
+        "rci_tls_read",
+        "rci_tls_write",
+        "rci_tls_shutdown",
+        "rci_tls_free",
+        "rci_ftp_get",
+        "rci_protocol_run",
+        // ABI 7
+        "rci_request_stream_with_options",
+        // ABI 8
+        "rci_cookie_header",
+        // ABI 9
+        "rci_form_boundary",
     ];
     for name in exports {
         assert!(pinned.contains(&name), "build.rs did not pin `{name}`; the guard is incomplete");
@@ -168,14 +220,15 @@ fn the_compile_time_guard_pins_every_exported_function() {
 fn the_detailed_response_shape_is_held() {
     let sample = serde_json::json!({
         "status": 200, "version": "HTTP/2.0", "url": "https://example.com/",
-        "headers": [], "body": "ok", "body_is_text": true,
+        "headers": [], "body": "ok", "body_is_text": true, "body_base64": "b2k=",
+        "decoded_text": "ok",
         "ok": true, "reason": "OK", "elapsed_ms": 5, "download_size": 2,
         "redirect_count": 0, "primary_ip": "127.0.0.1", "primary_port": 443,
         "local_ip": "127.0.0.1", "local_port": 5555,
         "upload_size": 0, "header_size": 100, "response_size": 102,
         "request": null, "request_size": 0, "redirect_url": null,
         "history": [], "text": null, "encoding": "utf-8", "cached": false,
-        "infos": {}, "debug": []
+        "infos": {}, "debug": [], "cookies": []
     });
     let expected = &abi_shapes()["responses"]["rci_request_with_options"];
     for (key, kind) in expected.as_object().expect("a shape") {
@@ -212,7 +265,8 @@ fn the_cookie_jar_shape_is_held() {
 
 #[test]
 fn the_websocket_frame_shape_is_held() {
-    let sample = serde_json::json!({"kind": "text", "body": "hello", "body_is_text": true});
+    let sample =
+        serde_json::json!({"kind": "text", "body": "hello", "body_is_text": true, "body_base64": "aGVsbG8=", "decoded_text": "hello"});
     let expected = &abi_shapes()["responses"]["rci_websocket_recv"];
     for (key, kind) in expected.as_object().expect("a shape") {
         assert!(fits(kind.as_str().unwrap(), &sample[key]), "rci_websocket_recv.{key}");
@@ -222,7 +276,10 @@ fn the_websocket_frame_shape_is_held() {
 
 #[test]
 fn the_stream_abort_shape_is_held() {
-    let sample = serde_json::json!({"aborted": true});
+    // A completion is `{"cookies":[...]}` (ABI 12); an abort is
+    // `{"aborted":true}`. Both share the frozen shape, so the sample carries
+    // both keys.
+    let sample = serde_json::json!({"aborted": true, "cookies": []});
     let expected = &abi_shapes()["responses"]["rci_request_stream"];
     for (key, kind) in expected.as_object().expect("a shape") {
         assert!(fits(kind.as_str().unwrap(), &sample[key]), "rci_request_stream.{key}");

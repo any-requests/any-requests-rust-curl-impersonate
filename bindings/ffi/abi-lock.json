@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "abi": 5,
+  "abi": 10,
   "functions": {
     "rci_client_activity": {
       "returns": "char *",
@@ -17,6 +17,15 @@
       ],
       "since": 4,
       "added": "2026-12-03"
+    },
+    "rci_client_delete_cookies": {
+      "returns": "char *",
+      "params": [
+        "RciClient *",
+        "const char *"
+      ],
+      "since": 5,
+      "added": "2026-12-04"
     },
     "rci_client_free": {
       "returns": "void",
@@ -75,6 +84,15 @@
       "since": 4,
       "added": "2026-12-03"
     },
+    "rci_client_set_cookie": {
+      "returns": "char *",
+      "params": [
+        "RciClient *",
+        "const char *"
+      ],
+      "since": 5,
+      "added": "2026-12-04"
+    },
     "rci_client_terminate": {
       "returns": "char *",
       "params": [
@@ -82,6 +100,37 @@
       ],
       "since": 4,
       "added": "2026-12-03"
+    },
+    "rci_cookie_header": {
+      "returns": "char *",
+      "params": [
+        "RciClient *",
+        "const char *",
+        "const char *"
+      ],
+      "since": 8,
+      "added": "2026-12-07"
+    },
+    "rci_form_boundary": {
+      "returns": "char *",
+      "params": [
+        "const char *",
+        "const char *"
+      ],
+      "since": 9,
+      "added": "2026-12-07"
+    },
+    "rci_ftp_get": {
+      "returns": "char *",
+      "params": [
+        "const char *",
+        "const char *",
+        "const char *",
+        "const char *",
+        "const char *"
+      ],
+      "since": 6,
+      "added": "2026-12-04"
     },
     "rci_get": {
       "returns": "char *",
@@ -102,6 +151,23 @@
       ],
       "since": 2,
       "added": "2026-11-25"
+    },
+    "rci_http3_stream": {
+      "returns": "char *",
+      "params": [
+        "RciClient *",
+        "const char *",
+        "const char *",
+        "const char *",
+        "const char *",
+        "const char *",
+        "const char *",
+        "RciHeadCallback",
+        "RciChunkCallback",
+        "void *"
+      ],
+      "since": 5,
+      "added": "2026-12-04"
     },
     "rci_last_error": {
       "returns": "const char *",
@@ -130,6 +196,17 @@
       "params": [],
       "since": 2,
       "added": "2026-11-25"
+    },
+    "rci_protocol_run": {
+      "returns": "char *",
+      "params": [
+        "const char *",
+        "const char *",
+        "const char *",
+        "const char *"
+      ],
+      "since": 6,
+      "added": "2026-12-04"
     },
     "rci_request": {
       "returns": "char *",
@@ -185,6 +262,20 @@
       "since": 3,
       "added": "2026-12-03"
     },
+    "rci_request_stream_with_options": {
+      "returns": "char *",
+      "params": [
+        "RciClient *",
+        "const char *",
+        "const char *",
+        "const char *",
+        "RciHeadCallback",
+        "RciChunkCallback",
+        "void *"
+      ],
+      "since": 7,
+      "added": "2026-12-06"
+    },
     "rci_request_upload": {
       "returns": "char *",
       "params": [
@@ -197,6 +288,15 @@
       ],
       "since": 5,
       "added": "2026-12-03"
+    },
+    "rci_request_wait": {
+      "returns": "char *",
+      "params": [
+        "RciRequestJob *",
+        "uint64_t"
+      ],
+      "since": 10,
+      "added": "2026-12-08"
     },
     "rci_request_with": {
       "returns": "char *",
@@ -235,6 +335,67 @@
       "since": 2,
       "added": "2026-11-25"
     },
+    "rci_tls_connect": {
+      "returns": "RciTlsStream *",
+      "params": [
+        "const char *",
+        "const char *",
+        "unsigned short",
+        "const char *",
+        "const char *"
+      ],
+      "since": 6,
+      "added": "2026-12-04"
+    },
+    "rci_tls_connect_with_ca": {
+      "returns": "RciTlsStream *",
+      "params": [
+        "const char *",
+        "const char *",
+        "unsigned short",
+        "const char *",
+        "const char *",
+        "const char *"
+      ],
+      "since": 6,
+      "added": "2026-12-04"
+    },
+    "rci_tls_free": {
+      "returns": "void",
+      "params": [
+        "RciTlsStream *"
+      ],
+      "since": 6,
+      "added": "2026-12-04"
+    },
+    "rci_tls_read": {
+      "returns": "int64_t",
+      "params": [
+        "RciTlsStream *",
+        "unsigned char *",
+        "size_t"
+      ],
+      "since": 6,
+      "added": "2026-12-04"
+    },
+    "rci_tls_shutdown": {
+      "returns": "void",
+      "params": [
+        "RciTlsStream *"
+      ],
+      "since": 6,
+      "added": "2026-12-04"
+    },
+    "rci_tls_write": {
+      "returns": "int64_t",
+      "params": [
+        "RciTlsStream *",
+        "const unsigned char *",
+        "size_t"
+      ],
+      "since": 6,
+      "added": "2026-12-04"
+    },
     "rci_version": {
       "returns": "uint32_t",
       "params": [],
@@ -249,6 +410,16 @@
       "since": 3,
       "added": "2026-12-03"
     },
+    "rci_websocket_close_with": {
+      "returns": "char *",
+      "params": [
+        "RciClient *",
+        "uint16_t",
+        "const char *"
+      ],
+      "since": 5,
+      "added": "2026-12-04"
+    },
     "rci_websocket_open": {
       "returns": "char *",
       "params": [
@@ -259,6 +430,33 @@
       "since": 3,
       "added": "2026-12-03"
     },
+    "rci_websocket_open_with_callbacks": {
+      "returns": "char *",
+      "params": [
+        "RciClient *",
+        "const char *",
+        "const char *",
+        "const char *",
+        "RciEventCallback",
+        "RciMessageCallback",
+        "RciTextCallback",
+        "RciCloseCallback",
+        "void *"
+      ],
+      "since": 5,
+      "added": "2026-12-04"
+    },
+    "rci_websocket_open_with_options": {
+      "returns": "char *",
+      "params": [
+        "RciClient *",
+        "const char *",
+        "const char *",
+        "const char *"
+      ],
+      "since": 5,
+      "added": "2026-12-04"
+    },
     "rci_websocket_recv": {
       "returns": "char *",
       "params": [
@@ -266,6 +464,14 @@
       ],
       "since": 3,
       "added": "2026-12-03"
+    },
+    "rci_websocket_run": {
+      "returns": "char *",
+      "params": [
+        "RciClient *"
+      ],
+      "since": 5,
+      "added": "2026-12-04"
     },
     "rci_websocket_send": {
       "returns": "char *",
@@ -277,6 +483,17 @@
       ],
       "since": 3,
       "added": "2026-12-03"
+    },
+    "rci_websocket_send_kind": {
+      "returns": "char *",
+      "params": [
+        "RciClient *",
+        "void *",
+        "size_t",
+        "const char *"
+      ],
+      "since": 5,
+      "added": "2026-12-04"
     }
   }
 }

@@ -1,6 +1,6 @@
 # C# / .NET binding
 
-A C# binding for the rust-curl-impersonate C ABI (ABI v2) with `P/Invoke` from
+A C# binding for the rust-curl-impersonate C ABI (ABI v6) with `P/Invoke` from
 the BCL — no NuGet package, no native wrapper project.
 
 ```csharp
@@ -22,7 +22,7 @@ Console.WriteLine($"{reply.Status} {reply.Version}");
   GC finalizer cannot free it twice; `Client` is `IDisposable`.
 - **Errors**: `{"error": ...}` becomes `RciException`.
 - **Binary bodies**: `Reply.Content()` hex-decodes when `BodyIsText` is false.
-- **Binding without P/Invoke**: the 17 entry points are taken with
+- **Binding without P/Invoke**: the 27 entry points are taken with
   `dlopen(RTLD_NOW | RTLD_NODELETE)` + `dlsym` and called through
   `Marshal.GetDelegateForFunctionPointer`. CoreCLR's own P/Invoke loader unloads
   the library at process exit, which runs glibc's thread-local destructors

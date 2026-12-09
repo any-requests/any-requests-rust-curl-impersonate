@@ -1,6 +1,6 @@
 //go:build cgo
 
-// Package rci is a Go binding for the rust-curl-impersonate C ABI (ABI v3+).
+// Package rci is a Go binding for the rust-curl-impersonate C ABI (ABI v10+).
 //
 // The library is linked at build time by cgo; the process needs to find it at
 // run time (rpath / LD_LIBRARY_PATH / beside the executable). Build with:
@@ -27,6 +27,8 @@ package rci
 #include <stdlib.h>
 
 typedef struct RciClient RciClient;
+typedef struct RciRequestJob RciRequestJob;
+typedef struct RciTlsStream RciTlsStream;
 
 extern uint32_t rci_version(void);
 extern char *rci_targets(void);
@@ -43,18 +45,59 @@ extern char *rci_http3_get(const char * profile, const char * addr, const char *
 extern char *rci_client_last_headers(RciClient * handle);
 extern char *rci_client_activity(RciClient * handle);
 extern char *rci_client_cookies(RciClient * handle);
+extern char *rci_client_set_cookie(RciClient * handle, const char * cookie_json);
+extern char *rci_client_delete_cookies(RciClient * handle, const char * selector_json);
+extern char *rci_cookie_header(RciClient * handle, const char * url, const char * options_json);
+// ABI 9: the multipart boundary a profile\'s browser would use.
+extern char *rci_form_boundary(const char * profile, const char * style);
 extern char *rci_client_options(RciClient * handle);
 extern char *rci_client_terminate(RciClient * handle);
 extern char *rci_client_reset_terminate(RciClient * handle);
 extern char *rci_request_stream(RciClient * handle, const char * method, const char * url, const char * headers_json, const char * body, void * head, void * chunk, void * userdata);
+extern char *rci_request_stream_with_options(RciClient * handle, const char * method, const char * url, const char * options_json, void * head, void * chunk, void * userdata);
 extern char * rci_websocket_open(RciClient * handle, const char * url, const char * headers_json);
 extern char * rci_websocket_send(RciClient * handle, void * payload, size_t length, int binary);
 extern char * rci_websocket_recv(RciClient * handle);
 extern char * rci_websocket_close(RciClient * handle);
+extern char * rci_websocket_send_kind(RciClient * handle, void * payload, size_t length, const char * kind_json);
+extern char * rci_websocket_close_with(RciClient * handle, uint16_t code, const char * reason);
+extern char * rci_websocket_open_with_options(RciClient * handle, const char * url, const char * headers_json, const char * options_json);
 extern char *rci_request_with_options(RciClient * handle, const char * method, const char * url, const char * options_json);
+extern char *rci_request_upload(RciClient * handle, const char * method, const char * url, const char * options_json,
+                                long long (*read)(void * userdata, char * buffer, size_t capacity), void * userdata);
+extern RciRequestJob *rci_request_start(RciClient * handle, const char * method, const char * url, const char * options_json);
+extern char *rci_request_poll(RciRequestJob * job);
+extern char *rci_request_wait(RciRequestJob * job, uint64_t timeout_ms);
+extern void rci_request_job_free(RciRequestJob * job);
+extern char *rci_http3_stream(RciClient * handle, const char * addr, const char * method, const char * host, const char * path,
+                              const char * headers_json, const char * body, void * head, void * chunk, void * userdata);
+extern char *rci_websocket_open_with_callbacks(RciClient * handle, const char * url, const char * headers_json, const char * options_json,
+                                               void * on_open, void * on_message, void * on_error, void * on_close, void * userdata);
+extern char *rci_websocket_run(RciClient * handle);
+extern RciTlsStream *rci_tls_connect(const char * profile, const char * host, unsigned short port, const char * sni, const char * alpn_json);
+extern RciTlsStream *rci_tls_connect_with_ca(const char * profile, const char * host, unsigned short port, const char * sni,
+                                             const char * alpn_json, const char * ca_pem);
+extern int64_t rci_tls_read(RciTlsStream * stream, unsigned char * buffer, size_t length);
+extern int64_t rci_tls_write(RciTlsStream * stream, const unsigned char * buffer, size_t length);
+extern void rci_tls_shutdown(RciTlsStream * stream);
+extern void rci_tls_free(RciTlsStream * stream);
+extern char *rci_ftp_get(const char * profile, const char * url, const char * user, const char * password, const char * ca_pem);
+extern char *rci_protocol_run(const char * profile, const char * url, const char * action_json, const char * ca_pem);
 extern const char *rci_last_error(void);
 extern char *rci_load_fingerprints(const char * json);
 extern void rci_string_free(char * text);
+
+// The body source is a Go function exported below; cgo cannot hand a Go
+// function straight to a C function pointer, so this C shim takes the address.
+extern long long rciGoRead(void *userdata, char *buffer, size_t capacity);
+static char *rci_upload_go(RciClient *handle, const char *method, const char *url,
+                           const char *options, long long id) {
+    // `id` names a Go-side source in a registry. A Go pointer cannot cross
+    // into C when the value it points at holds further Go pointers (the
+    // cgo pointer-passing rule), and a ReadSource is an interface, so the
+    // registry is the only safe hand-off.
+    return rci_request_upload(handle, method, url, options, rciGoRead, (void *)id);
+}
 */
 import "C"
 
@@ -73,6 +116,7 @@ type (
 	cChar   = *C.char
 	cByte   = *C.uint8_t
 	cSize   = C.size_t
+	cJob    = *C.RciRequestJob
 )
 
 // takeString reads a NUL-terminated string the library returned and releases it.
@@ -198,8 +242,134 @@ func cRequestWithOptions(handle cHandle, method, url, options string) string {
 	return takeString(C.rci_request_with_options(handle, name, target, encoded))
 }
 
+//export rciGoRead
+func rciGoRead(userdata unsafe.Pointer, buffer *C.char, capacity C.size_t) C.longlong {
+	// The callback runs on the thread inside the C ABI; userdata is the id
+	// rci_upload_go put in, not a Go pointer.
+	holder := readHolder(int64(uintptr(userdata)))
+	if holder == nil {
+		return -1
+	}
+	written, err := holder.source.Read(unsafe.Slice((*byte)(unsafe.Pointer(buffer)), int(capacity)))
+	if err != nil {
+		holder.trouble = err
+		return -1
+	}
+	return C.longlong(written)
+}
+
+// cRequestUpload streams the body the source produces. The source lives in the
+// read registry for the duration of the call; only its id crosses into C.
+func cRequestUpload(handle cHandle, method, url, options string, source *goReadSource) string {
+	name, doneName := cstring(method)
+	defer doneName()
+	target, doneTarget := cstring(url)
+	defer doneTarget()
+	encoded, doneOptions := cstring(options)
+	defer doneOptions()
+	id := putReadHolder(source)
+	defer dropReadHolder(id)
+	text := takeString(C.rci_upload_go(handle, name, target, encoded, C.longlong(id)))
+	runtime.KeepAlive(source)
+	return text
+}
+
+func cJobStart(handle cHandle, method, url, options string) *C.RciRequestJob {
+	name, doneName := cstring(method)
+	defer doneName()
+	target, doneTarget := cstring(url)
+	defer doneTarget()
+	encoded, doneOptions := cstring(options)
+	defer doneOptions()
+	return C.rci_request_start(handle, name, target, encoded)
+}
+
+// cJobPoll returns the response text and whether the job has finished. A zero
+// pointer is the running signal; takeString would read it as the empty string,
+// which is the same as "finished with a NULL result".
+
+func cWSConnect(handle cHandle, url, headers, options string) string {
+	target, done := cstring(url)
+	defer done()
+	encoded, doneHeaders := cstring(headers)
+	defer doneHeaders()
+	settings, doneOptions := cstring(options)
+	defer doneOptions()
+	if options == "" {
+		return takeString(C.rci_websocket_open(handle, target, encoded))
+	}
+	return takeString(C.rci_websocket_open_with_options(handle, target, encoded, settings))
+}
+
+func cWSSendKind(handle cHandle, payload []byte, kind string) string {
+	var pointer *C.uchar
+	var length cSize
+	if len(payload) > 0 {
+		pointer = (*C.uchar)(unsafe.Pointer(&payload[0]))
+		length = cSize(len(payload))
+		defer runtime.KeepAlive(payload)
+	}
+	spec, done := cstring(kind)
+	defer done()
+	return takeString(C.rci_websocket_send_kind(handle, unsafe.Pointer(pointer), length, spec))
+}
+
+func cWSRecv(handle cHandle) string { return takeString(C.rci_websocket_recv(handle)) }
+
+func cWSCloseWith(handle cHandle, code int, reason string) string {
+	text, done := cstring(reason)
+	defer done()
+	return takeString(C.rci_websocket_close_with(handle, C.uint16_t(code), text))
+}
+
+func cJobPoll(job *C.RciRequestJob) (string, bool) {
+	pointer := C.rci_request_poll(job)
+	if pointer == nil {
+		return "", false
+	}
+	return takeString(pointer), true
+}
+
+// cJobWait blocks on rci_request_wait: the finished response text, or "" and
+// false when the timeout elapsed first.
+func cJobWait(job *C.RciRequestJob, timeoutMs uint64) (string, bool) {
+	pointer := C.rci_request_wait(job, C.uint64_t(timeoutMs))
+	if pointer == nil {
+		return "", false
+	}
+	return takeString(pointer), true
+}
+func cJobFree(job *C.RciRequestJob)        { C.rci_request_job_free(job) }
+
 func cClientOptions(handle cHandle) string { return takeString(C.rci_client_options(handle)) }
 func cClientCookies(handle cHandle) string { return takeString(C.rci_client_cookies(handle)) }
+
+func cSetCookie(handle cHandle, cookieJSON string) string {
+	encoded, done := cstring(cookieJSON)
+	defer done()
+	return takeString(C.rci_client_set_cookie(handle, encoded))
+}
+
+func cDeleteCookies(handle cHandle, selectorJSON string) string {
+	encoded, done := cstring(selectorJSON)
+	defer done()
+	return takeString(C.rci_client_delete_cookies(handle, encoded))
+}
+func cFormBoundary(profile, style string) string {
+	p, doneProfile := cstring(profile)
+	defer doneProfile()
+	st, doneStyle := cstring(style)
+	defer doneStyle()
+	return takeString(C.rci_form_boundary(p, st))
+}
+
+func cCookieHeader(handle cHandle, url, optionsJSON string) string {
+	u, doneURL := cstring(url)
+	defer doneURL()
+	o, doneOptions := cstring(optionsJSON)
+	defer doneOptions()
+	return takeString(C.rci_cookie_header(handle, u, o))
+}
 func cTerminate(handle cHandle) string     { return takeString(C.rci_client_terminate(handle)) }
 func cResetTerminate(handle cHandle) string { return takeString(C.rci_client_reset_terminate(handle)) }
 
@@ -215,8 +385,8 @@ func cLoadFingerprints(document string) string {
 // loadAt is Load for the cgo build: the symbols are linked at build time, so
 // there is nothing to open. It only confirms the library is the expected ABI.
 func loadAt(path string) error {
-	if cVersion() < 2 {
-		return fmt.Errorf("library at %s reports ABI %d, this binding needs >= 2", path, cVersion())
+	if cVersion() < 4 {
+		return fmt.Errorf("library at %s reports ABI %d, this binding needs >= 4", path, cVersion())
 	}
 	return nil
 }

@@ -71,10 +71,10 @@ namespace RciTests
                     .Select(match => match.Value)
                     .Where(name => binding.Contains($"Function(\"{name}\")"))
                     .Distinct().ToList();
-                Check("every function rci.h declares is imported",
+                Check("51 functions are imported",
                       declared.Except(bound).Any() == false,
                       string.Join(", ", declared.Except(bound)));
-                Check("rci.h exposes 27 functions", declared.Count == 27, declared.Count.ToString());
+                Check("rci.h exposes 51 functions", declared.Count == 51, declared.Count.ToString());
             }
             else
             {
@@ -95,6 +95,10 @@ namespace RciTests
                 var info = library.ProfileInfo("chrome150");
                 Check("profile family", info["family"].GetString() == "chrome", info["family"].ToString());
                 Check("chrome150 has http3", info["has_http3"].GetBoolean());
+                Check("form_boundary names the webkit shape", library.FormBoundary("chrome150").StartsWith("------WebKitFormBoundary"));
+                Check("form_boundary names the firefox shape", library.FormBoundary("firefox147").StartsWith("------geckoformboundary"));
+                try { library.FormBoundary("okhttp4_android"); Check("a profile with no boundary raises", false); }
+                catch (RciException error) { Check("a profile with no boundary raises", Regex.IsMatch(error.Message, "no form_boundary"), error.Message); }
                 Expect<RciException>("an unknown profile throws", "unknown profile",
                     () => library.ProfileInfo("definitely-not-a-profile"));
 
@@ -123,10 +127,7 @@ namespace RciTests
                       reflected.GetProperty("headers").GetProperty("x-marker").GetString() == "csharp");
                 Check("POST body arrived", reflected.GetProperty("body").GetString() == "{\"a\":1}");
 
-                // Options is a typed struct, so an unknown key cannot be
-                // expressed through it; this checks the library's own refusal
-                // through the raw options document instead.
-                Expect<RciException>("an unknown option throws", "invalid options",
+                Expect<RciException>("an invalid option throws", "invalid options",
                     () => library.Client("chrome150", new Options { Proxy = "http://127.0.0.1:1", TimeoutMs = -1 }));
                 using var typed = library.Client("chrome150", new Options
                 {
@@ -135,10 +136,33 @@ namespace RciTests
                 });
                 Check("a known option is accepted", true);
 
+                using var modernOptions = library.Client("chrome150", new Options
+                {
+                    Proxies = new Dictionary<string, string> { ["all"] = "http://127.0.0.1:1" },
+                    ProxyAuth = new List<string> { "user", "pass" },
+                    NoSystemProxy = true,
+                    EchConfig = "AAAA",
+                });
+                var recorded = JsonDocument.Parse(modernOptions.Options()).RootElement.GetProperty("options");
+                Check("proxies reach the handle",
+                      recorded.GetProperty("proxies").GetProperty("all").GetString() == "http://127.0.0.1:1");
+                Check("proxy_auth reaches the handle",
+                      recorded.GetProperty("proxy_auth")[1].GetString() == "pass");
+                Check("no_system_proxy reaches the handle", recorded.GetProperty("no_system_proxy").GetBoolean());
+                Check("ech_config reaches the handle", recorded.GetProperty("ech_config").GetString() == "AAAA");
+                Expect<RciException>("Extra is verbatim and the library refuses a typo", "unknown field",
+                    () => library.Client("chrome150", new Options { Extra = new Dictionary<string, object?> { ["timeoutms"] = 1000 } }));
+
                 // -- redirect policy ---------------------------------------
                 var redirect = library.Get("chrome150", Base + "/redirect");
-                Check("a redirect comes back as 302", redirect.Status == 302, redirect.Status.ToString());
-                Check("Location is present", redirect.Header("Location") is not null);
+                Check("a redirect is followed by default", redirect.Status == 200, redirect.Status.ToString());
+                Check("the final URL is index.html", redirect.Url.EndsWith("/index.html"), redirect.Url);
+                using (var stopping = library.Client("chrome150", new Options { FollowRedirects = false }))
+                {
+                    var stopped = stopping.Get(Base + "/redirect");
+                    Check("FollowRedirects=false returns the 3xx", stopped.Status == 302, stopped.Status.ToString());
+                    Check("Location is present", stopped.Header("Location") is not null);
+                }
                 // The client is disposed before the exception propagates. `using var`
                 // inside the Expect lambda holds it until the lambda's scope unwinds,
                 // which is after the assertion helper has re-thrown; the handle then
@@ -192,6 +216,60 @@ namespace RciTests
                 Check("last headers are introspectable", client.LastHeaders().Count > 0);
                 client.Dispose();
                 Expect<RciException>("a disposed client throws", "closed", () => client.Get(Base + "/index.html"));
+
+                // -- ABI 5: streaming upload and background jobs -------------
+                using (var uploader = library.Client("chrome150"))
+                {
+                    var pieces = new Queue<byte[]?>(new byte[]?[]
+                    {
+                        System.Text.Encoding.UTF8.GetBytes("hello "),
+                        Array.Empty<byte>(),
+                        System.Text.Encoding.UTF8.GetBytes("streamed "),
+                        System.Text.Encoding.UTF8.GetBytes("body"),
+                        null,
+                    });
+                    var uploaded = uploader.RequestUpload("POST", Base + "/echo", () => pieces.Dequeue());
+                    using var uploadEcho = JsonDocument.Parse(uploaded.Text);
+                    Check("a streamed upload arrives whole",
+                          uploadEcho.RootElement.GetProperty("body").GetString() == "hello streamed body",
+                          uploadEcho.RootElement.GetProperty("body").GetString());
+                    Check("the server saw chunked framing",
+                          uploadEcho.RootElement.GetProperty("headers").GetProperty("transfer-encoding").GetString() == "chunked");
+                    Expect<RciException>("a failing producer raises its own exception", "the producer broke", () =>
+                    {
+                        var broken = new Queue<byte[]>(new[] { System.Text.Encoding.UTF8.GetBytes("first") });
+                        uploader.RequestUpload("POST", Base + "/echo", () =>
+                        {
+                            if (broken.Count > 0) return broken.Dequeue();
+                            throw new RciException("the producer broke");
+                        });
+                    });
+                    Expect<RciException>("a second body source is refused", "cannot be combined", () =>
+                        uploader.RequestUpload("POST", Base + "/echo", () => System.Text.Encoding.UTF8.GetBytes("x"),
+                            new { json = new { a = 1 } }));
+                }
+
+                using (var jobbed = library.Client("chrome150"))
+                {
+                    using var job = jobbed.Start("GET", Base + "/index.html");
+                    var jobReply = job.Wait();
+                    Check("a background job returns the reply", jobReply.Status == 200, jobReply.Status.ToString());
+                }
+
+                // -- cookie jar writes (ABI 5) -------------------------------
+                using (var cookied = library.Client("chrome150"))
+                {
+                    cookied.SetCookie("sid", "manual");
+                    Check("a manually set cookie is in the jar", cookied.Cookies().Contains("\"name\":\"sid\""),
+                          cookied.Cookies());
+                    Check("a manually set cookie is sent",
+                          JsonDocument.Parse(cookied.Get(Base + "/echo").Text).RootElement.GetProperty("headers")
+                              .GetProperty("cookie").GetString()!.Contains("sid=manual"));
+                    Check("deleting by name removes one", cookied.DeleteCookies("sid") == 1);
+                    cookied.SetCookie("a", "1");
+                    cookied.SetCookie("b", "2");
+                    Check("deleting all removes the rest", cookied.DeleteCookies() == 2);
+                }
 
                 // -- runtime registration -----------------------------------
                 library.LoadFingerprints(

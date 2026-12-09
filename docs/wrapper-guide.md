@@ -2,8 +2,8 @@
 
 本文回答「我要在 rust-curl-impersonate 上面再做一个语言级/框架级封装，该怎么做」。
 `docs/embedding.md` 讲的是「怎么调用」（函数表、各语言示例）；本文讲的是
-**选哪条路径、封装层要补什么、哪些地方会踩坑**。文中每个数字都是 2026-11-27
-在本机 `target/release/librust_curl_impersonate_ffi.so`（ABI 2）上实测的。
+**选哪条路径、封装层要补什么、哪些地方会踩坑**。文中每个数字都是 2026-12-03
+在本机 `target/release/librust_curl_impersonate_ffi.so`（ABI 5）上实测的。
 
 ---
 
@@ -30,22 +30,40 @@
 
 ## 2. C ABI 能给你什么，不能给你什么
 
-ABI 4 有 27 个函数（逐函数参考见 `docs/native-api.md`，摘要见 `docs/embedding.md` §2）。封装的**能力边界**就在这张
+ABI 10 有 51 个函数（逐函数参考见 `docs/native-api.md`，摘要见 `docs/embedding.md` §2）。封装的**能力边界**就在这张
 表上，先看清再决定要不要自己加函数：
 
-**有：** 48 个预置 + 库里全部记录的枚举与元数据、带选项建句柄（超时/代理/默认头/
+**有：** 51 个函数中包含 `rci_cookie_header`（curl_cffi 的 `Cookie` 线上顺序与 scope 过滤，绑定不必再自己拼），48 个预置 + 库里全部记录的枚举与元数据、流式上传（`rci_request_upload` 从回调拉 body）、后台任务（`rci_request_start`/`poll`/`wait`/`job_free`，`wait` 在库里用条件变量阻塞，绑定不必自己写轮询+睡眠+截止）、带选项建句柄（超时/代理/默认头/
 重定向策略/cookie 拆分/http1_only）、带逐请求头与任意方法的请求、二进制安全响应
 （非 UTF-8 走十六进制）、一次性 GET、HTTP/3 GET、最近响应头、cookie 变更与
 重定向历史、运行时注册指纹记录、句柄释放、线程局部错误串。
 
-**没有（要用 Rust API）：** `ClientBuilder` 上约 60 个指纹旋钮（cipher/曲线/签名
-算法顺序、扩展顺序、GREASE、ALPS、ECH grease、证书压缩、HTTP/2 SETTINGS、
-HTTP/3 传输参数、multipart 边界、WebSocket 某一路的头与 TLS）、WebSocket 升级、
-multipart 表单、流式响应、自定义根证书、mTLS 客户端证书、`VersionPool` 版本池、
-Provider 注册表除「追加一份 JSON」以外的操作。
+**没有（要用 Rust API）：** `VersionPool` 版本池、Provider 注册表除「追加一份 JSON」
+以外的操作、`rci_tls_*` 之外的自定义协议栈接线。指纹旋钮（cipher/曲线/签名算法顺序、
+扩展顺序、GREASE、ALPS、ECH、证书压缩、HTTP/2 SETTINGS、HTTP/3 传输参数、multipart
+边界、WebSocket 某一路的头与 TLS）经 `options_json` 的键都能设；multipart、流式响应、
+自定义根证书、mTLS 客户端证书、WebSocket 升级也都有对应函数。
 
 封装到需要上面任何一项时，两条路：**在 Rust 侧加函数扩 ABI**（推荐，见 §7），
 或者由封装层起一个 Rust 小进程/插件做这些事（不推荐，理由同 §1）。
+
+### 2.1 curl_cffi 的参数翻译已下沉到 ABI（ABI 10/11）
+
+`requests` 形状的封装层最容易各自写一遍的，是「把 curl_cffi 的参数换成本项目的键」：
+`timeout=` 秒 → `timeout_ms`、`verify=False` → `insecure`、`cert=` 路径 → base64 PEM、
+`extra_fp=` 数据类 → 逐旋钮、`extra_fp` 的 `allow_redirects` 数字 → 名字、dict 形态的
+`headers`/`params`/`form`/`cookies`、`files=` 的 `{"name": (file_name, bytes)}`、
+`http_version` 的 `CURL_HTTP_VERSION_*` 数字、`trust_env=False`、`RetryStrategy` 对象。
+这些现在都由 ABI 在**同一个地方**翻译，所以封装层可以直接把调用者的原始 kwargs 交给：
+
+- 顶层键（不带 `curl_cffi` 包一层）：`timeout`、`cert`、`verify`、`allow_redirects`/
+  `follow`、`extra_fp`、`base_url`、`proxy`/`proxies`/`proxy_auth`，句柄上再加
+  `trust_env`、`retry`（对象或整数）、`allow_redirects`；
+- 或整个塞进 `"curl_cffi": {...}`，语义相同；显式顶层键覆盖展开结果。
+
+仍然**只在语言侧**、ABI 不做的事：`impersonate=` 名字解析（其实只是传 profile 名）、
+`data=` 的 bytes 走 base64、`content=` 的流式上传接线、以及各语言的异常类型映射
+（用响应里的 `kind`）。不必再做的是重复一遍参数翻译——那是语言无关的，已在 Rust。
 
 ---
 
@@ -81,9 +99,11 @@ body 走十六进制再解码，一次 14 ms（含 JSON 解析），没有截断
 
 - 传输层会自动解 gzip/brotli/zstd（前提是 profile 本身广告了 `accept-encoding`），
   返回的头里**没有** `content-encoding` 与 `content-length`，body 是解压后的。
-- 服务端返回 3xx 时，默认**不跟随**（返回 `status: 302` 和 `location` 头）。
-  要跟随必须传 `follow_safe`；`follow_redirects` 目前**不改变行为**，封装里不要
-  把它当成开关暴露出去，或者干脆不映射这个键。
+- 服务端返回 3xx 时，默认**跟随**（与 curl_cffi 的 `allow_redirects=True` 一致）：
+  最终响应在 `url` 里给出，`rci_client_activity().redirects` 记录每一跳。
+  `follow_redirects: false` 让它停在第一个 3xx（返回 `status: 302` 和
+  `location` 头）；`follow_safe: true` 在跟随的同时拒绝私网/回环目标，
+  `max_redirects` 限制跳数（默认 30）。
 
 ### 3.3 错误模型
 
@@ -133,9 +153,9 @@ python3 bindings/ffi/python/testserver.py 8765 &
 - **静态链接**：`g++ -x c main.c -x none -L … -l:librust_curl_impersonate_ffi.a -lpthread -ldl -lm`
   实测产出一个 42 MB 的单文件；`.a` 未 strip 时 115 MB，`strip --strip-debug` 后 51.5 MB，
   归档里已处理过。
-- **Python**：`bindings/ffi/python/rci_bindings.py` 加载时直接解析 `rci.h`，24 条签名
-  自动到位；19 个用例 + 1 个可选 HTTP/3 用例。
-- **Java**：`bindings/ffi/java` 是独立 Maven 工程，JNA + 零 JSON 依赖，16 个 JUnit 用例。
+- **Python**：`bindings/ffi/python/rci_bindings.py` 加载时直接解析 `rci.h`，头文件里的签名
+  自动到位；22 个用例 + 1 个可选 HTTP/3 用例。
+- **Java**：`bindings/ffi/java` 是独立 Maven 工程，JNA + 零 JSON 依赖，21 个 JUnit 用例（1 个联网用例默认跳过）。
 - **Node**：`koffi` 3.3.8 实测同步调用返回 200；`fn.async(...)` 还能把调用挪到
   线程池，实测 250 ms 的请求期间主线程定时器照常触发（回调式或 `await` 包装均可）。
 - **Go**：cgo 编译器会**拒绝**把 `void *` 传回 `void *` 形参，所以句柄的 C 类型
@@ -150,7 +170,7 @@ python3 bindings/ffi/python/testserver.py 8765 &
 
 验证指纹是否正确：`chrome150` 对 `https://tls.peet.ws/api/all` 应得到
 `ja4 = t13d1516h2_8daaf6152771_d8a2da3f94cd`、
-`akamai = 1:65536;2:0;4:6291456;6:262144|15597570|0|m,s,a,p`。对不上说明封装里
+`akamai = 1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p`。对不上说明封装里
 `profile` 没传到。
 
 ---
@@ -166,8 +186,8 @@ python3 bindings/ffi/python/testserver.py 8765 &
   多租户场景要么一句柄一租户，要么在封装层自己维护 cookie 并用逐请求头
   （`rci_request_with` 的 `headers_json`）显式带上。
 
-重定向历史同理只挂在句柄上（`rci_client_activity` 的 `redirects`），且只有
-`follow_safe` 打开时才有记录。
+重定向历史同理只挂在句柄上（`rci_client_activity` 的 `redirects`）；默认跟随，
+因此每次跳转都有记录，`follow_redirects: false` 时才为空。
 
 ---
 

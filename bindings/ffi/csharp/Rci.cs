@@ -1,4 +1,4 @@
-// A C# binding for the rust-curl-impersonate C ABI (ABI v2), with P/Invoke
+// A C# binding for the rust-curl-impersonate C ABI (ABI v10), with P/Invoke
 // from the BCL — no NuGet package, no native wrapper.
 //
 //     using Rci;
@@ -13,7 +13,7 @@
 // is the opposite — borrowed, so `[MarshalAs(UnmanagedType.LPUTF8Str)]` is
 // safe and correct.
 //
-// The 17 declarations are checked against rci.h by the test project.
+// The declarations are checked against rci.h by the test project.
 
 using System;
 using System.Collections.Generic;
@@ -40,6 +40,10 @@ namespace Rci
         public List<string[]> Headers { get; init; } = new();
         public string Body { get; init; } = "";
         public bool BodyIsText { get; init; } = true;
+        /// <summary>The final text (ABI 9); body when UTF-8, else the charset decode.</summary>
+        public string DecodedText { get; init; } = "";
+        /// <summary>The raw body bytes, standard base64 (ABI 9).</summary>
+        public string BodyBase64 { get; init; } = "";
         /// <summary>The raw JSON, for anything this projection omits.</summary>
         public string Json { get; init; } = "";
 
@@ -48,6 +52,7 @@ namespace Rci
         {
             get
             {
+                if (DecodedText.Length > 0) return DecodedText;
                 if (!BodyIsText) throw new RciException("body is binary; call Content()");
                 return Body;
             }
@@ -59,6 +64,7 @@ namespace Rci
         /// </summary>
         public byte[] Content()
         {
+            if (BodyBase64.Length > 0) return Convert.FromBase64String(BodyBase64);
             if (BodyIsText) return Encoding.UTF8.GetBytes(Body);
             return Convert.FromHexString(Body);
         }
@@ -74,17 +80,28 @@ namespace Rci
         }
     }
 
-    /// <summary>Options mapped to rci_client_new_with_options. Null means "unset".</summary>
+    /// <summary>
+    /// Options mapped to rci_client_new_with_options. Null means "unset".
+    /// <see cref="Extra"/> carries any other handle option from rci.h verbatim
+    /// (snake_case), so an option added to a later ABI needs no new binding.
+    /// </summary>
     public sealed class Options
     {
         public int? TimeoutMs { get; set; }
         public string? Proxy { get; set; }
+        public Dictionary<string, string>? Proxies { get; set; }
+        public List<string>? ProxyAuth { get; set; }
         public bool? FollowRedirects { get; set; }
         public bool? FollowSafe { get; set; }
         public int? PoolMaxIdlePerHost { get; set; }
         public List<string[]>? Headers { get; set; }
         public bool? SplitCookies { get; set; }
         public bool? Http1Only { get; set; }
+        public bool? NoSystemProxy { get; set; }
+        public bool? DefaultHeaders { get; set; }
+        public bool? BaseHeaders { get; set; }
+        public string? EchConfig { get; set; }
+        public Dictionary<string, object?>? Extra { get; set; }
     }
 
     /// <summary>One handle: a profile, a connection pool and a cookie jar. Dispose it once.</summary>
@@ -137,6 +154,69 @@ namespace Rci
             return Library.Decode(Library.TakeString(pointer), "request_with_options");
         }
 
+        /// <summary>
+        /// One request whose body the producer yields while it is sent
+        /// (rci_request_upload). The producer returns the next chunk as a
+        /// byte array, or null to end the body; an exception it throws stops
+        /// the upload and is re-thrown here. `options` is the RequestWithOptions
+        /// object and must not name a second body source.
+        /// </summary>
+        public Reply RequestUpload(string method, string url, Func<byte[]?> producer, object? options = null)
+        {
+            Check();
+            var optionsJson = options is null ? null : JsonSerializer.Serialize(options);
+            Exception? stopped = null;
+            Native.ReadFn read = (userdata, buffer, capacity) =>
+            {
+                try
+                {
+                    for (;;)
+                    {
+                        var chunk = producer();
+                        if (chunk is null) return 0;
+                        if (chunk.Length == 0) continue;
+                        if ((nuint)chunk.Length > capacity)
+                        {
+                            throw new RciException(
+                                $"an upload chunk is {chunk.Length} bytes, over the {capacity}-byte callback buffer");
+                        }
+                        Marshal.Copy(chunk, 0, buffer, chunk.Length);
+                        return chunk.Length;
+                    }
+                }
+                catch (Exception error)
+                {
+                    // The ABI only reports the negative return; the exception
+                    // itself is the cause and is re-thrown below.
+                    stopped = error;
+                    return -1;
+                }
+            };
+            var address = Marshal.GetFunctionPointerForDelegate(read);
+            var pointer = Native.WithUtf8(method, m => Native.WithUtf8(url, u =>
+                Native.WithUtf8(optionsJson, o => Native.rci_request_upload(_handle, m, u, o, address, IntPtr.Zero))));
+            var text = Library.TakeString(pointer);
+            // The unmanaged pointer stays valid only while the delegate is
+            // reachable; the producer may also own state the GC must not collect.
+            GC.KeepAlive(read);
+            if (stopped is not null) throw stopped;
+            return Library.Decode(text, "request_upload");
+        }
+
+        /// <summary>
+        /// Starts a request on the library's own thread (rci_request_start).
+        /// Caller polls the returned job and disposes it.
+        /// </summary>
+        public Job Start(string method, string url, object? options = null)
+        {
+            Check();
+            var optionsJson = options is null ? null : JsonSerializer.Serialize(options);
+            var pointer = Native.WithUtf8(method, m => Native.WithUtf8(url, u =>
+                Native.WithUtf8(optionsJson, o => Native.rci_request_start(_handle, m, u, o))));
+            if (pointer == IntPtr.Zero) throw new RciException("rci_request_start returned NULL");
+            return new Job(pointer);
+        }
+
         /// <summary>The options the handle was built from, as the raw JSON.</summary>
         public string Options()
         {
@@ -154,6 +234,37 @@ namespace Rci
             // expires}]}` is nested, which `DecodeObject` (a flat string list)
             // cannot read; the JSON is returned for the caller to deserialize.
             return Library.TakeString(Native.rci_client_cookies(_handle));
+        }
+
+        /// <summary>Add or replace one cookie in the jar.</summary>
+        public void SetCookie(string name, string value, string domain = "", string path = "/",
+            bool secure = false, bool httpOnly = false, long expires = 0)
+        {
+            Check();
+            var payload = JsonSerializer.Serialize(new
+            {
+                name, value, domain, path, secure, http_only = httpOnly, expires,
+            });
+            var text = Native.WithUtf8(payload, json =>
+                Library.TakeString(Native.rci_client_set_cookie(_handle, json)));
+            Library.DecodeObject(text, "set_cookie");
+        }
+
+        /// <summary>Remove cookies by name (all scopes), an exact key, or all when name is null.</summary>
+        public int DeleteCookies(string? name = null, string? domain = null, string? path = null)
+        {
+            Check();
+            var selector = name is null
+                ? JsonSerializer.Serialize(new { all = true })
+                : JsonSerializer.Serialize(new { name, domain, path });
+            var text = Native.WithUtf8(selector, json =>
+                Library.TakeString(Native.rci_client_delete_cookies(_handle, json)));
+            using var reply = JsonDocument.Parse(text);
+            if (reply.RootElement.TryGetProperty("error", out var error))
+            {
+                throw new RciException(error.GetString() ?? "delete_cookies failed");
+            }
+            return reply.RootElement.GetProperty("removed").GetInt32();
         }
 
         /// <summary>Stops an in-flight request on another thread. Throws on {"error": ...}.</summary>
@@ -304,6 +415,10 @@ namespace Rci
             var body = root.TryGetProperty("body", out var bodyValue) ? bodyValue.GetString() : "";
             var bodyIsText = !root.TryGetProperty("body_is_text", out var textValue)
                              || textValue.ValueKind != JsonValueKind.False;
+            var decodedText = root.TryGetProperty("decoded_text", out var decodedValue) && decodedValue.ValueKind == JsonValueKind.String
+                              ? decodedValue.GetString() ?? "" : "";
+            var bodyBase64 = root.TryGetProperty("body_base64", out var base64Value) && base64Value.ValueKind == JsonValueKind.String
+                             ? base64Value.GetString() ?? "" : "";
             var headers = new List<string[]>();
             if (root.TryGetProperty("headers", out var headersValue) && headersValue.ValueKind == JsonValueKind.Array)
             {
@@ -322,12 +437,29 @@ namespace Rci
                 Url = url ?? "",
                 Body = body ?? "",
                 BodyIsText = bodyIsText,
+                DecodedText = decodedText,
+                BodyBase64 = bodyBase64,
                 Headers = headers,
                 Json = text,
             };
         }
 
         public List<string> Targets() => DecodeStrings(TakeString(Native.rci_targets()), "targets");
+
+        /// <summary>The multipart boundary a profile's browser would use (ABI 9).</summary>
+        public string FormBoundary(string profile, string? style = null)
+        {
+            var pointer = Native.WithUtf8(profile, p =>
+                style is null
+                    ? Native.rci_form_boundary(p, IntPtr.Zero)
+                    : Native.WithUtf8(style, s => Native.rci_form_boundary(p, s)));
+            var reply = DecodeObjectOfElements(TakeString(pointer), "form_boundary");
+            if (reply.TryGetValue("error", out var error))
+            {
+                throw new RciException(error.GetString() ?? "unknown error");
+            }
+            return reply["boundary"].GetString() ?? "";
+        }
 
         public List<string> Profiles() => DecodeStrings(TakeString(Native.rci_profiles()), "profiles");
 
@@ -409,30 +541,33 @@ namespace Rci
             }
         }
 
-        private static readonly Dictionary<string, string> OptionKeys = new()
-        {
-            ["timeout_ms"] = nameof(Options.TimeoutMs),
-            ["proxy"] = nameof(Options.Proxy),
-            ["follow_redirects"] = nameof(Options.FollowRedirects),
-            ["follow_safe"] = nameof(Options.FollowSafe),
-            ["pool_max_idle_per_host"] = nameof(Options.PoolMaxIdlePerHost),
-            ["headers"] = nameof(Options.Headers),
-            ["split_cookies"] = nameof(Options.SplitCookies),
-            ["http1_only"] = nameof(Options.Http1Only),
-        };
-
         private static string? EncodeOptions(Options? options)
         {
             if (options is null) return null;
-            var payload = new Dictionary<string, object>();
+            var payload = new Dictionary<string, object?>();
             if (options.TimeoutMs is { } timeout) payload["timeout_ms"] = timeout;
             if (options.Proxy is { } proxy) payload["proxy"] = proxy;
+            if (options.Proxies is { Count: > 0 } proxies) payload["proxies"] = proxies;
+            if (options.ProxyAuth is { Count: > 0 } auth) payload["proxy_auth"] = auth;
             if (options.FollowRedirects is { } follow) payload["follow_redirects"] = follow;
             if (options.FollowSafe is { } safe) payload["follow_safe"] = safe;
             if (options.PoolMaxIdlePerHost is { } idle) payload["pool_max_idle_per_host"] = idle;
             if (options.Headers is { Count: > 0 } headers) payload["headers"] = headers;
             if (options.SplitCookies is { } split) payload["split_cookies"] = split;
             if (options.Http1Only is { } http1) payload["http1_only"] = http1;
+            if (options.NoSystemProxy is { } noProxy) payload["no_system_proxy"] = noProxy;
+            if (options.DefaultHeaders is { } defaultHeaders) payload["default_headers"] = defaultHeaders;
+            if (options.BaseHeaders is { } baseHeaders) payload["base_headers"] = baseHeaders;
+            if (options.EchConfig is { } ech) payload["ech_config"] = ech;
+            if (options.Extra is { } extra)
+            {
+                foreach (var (key, value) in extra)
+                {
+                    if (payload.ContainsKey(key))
+                        throw new RciException($"Extra key '{key}' is already set by a typed field");
+                    payload[key] = value;
+                }
+            }
             return payload.Count == 0 ? null : JsonSerializer.Serialize(payload);
         }
 
@@ -475,7 +610,7 @@ namespace Rci
     }
 
     /// <summary>
-    /// The 17 entry points, bound with dlopen/dlsym rather than P/Invoke.
+    /// The 27 entry points, bound with dlopen/dlsym rather than P/Invoke.
     ///
     /// P/Invoke was the obvious way to write this and the wrong one: CoreCLR
     /// loads the library through its own loader and unloads it at process exit.
@@ -490,6 +625,49 @@ namespace Rci
     /// The declarations mirror rci.h; the test project compares the 17 names
     /// against the header.
     /// </summary>
+    /// <summary>
+    /// A request running off the calling thread. Poll returns null while it
+    /// runs and the reply once finished; disposing a running job detaches it,
+    /// so the request finishes in the background and its reply is dropped.
+    /// </summary>
+    public sealed class Job : IDisposable
+    {
+        private IntPtr _handle;
+        private int _disposed;
+        private Reply? _reply;
+
+        internal Job(IntPtr handle) => _handle = handle;
+
+        /// <summary>null while the job runs, the reply once finished.</summary>
+        public Reply? Poll()
+        {
+            if (_reply is not null) return _reply;
+            if (Volatile.Read(ref _disposed) != 0) throw new RciException("the job is disposed");
+            var pointer = Native.rci_request_poll(_handle);
+            if (pointer == IntPtr.Zero) return null;
+            _reply = Library.Decode(Library.TakeString(pointer), "request_poll");
+            return _reply;
+        }
+
+        /// <summary>Blocks until the reply is ready (30 s cap), on the library's condition variable.</summary>
+        public Reply Wait(int timeoutMs = 30_000)
+        {
+            if (_reply is not null) return _reply;
+            if (Volatile.Read(ref _disposed) != 0) throw new RciException("the job is disposed");
+            var pointer = Native.rci_request_wait(_handle, (ulong)Math.Max(1, timeoutMs));
+            if (pointer == IntPtr.Zero) throw new RciException($"the job did not finish within {timeoutMs / 1000} s");
+            _reply = Library.Decode(Library.TakeString(pointer), "request_wait");
+            return _reply;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            Native.rci_request_job_free(_handle);
+            _handle = IntPtr.Zero;
+        }
+    }
+
     internal static class Native
     {
         private const int RtldNow = 2;
@@ -535,14 +713,30 @@ namespace Rci
         private delegate IntPtr FiveStringFn(IntPtr a, IntPtr b, IntPtr c, IntPtr d, IntPtr e);
         private delegate IntPtr FourStringFn(IntPtr a, IntPtr b, IntPtr c, IntPtr d);
         private delegate IntPtr OneHandleFn(IntPtr handle);
+        private delegate IntPtr HandleU64Fn(IntPtr handle, ulong value);
         private delegate IntPtr TwoHandleStringFn(IntPtr handle, IntPtr text);
         private delegate void OneHandleVoidFn(IntPtr handle);
         private delegate void OnePointerVoidFn(IntPtr pointer);
         private delegate IntPtr LastErrorFn();
         private delegate IntPtr StreamFn(IntPtr handle, IntPtr method, IntPtr url, IntPtr headers,
             IntPtr body, IntPtr head, IntPtr chunk, IntPtr userdata);
+        private delegate IntPtr StreamOptionsFn(IntPtr handle, IntPtr method, IntPtr url, IntPtr options,
+            IntPtr head, IntPtr chunk, IntPtr userdata);
         private delegate IntPtr ThreePointerStringFn(IntPtr handle, IntPtr first, IntPtr second);
         private delegate IntPtr SendFn(IntPtr handle, IntPtr payload, nuint length, int binary);
+        private delegate IntPtr UploadFn(IntPtr handle, IntPtr method, IntPtr url, IntPtr options,
+            IntPtr read, IntPtr userdata);
+        private delegate void JobFreeFn(IntPtr job);
+        private delegate IntPtr SendKindFn(IntPtr handle, IntPtr payload, nuint length, IntPtr kind);
+        private delegate IntPtr CloseWithFn(IntPtr handle, ushort code, IntPtr reason);
+        private delegate IntPtr OpenWithOptionsFn(IntPtr handle, IntPtr url, IntPtr headers, IntPtr options);
+        private delegate IntPtr Http3StreamFn(IntPtr handle, IntPtr addr, IntPtr method, IntPtr host, IntPtr path,
+            IntPtr headers, IntPtr body, IntPtr head, IntPtr chunk, IntPtr userdata);
+        private delegate IntPtr OpenWithCallbacksFn(IntPtr handle, IntPtr url, IntPtr headers, IntPtr options,
+            IntPtr onOpen, IntPtr onMessage, IntPtr onError, IntPtr onClose, IntPtr userdata);
+        private delegate IntPtr TlsConnectFn(IntPtr profile, IntPtr host, ushort port, IntPtr sni, IntPtr alpn);
+        private delegate IntPtr TlsConnectWithCaFn(IntPtr profile, IntPtr host, ushort port, IntPtr sni, IntPtr alpn, IntPtr caPem);
+        private delegate long TlsIoFn(IntPtr stream, IntPtr buffer, nuint length);
 
         internal static uint rci_version() => Marshal.GetDelegateForFunctionPointer<VersionFn>(Function("rci_version"))();
         internal static IntPtr rci_targets() => Marshal.GetDelegateForFunctionPointer<NoArgStringFn>(Function("rci_targets"))();
@@ -565,15 +759,63 @@ namespace Rci
         // ABI 3. The two stream callbacks are raw function pointers; a managed
         // caller marshals them with Marshal.GetFunctionPointerForDelegate.
         internal static IntPtr rci_request_stream(IntPtr handle, IntPtr method, IntPtr url, IntPtr headers, IntPtr body, IntPtr head, IntPtr chunk, IntPtr userdata) => Marshal.GetDelegateForFunctionPointer<StreamFn>(Function("rci_request_stream"))(handle, method, url, headers, body, head, chunk, userdata);
+        internal static IntPtr rci_request_stream_with_options(IntPtr handle, IntPtr method, IntPtr url, IntPtr options, IntPtr head, IntPtr chunk, IntPtr userdata) => Marshal.GetDelegateForFunctionPointer<StreamOptionsFn>(Function("rci_request_stream_with_options"))(handle, method, url, options, head, chunk, userdata);
         internal static IntPtr rci_websocket_open(IntPtr handle, IntPtr url, IntPtr headers) => Marshal.GetDelegateForFunctionPointer<ThreePointerStringFn>(Function("rci_websocket_open"))(handle, url, headers);
         internal static IntPtr rci_websocket_send(IntPtr handle, IntPtr payload, nuint length, int binary) => Marshal.GetDelegateForFunctionPointer<SendFn>(Function("rci_websocket_send"))(handle, payload, length, binary);
         internal static IntPtr rci_websocket_recv(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_websocket_recv"))(handle);
         internal static IntPtr rci_websocket_close(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_websocket_close"))(handle);
         internal static IntPtr rci_client_cookies(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_client_cookies"))(handle);
+        internal static IntPtr rci_client_set_cookie(IntPtr handle, IntPtr cookie) => Marshal.GetDelegateForFunctionPointer<TwoHandleStringFn>(Function("rci_client_set_cookie"))(handle, cookie);
+        internal static IntPtr rci_client_delete_cookies(IntPtr handle, IntPtr selector) => Marshal.GetDelegateForFunctionPointer<TwoHandleStringFn>(Function("rci_client_delete_cookies"))(handle, selector);
+        internal static IntPtr rci_cookie_header(IntPtr handle, IntPtr url, IntPtr options) => Marshal.GetDelegateForFunctionPointer<ThreePointerStringFn>(Function("rci_cookie_header"))(handle, url, options);
+        internal static IntPtr rci_form_boundary(IntPtr profile, IntPtr style) => Marshal.GetDelegateForFunctionPointer<TwoStringFn>(Function("rci_form_boundary"))(profile, style);
         internal static IntPtr rci_request_with_options(IntPtr handle, IntPtr method, IntPtr url, IntPtr options) => Marshal.GetDelegateForFunctionPointer<FourStringFn>(Function("rci_request_with_options"))(handle, method, url, options);
         internal static IntPtr rci_client_options(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_client_options"))(handle);
         internal static IntPtr rci_client_terminate(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_client_terminate"))(handle);
         internal static IntPtr rci_client_reset_terminate(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_client_reset_terminate"))(handle);
+
+        // ABI 5. The body source is a managed delegate marshalled with
+        // Marshal.GetFunctionPointerForDelegate; the reply of a running job is
+        // NULL, so the poll delegate returns the raw pointer.
+        internal static IntPtr rci_request_upload(IntPtr handle, IntPtr method, IntPtr url, IntPtr options, IntPtr read, IntPtr userdata) => Marshal.GetDelegateForFunctionPointer<UploadFn>(Function("rci_request_upload"))(handle, method, url, options, read, userdata);
+        internal static IntPtr rci_request_start(IntPtr handle, IntPtr method, IntPtr url, IntPtr options) => Marshal.GetDelegateForFunctionPointer<FourStringFn>(Function("rci_request_start"))(handle, method, url, options);
+        internal static IntPtr rci_request_poll(IntPtr job) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_request_poll"))(job);
+        internal static IntPtr rci_request_wait(IntPtr job, ulong timeoutMs) => Marshal.GetDelegateForFunctionPointer<HandleU64Fn>(Function("rci_request_wait"))(job, timeoutMs);
+        internal static void rci_request_job_free(IntPtr job) => Marshal.GetDelegateForFunctionPointer<JobFreeFn>(Function("rci_request_job_free"))(job);
+        internal static IntPtr rci_websocket_send_kind(IntPtr handle, IntPtr payload, nuint length, IntPtr kind) => Marshal.GetDelegateForFunctionPointer<SendKindFn>(Function("rci_websocket_send_kind"))(handle, payload, length, kind);
+        internal static IntPtr rci_websocket_close_with(IntPtr handle, ushort code, IntPtr reason) => Marshal.GetDelegateForFunctionPointer<CloseWithFn>(Function("rci_websocket_close_with"))(handle, code, reason);
+        internal static IntPtr rci_websocket_open_with_options(IntPtr handle, IntPtr url, IntPtr headers, IntPtr options) => Marshal.GetDelegateForFunctionPointer<OpenWithOptionsFn>(Function("rci_websocket_open_with_options"))(handle, url, headers, options);
+        internal static IntPtr rci_http3_stream(IntPtr handle, IntPtr addr, IntPtr method, IntPtr host, IntPtr path,
+            IntPtr headers, IntPtr body, IntPtr head, IntPtr chunk, IntPtr userdata) =>
+            Marshal.GetDelegateForFunctionPointer<Http3StreamFn>(Function("rci_http3_stream"))(handle, addr, method, host, path, headers, body, head, chunk, userdata);
+        internal static IntPtr rci_websocket_open_with_callbacks(IntPtr handle, IntPtr url, IntPtr headers, IntPtr options,
+            IntPtr onOpen, IntPtr onMessage, IntPtr onError, IntPtr onClose, IntPtr userdata) =>
+            Marshal.GetDelegateForFunctionPointer<OpenWithCallbacksFn>(Function("rci_websocket_open_with_callbacks"))(handle, url, headers, options, onOpen, onMessage, onError, onClose, userdata);
+        internal static IntPtr rci_websocket_run(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_websocket_run"))(handle);
+        internal static IntPtr rci_tls_connect(IntPtr profile, IntPtr host, ushort port, IntPtr sni, IntPtr alpn) =>
+            Marshal.GetDelegateForFunctionPointer<TlsConnectFn>(Function("rci_tls_connect"))(profile, host, port, sni, alpn);
+        internal static IntPtr rci_tls_connect_with_ca(IntPtr profile, IntPtr host, ushort port, IntPtr sni, IntPtr alpn, IntPtr caPem) =>
+            Marshal.GetDelegateForFunctionPointer<TlsConnectWithCaFn>(Function("rci_tls_connect_with_ca"))(profile, host, port, sni, alpn, caPem);
+        internal static long rci_tls_read(IntPtr stream, IntPtr buffer, nuint length) =>
+            Marshal.GetDelegateForFunctionPointer<TlsIoFn>(Function("rci_tls_read"))(stream, buffer, length);
+        internal static long rci_tls_write(IntPtr stream, IntPtr buffer, nuint length) =>
+            Marshal.GetDelegateForFunctionPointer<TlsIoFn>(Function("rci_tls_write"))(stream, buffer, length);
+        internal static void rci_tls_shutdown(IntPtr stream) => Marshal.GetDelegateForFunctionPointer<OnePointerVoidFn>(Function("rci_tls_shutdown"))(stream);
+        internal static void rci_tls_free(IntPtr stream) => Marshal.GetDelegateForFunctionPointer<OnePointerVoidFn>(Function("rci_tls_free"))(stream);
+        internal static IntPtr rci_ftp_get(IntPtr profile, IntPtr url, IntPtr user, IntPtr password, IntPtr caPem) =>
+            Marshal.GetDelegateForFunctionPointer<FiveStringFn>(Function("rci_ftp_get"))(profile, url, user, password, caPem);
+        internal static IntPtr rci_protocol_run(IntPtr profile, IntPtr url, IntPtr action, IntPtr caPem) =>
+            Marshal.GetDelegateForFunctionPointer<FourStringFn>(Function("rci_protocol_run"))(profile, url, action, caPem);
+
+        /// <summary>
+        /// rci_request_upload's body source, as an unmanaged function pointer:
+        /// the reply is a byte count (0 ends the body, a negative value fails).
+        /// `buffer` is a byte array the callback fills, read back by the
+        /// runtime; returning a count smaller than the array's length is the
+        /// usual case.
+        /// </summary>
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate long ReadFn(IntPtr userdata, IntPtr buffer, nuint capacity);
 
         /// <summary>
         /// Allocates a NUL-terminated UTF-8 buffer for the duration of `body` and

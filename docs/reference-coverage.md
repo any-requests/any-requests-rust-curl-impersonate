@@ -31,7 +31,7 @@
 | 扩展顺序 | ✅ | `extension_order()`、`permute_extensions()` |
 | TLS GREASE 开关 | ✅ | `grease()` |
 | ALPS（17513/17613） | ✅ | `enable_alps()`、`new_alps_codepoint()` |
-| ECH | 支持配置真实 ECHConfig | **仅 ECH grease**（`ech_grease`）；传输层 wreq 没有封装 `SSL_set1_ech_config_list`，发不了真实 outer/inner ClientHello |
+| ECH | 支持配置真实 ECHConfig | ✅ `ech_config()`（Rust）、`options_json.ech_config`（base64 ECHConfigList，句柄与逐请求）：经 `vendor/wreq` 的 `TlsOptions::ech_config_list` 调 BoringSSL `SSL_set1_ech_config_list`，发真实 outer/inner ClientHello；未提供时仍按预设发 ECH grease |
 | 证书压缩 | ✅ | `cert_compression()` |
 | session ticket / OCSP / SCT | ✅ | `session_ticket()`、`status_request()`、`signed_cert_timestamps()` |
 | delegated credentials | ✅ | `delegated_credentials()` |
@@ -56,10 +56,14 @@ GREASE 由 `vendor/btls-sys` 自带的一份 BoringSSL 补丁实现，**每次 `
 都会应用**；它们已经在 chrome153–160、chromium157、tlsclient_chrome152 与
 utls_chrome58/62/70 的记录上实测发出，JA4 与抓包一致。
 
-唯一实质缺口是**真实 ECH**：Chromium 119+ 在拿到 DNS HTTPS 记录里的 ECHConfig
-后会发加密的 inner ClientHello；本仓库只能发 ECH grease。对没有配置 ECH 的站点，
-两者的线上形状相同；对配置了 ECH 的站点，JA4 会不同。要补齐，需要在
-`vendor/wreq` 暴露 BoringSSL 的 ECH config API，再把 ECHConfigList 传进来。
+**真实 ECH** 现在可配置：`ech_config(<ECHConfigList>)` / `options_json.ech_config`
+（base64）把 DNS HTTPS 记录里的 `ech=` 列表交给 BoringSSL 的
+`SSL_set1_ech_config_list`，ClientHello 的 outer SNI 变成配置里的 public name，
+inner ClientHello 加密发送；服务端接受与否可以用 BoringSSL 的 `ech_accepted()`
+观察。未提供配置时行为不变，仍按预设发 ECH grease。本仓库不自动查询 HTTPS
+记录里的 ECHConfig，调用方（或绑定的 DoH 层）拿到 `ech=` 后传入即可；HTTP/3
+路径不应用 ECH 配置（QUIC 上的 ECH 未标准化），给 `http3` 请求传 `ech_config`
+会明确报错。
 
 ## 3. HTTP 客户端能力
 
@@ -76,12 +80,14 @@ utls_chrome58/62/70 的记录上实测发出，JA4 与抓包一致。
 | cookie 存储、逐条 `Cookie` 头拆分 | ✅ |
 | 重定向与重定向历史 | ✅ |
 | 代理、SOCKS5（含 HTTP/3 over UDP ASSOCIATE） | ✅ |
-| 代理认证 | ✅ |
+| 代理认证 | ✅ `proxy_auth`（句柄与逐请求）、代理 URL userinfo、`CURLOPT_PROXYUSERPWD`/`PROXYUSERNAME`/`PROXYPASSWORD` |
+| 按 scheme/主机选择代理（curl_cffi `proxies=`） | ✅ `proxies` 映射：URL scheme 条目 → `all` → `scheme://host`/`all://host` 覆盖；逐请求映射替换句柄映射 |
+| HTTP/3 代理 | ✅ SOCKS5 UDP ASSOCIATE（句柄/逐请求的 `proxy` 与 `proxies` 都应用）；HTTP 代理与 `proxy_auth` 明确报错 |
 | 超时、连接池空闲数 | ✅ |
 | multipart（WebKit/Firefox 边界） | ✅ |
 | JSON、流式响应 | ✅（wreq 特性） |
-| 自定义 DNS / 直连查询 | ✅（`lookup_origin`、`direct_queries`） |
-| FTP/SMTP/TELNET 等非 HTTP 协议 | ❌ 不在范围内 |
+| 自定义 DNS（`dns=`、`doh_url=`）/ 直连查询 | ✅（自定义服务器与 DoH 走内置解析器；`lookup_origin`、`direct_queries` 查看查询） |
+| FTP/SMTP/TELNET 等非 HTTP 协议 | ⚠️ 协议*实现*不内置（`rci_request` 对非 `http(s)` scheme 返回 `unsupported scheme`，不静默降级）；但 **ABI 6 的 `rci_tls_*` 让指纹架在这些协议上**：调用方在裸 socket 上跑该预置的 ClientHello，再自己实现 FTP/SMTP 的命令与解析 |
 | curl 配置文件、`--impersonate` 命令行 | ❌ 未提供 CLI |
 
 ## 4. 交付形态
@@ -90,9 +96,9 @@ utls_chrome58/62/70 的记录上实测发出，JA4 与抓包一致。
 |---|---|---|
 | 库 | libcurl-impersonate（C ABI） | Rust crate（rlib） |
 | 命令行 | `curl-impersonate` + 各浏览器 wrapper 脚本 | 无 bin target；`examples/` 有 8 个演示程序 |
-| C ABI 共享库 | ✅ | ✅ `bindings/ffi`（cdylib + `rci.h`，ABI v4：27 个导出函数，覆盖 profile 查询、带选项建客户端、请求头、二进制响应、HTTP/3、活动记录、运行时指纹注册；CI 校验头文件与导出表一致） |
+| C ABI 共享库 | ✅ | ✅ `bindings/ffi`（cdylib + `rci.h`，ABI 10：51 个导出函数，覆盖 profile 查询、带选项建客户端、请求头、二进制响应、HTTP/3、活动记录、运行时指纹注册、上传、后台任务、WebSocket、FTP 与 SMTP/IMAP/POP3/LDAP/MQTT/RTSP 等非 HTTP 协议；CI 校验头文件与导出表一致） |
 | 预编译二进制 / CI | ✅ 多平台 release | ✅ `.github/workflows/release.yml`，`v*` tag 产出 9 个平台的 cdylib（桌面/服务器目标另附 `echo`）与 `SHA256SUMS` |
-| 官方 Python/Node 绑定 | curl_cffi、impers | ❌ 不内置；C ABI v2 已是可直接封装的完整接口 |
+| 官方 Python/Node 绑定 | curl_cffi、impers | ✅ `bindings/ffi/python` 含 ctypes 绑定与 **curl_cffi 兼容层**（`from curl_cffi import requests` 一行切换，另一套 Node 绑定在 `bindings/ffi/node`）；ABI 10 是可直接封装的完整接口 |
 
 ## 5. 编译与封装状态（实测）
 
@@ -100,12 +106,12 @@ utls_chrome58/62/70 的记录上实测发出，JA4 与抓包一致。
 - `cargo build --release --examples`：通过，`echo` 等示例是可执行二进制（约 9.9 MB，
   BoringSSL 静态链接）。
 - `cargo build -p rust-curl-impersonate-ffi --release`：通过，产出
-  `librust_curl_impersonate_ffi.so`（约 9.9 MB），动态导出 27 个 `rci_*` 函数，
+  `librust_curl_impersonate_ffi.so`（约 9.9 MB），动态导出 39 个 `rci_*` 函数，
   与 `rci.h` 声明逐一对应（CI 与 release 都用 `nm -D`/`dumpbin` 校验）。
 - Python `ctypes` 调用 `rci_get("chrome150", "https://tls.peet.ws/api/all")`：
   HTTP 200、`h2`、UA `Chrome/150.0.0.0`、JA4 `t13d1516h2_8daaf6152771_d8a2da3f94cd`、
-  Akamai h2 `1:65536;2:0;4:6291456;6:262144|15597570|0|m,s,a,p`。
-- `bindings/ffi/python/smoke.py` 对本地服务跑完 ABI v2 的全部函数：
+  Akamai h2 `1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p`。
+- `bindings/ffi/python/smoke.py` 对本地服务跑完 ABI v10 的全部函数：
   profile 查询、48 预置 + 库记录枚举、默认与带选项建客户端、GET/POST、
   请求头、非 UTF-8 body 的十六进制回传、`follow_redirects=false` 停在 302、
   错误路径、运行时注册记录（并验证覆盖同名的内置记录生效）。
@@ -122,12 +128,16 @@ utls_chrome58/62/70 的记录上实测发出，JA4 与抓包一致。
 
 **可以开始。** 推荐路径：
 
-1. **Python / Node / Go / Java**：通过 `bindings/ffi` 的 C ABI（v2）。Python 用
+1. **Python / Node / Go / Java**：通过 `bindings/ffi` 的 C ABI（v4）。Python 用
    `ctypes` 或 `cffi`，Node 用 `ffi-napi`/`koffi`，Go 用 cgo，Java 用 JNA/Panama。
-   v2 已覆盖封装所需的最小面：profile 枚举与元数据（family/platform/fidelity/
-   deviation/has_http3）、带选项建客户端（超时/代理/默认头/重定向策略/cookie
-   拆分）、逐请求头、二进制安全响应（非 UTF-8 走十六进制）、HTTP/3 GET、
-   活动记录（cookie 变更与重定向历史）、运行时注册指纹记录。
+   v4 已覆盖封装所需的全部面：profile 枚举与元数据（family/platform/fidelity/
+   deviation/has_http3）、带选项建客户端（超时/代理/默认头/重定向默认跟随/
+   cookie 拆分/DNS/DoH/缓存/客户端证书）、逐请求选项（头/参数/JSON/form/
+   multipart/auth/重定向/超时/proxy/`proxies`/`proxy_auth`/interface/dns/证书/
+   ECH/`curl_options`/`curl_infos`）、二进制安全响应（非 UTF-8 走十六进制）、响应元数据
+   （`request`/`request_size`/`redirect_url`/`text`/`encoding`/`cached`/`infos`/
+   `debug` 等）、HTTP/3 GET、活动记录（cookie 变更与重定向历史）、运行时注册
+   指纹记录。
 2. **Rust 绑定框架**：Python 用 PyO3、Node 用 napi-rs、Swift/Kotlin 用 UniFFI，
    直接依赖本 crate，不需要走 C ABI。
 3. **C++**：直接 `#include "rci.h"` 链接 `.so`。
@@ -143,7 +153,7 @@ utls_chrome58/62/70 的记录上实测发出，JA4 与抓包一致。
   `vendor/wreq`、`vendor/quinn`、`vendor/quinn-proto`（`vendor/quinn` 也改为
   path 依赖 `vendor/quinn-proto`），不再使用 `[patch.crates-io]`。独立项目用
   path 或 git 依赖指向本仓库即可直接编译，不需要了解或复制任何 patch
-  （已用独立 path 消费者与 git 消费者零配置实测：两者都发真实请求，回显的 JA4 与 Akamai 指纹分别是预置的 `t13d1516h2_8daaf6152771_d8a2da3f94cd` 与 `1:65536;2:0;4:6291456;6:262144|15597570|0|m,s,a,p`，证据 `goal-evidence/external-consumers.txt`）。
+  （已用独立 path 消费者与 git 消费者零配置实测：两者都发真实请求，回显的 JA4 与 Akamai 指纹分别是预置的 `t13d1516h2_8daaf6152771_d8a2da3f94cd` 与 `1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p`，证据 `goal-evidence/external-consumers.txt`）。
 - **发布到 crates.io 前**：crates.io 不接受 path 依赖，届时需要把 `vendor/`
   下的修改上游化，或改为发布 fork 后引用。GitHub Releases 的二进制分发不受
   此限。

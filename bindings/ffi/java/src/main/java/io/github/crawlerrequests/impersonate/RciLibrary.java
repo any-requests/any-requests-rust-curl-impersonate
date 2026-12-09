@@ -4,7 +4,7 @@ import com.sun.jna.Library;
 import com.sun.jna.Pointer;
 
 /**
- * The 17 functions of the rust-curl-impersonate C ABI (version 2), declared for
+ * * The functions of the rust-curl-impersonate C ABI (version 8), declared for
  * JNA. Signatures mirror {@code rci.h} exactly; the ownership rules below are
  * the ones a JNA caller gets wrong most often.
  *
@@ -25,7 +25,7 @@ import com.sun.jna.Pointer;
 public interface RciLibrary extends Library {
 
     /** ABI version reported by {@link #rci_version()}. */
-    int ABI_VERSION = 2;
+    int ABI_VERSION = 10;
 
     // -- version and library ------------------------------------------------
 
@@ -72,6 +72,9 @@ public interface RciLibrary extends Library {
     Pointer rci_request_stream(Pointer handle, String method, String url, String headers_json,
                                String body, Pointer head, Pointer chunk, Pointer userdata);
 
+    Pointer rci_request_stream_with_options(Pointer handle, String method, String url, String options_json,
+                                            Pointer head, Pointer chunk, Pointer userdata);
+
     Pointer rci_websocket_open(Pointer handle, String url, String headers_json);
 
     Pointer rci_websocket_send(Pointer handle, Pointer payload, long length, int binary);
@@ -88,6 +91,80 @@ public interface RciLibrary extends Library {
      */
     Pointer rci_request_with_options(Pointer handle, String method, String url, String options_json);
 
+    // -- ABI 5: streaming upload and background jobs --------------------------
+
+    /**
+     * rci_request_upload's body source. A positive return is the byte count
+     * just written into {@code buffer}, 0 ends the body and a negative value
+     * fails the request. Declaring it as a JNA callback (rather than a raw
+     * Pointer) is what lets a Java method be handed in directly.
+     */
+    interface Read extends com.sun.jna.Callback {
+        long invoke(Pointer userdata, Pointer buffer, long capacity);
+    }
+
+    /** curl_cffi's `on_open`: the handshake succeeded. */
+    interface RciEventCallback extends com.sun.jna.Callback {
+        void invoke(Pointer userdata);
+    }
+
+    /** curl_cffi's `on_message`: kind 1 text, 2 binary, 3 ping, 4 pong, 5 close. */
+    interface RciMessageCallback extends com.sun.jna.Callback {
+        void invoke(Pointer userdata, int kind, Pointer bytes, long length);
+    }
+
+    /** curl_cffi's `on_error`: the error's text. */
+    interface RciTextCallback extends com.sun.jna.Callback {
+        void invoke(Pointer userdata, String text);
+    }
+
+    /** curl_cffi's `on_close`: the peer's close code and reason. */
+    interface RciCloseCallback extends com.sun.jna.Callback {
+        void invoke(Pointer userdata, short code, String reason);
+    }
+
+    /** Open with callbacks; run with {@link #rci_websocket_run}. */
+    Pointer rci_websocket_open_with_callbacks(Pointer handle, String url, String headers_json,
+                                              String options_json, RciEventCallback on_open,
+                                              RciMessageCallback on_message, RciTextCallback on_error,
+                                              RciCloseCallback on_close, Pointer userdata);
+
+    /** Drive the callback loop until the peer closes (curl_cffi's run_forever). */
+    Pointer rci_websocket_run(Pointer handle);
+
+    /**
+     * The body comes from {@code read}, called with a buffer to fill: a
+     * positive return is the byte count, 0 ends the body and a negative value
+     * fails the request. {@code options_json} must not name another body.
+     */
+    Pointer rci_request_upload(Pointer handle, String method, String url, String options_json,
+                               Read read, Pointer userdata);
+
+    /** Stream one HTTP/3 request: head once, then a chunk per DATA frame. */
+    Pointer rci_http3_stream(Pointer handle, String addr, String method, String host, String path,
+                             String headers_json, String body, Pointer head, Pointer chunk, Pointer userdata);
+
+    /** Start a request on a background thread; poll the returned job. */
+    Pointer rci_request_start(Pointer handle, String method, String url, String options_json);
+
+    /** NULL while running, the response JSON once finished. */
+    Pointer rci_request_poll(Pointer job);
+
+    /** Block until finished or `timeout_ms` elapses; NULL on timeout (ABI 10). */
+    Pointer rci_request_wait(Pointer job, long timeout_ms);
+
+    /** Open a WebSocket with the full connection-level option set (ABI 5). */
+    Pointer rci_websocket_open_with_options(Pointer handle, String url, String headers_json,
+                                            String options_json);
+
+    /** Send one frame of any kind: {"kind":"text"|"binary"|"ping"|"pong"}. */
+    Pointer rci_websocket_send_kind(Pointer handle, Pointer payload, long length, String kind_json);
+
+    /** Close with an RFC 6455 code (0 means 1000) and an optional reason. */
+    Pointer rci_websocket_close_with(Pointer handle, short code, String reason);
+
+    void rci_request_job_free(Pointer job);
+
     // -- handle introspection -------------------------------------------------
 
     Pointer rci_client_last_headers(Pointer handle);
@@ -100,11 +177,52 @@ public interface RciLibrary extends Library {
     /** The options the handle was built from. */
     Pointer rci_client_options(Pointer handle);
 
+    /** Add or replace one cookie (the jar's write form). */
+    Pointer rci_client_set_cookie(Pointer handle, String cookie_json);
+
+    /** Remove cookies by name, by name/domain/path or all; {"removed":n}. */
+    Pointer rci_client_delete_cookies(Pointer handle, String selector_json);
+
+    /** The Cookie header values curl_cffi would send, in its last-in-first-out
+     *  wire order; {"headers":["c=3; b=2; a=1"]} (ABI 8). */
+    Pointer rci_cookie_header(Pointer handle, String url, String options_json);
+    Pointer rci_form_boundary(String profile, String style);
+
     /** Stop an in-flight request from another thread. */
     Pointer rci_client_terminate(Pointer handle);
 
     /** Clear the terminate flag. */
     Pointer rci_client_reset_terminate(Pointer handle);
+
+    // -- ABI 6: TLS on a caller-owned stream (non-HTTP protocols) ------------
+    //
+    // The fingerprint is a TLS-record-layer property, not an HTTP one. These
+    // calls drive a profile's ClientHello on a plain TCP socket and hand back
+    // an opaque stream the caller speaks its own protocol over (FTP, SMTP
+    // STARTTLS, a custom protocol). The stream is used from the thread that
+    // created it; free it with `rci_tls_free`.
+
+    Pointer rci_tls_connect(String profile, String host, short port,
+                            String sni, String alpn_json);
+
+    Pointer rci_tls_connect_with_ca(String profile, String host, short port,
+                                    String sni, String alpn_json, String ca_pem);
+
+    long rci_tls_read(Pointer stream, Pointer buffer, long length);
+
+    long rci_tls_write(Pointer stream, byte[] buffer, long length);
+
+    void rci_tls_shutdown(Pointer stream);
+
+    void rci_tls_free(Pointer stream);
+
+    // -- ABI 6: FTP / FTPS with the profile's fingerprint ---------------------
+
+    Pointer rci_ftp_get(String profile, String url, String user,
+                        String password, String ca_pem);
+
+    Pointer rci_protocol_run(String profile, String url, String action_json,
+                             String ca_pem);
 
     // -- errors and memory ----------------------------------------------------
 
