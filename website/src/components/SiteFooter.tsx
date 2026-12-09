@@ -5,7 +5,7 @@ import { useMessages } from "../i18n";
 // and the licence. Three columns rather than one line, because the repository
 // and the docs are separate destinations rather than navigation links.
 
-const REPO = "https://github.com/crawler-requests/rust-curl-impersonate";
+const REPO = "https://github.com/any-requests/any-requests-rust-curl-impersonate";
 
 export function SiteFooter() {
   const { t } = useMessages();
@@ -15,7 +15,7 @@ export function SiteFooter() {
     <footer className="site-footer">
       <div className="site-footer__inner">
         <div className="site-footer__col">
-          <span className="site-footer__title">rust-curl-impersonate</span>
+          <span className="site-footer__title">any-requests-rust-curl-impersonate</span>
           <span className="site-footer__text">{f.blurb}</span>
           <a className="site-footer__link" href={REPO} target="_blank" rel="noreferrer noopener">
             {f.source}

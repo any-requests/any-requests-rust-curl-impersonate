@@ -1,4 +1,4 @@
-"""ctypes binding for the rust-curl-impersonate C ABI (ABI version 2).
+"""ctypes binding for the rust-curl-impersonate C ABI (ABI version 6).
 
 Copy this file into your project next to the library archive, or install it
 from the archive's ``python/`` directory. It has no third-party dependencies.
@@ -22,14 +22,19 @@ Design notes, all of them forced by the C ABI:
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import ctypes
 import json
 import os
 import re
 import sys
-from typing import Any, Iterable, Mapping, Sequence, Optional
+import time
+from urllib.parse import urljoin
+from dataclasses import dataclass
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence, Optional
 
-ABI_VERSION = 2
+ABI_VERSION = 10
 
 # File name of the shared library per platform.
 LIB_NAMES = {
@@ -40,7 +45,25 @@ LIB_NAMES = {
 
 
 class RciError(RuntimeError):
-    """An operation the C ABI reported as ``{"error": "..."}``."""
+    """An operation the C ABI reported as ``{"error": "..."}``.
+
+    `kind` carries the ABI's error category (`timeout`, `connection`, `dns`,
+    `ssl`, ...); a curl_cffi-shaped wrapper maps it to its own exception class.
+    """
+
+    def __init__(self, message: str = "", kind: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+def _raise_error(reply: Mapping[str, Any]) -> None:
+    """Raise `RciError` for an error object, keeping its `kind`."""
+    kind = reply.get("kind")
+    raise RciError(str(reply.get("error", "request failed")), kind if isinstance(kind, str) else None)
+
+
+class CookieConflict(RciError):
+    """Two cookies share a name on different domains (curl_cffi's exception)."""
 
 
 # ---------------------------------------------------------------------------
@@ -55,6 +78,10 @@ _CTYPES = {
     "uint32_t": ctypes.c_uint32,
     "uint16_t": ctypes.c_uint16,
     "int": ctypes.c_int,
+    "unsigned short": ctypes.c_ushort,
+    "int64_t": ctypes.c_int64,
+    "uint64_t": ctypes.c_uint64,
+    "unsigned long long": ctypes.c_ulonglong,
     "size_t": ctypes.c_size_t,
     "bool": ctypes.c_bool,
 }
@@ -99,11 +126,15 @@ def _argument_type(spelling: str) -> Any:
     spelling = " ".join(spelling.split())
     if spelling in _CTYPES:
         return _CTYPES[spelling]
+    if spelling in ("RciHeadCallback", "RciChunkCallback", "RciReadCallback"):
+        return ctypes.c_void_p  # a nullable function pointer
+    if spelling in ("RciEventCallback", "RciMessageCallback", "RciTextCallback", "RciCloseCallback"):
+        return ctypes.c_void_p  # WebSocket event callbacks
     if spelling.startswith("const ") and spelling.endswith(" *"):
         inner = spelling[len("const "): -2].strip()
         if inner == "char":
             return ctypes.c_char_p
-        if inner == "uint8_t":
+        if inner in ("uint8_t", "unsigned char"):
             return ctypes.c_void_p          # a buffer; pass an array or a void*
         return ctypes.c_void_p
     if spelling.endswith(" *"):
@@ -181,6 +212,116 @@ _BUILTIN_SIGNATURES = {
     "rci_load_fingerprints": (ctypes.c_void_p, [ctypes.c_char_p], True),
     "rci_last_error": (ctypes.c_char_p, [], False),
     "rci_string_free": (None, [ctypes.c_void_p], False),
+    # ABI 3
+    "rci_request_stream": (
+        ctypes.c_void_p,
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p],
+        True,
+    ),
+    # ABI 7
+    "rci_request_stream_with_options": (
+        ctypes.c_void_p,
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p],
+        True,
+    ),
+    "rci_websocket_open": (ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p], True),
+    "rci_websocket_send": (ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int], True),
+    "rci_websocket_recv": (ctypes.c_void_p, [ctypes.c_void_p], True),
+    "rci_websocket_close": (ctypes.c_void_p, [ctypes.c_void_p], True),
+    # ABI 5
+    "rci_websocket_send_kind": (
+        ctypes.c_void_p,
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p],
+        True,
+    ),
+    "rci_websocket_close_with": (
+        ctypes.c_void_p,
+        [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_char_p],
+        True,
+    ),
+    "rci_http3_stream": (
+        ctypes.c_void_p,
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+         ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p],
+        True,
+    ),
+    "rci_websocket_open_with_callbacks": (
+        ctypes.c_void_p,
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p],
+        True,
+    ),
+    "rci_websocket_run": (ctypes.c_void_p, [ctypes.c_void_p], True),
+    "rci_websocket_open_with_options": (
+        ctypes.c_void_p,
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p],
+        True,
+    ),
+    # ABI 4
+    "rci_request_with_options": (
+        ctypes.c_void_p,
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p],
+        True,
+    ),
+    "rci_client_cookies": (ctypes.c_void_p, [ctypes.c_void_p], True),
+    "rci_client_set_cookie": (ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_char_p], True),
+    "rci_client_delete_cookies": (ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_char_p], True),
+    "rci_cookie_header": (ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p], True),
+    "rci_form_boundary": (ctypes.c_void_p, [ctypes.c_char_p, ctypes.c_char_p], True),
+    "rci_client_options": (ctypes.c_void_p, [ctypes.c_void_p], True),
+    "rci_client_terminate": (ctypes.c_void_p, [ctypes.c_void_p], True),
+    "rci_client_reset_terminate": (ctypes.c_void_p, [ctypes.c_void_p], True),
+    # ABI 5
+    "rci_request_upload": (
+        ctypes.c_void_p,
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+         ctypes.c_void_p, ctypes.c_void_p],
+        True,
+    ),
+    "rci_request_start": (
+        ctypes.c_void_p,
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p],
+        False,
+    ),
+    "rci_request_poll": (ctypes.c_void_p, [ctypes.c_void_p], True),
+    "rci_request_wait": (ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_uint64], True),
+    "rci_request_job_free": (None, [ctypes.c_void_p], False),
+    # ABI 6
+    "rci_tls_connect": (
+        ctypes.c_void_p,
+        [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ushort, ctypes.c_char_p, ctypes.c_char_p],
+        False,
+    ),
+    "rci_tls_connect_with_ca": (
+        ctypes.c_void_p,
+        [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ushort, ctypes.c_char_p,
+         ctypes.c_char_p, ctypes.c_char_p],
+        False,
+    ),
+    "rci_tls_read": (
+        ctypes.c_int64,
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t],
+        False,
+    ),
+    "rci_tls_write": (
+        ctypes.c_int64,
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t],
+        False,
+    ),
+    "rci_tls_shutdown": (None, [ctypes.c_void_p], False),
+    "rci_tls_free": (None, [ctypes.c_void_p], False),
+    "rci_ftp_get": (
+        ctypes.c_void_p,
+        [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p],
+        True,
+    ),
+    "rci_protocol_run": (
+        ctypes.c_void_p,
+        [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p],
+        True,
+    ),
 }
 
 
@@ -254,7 +395,7 @@ def _header_next_to(library: str) -> Optional[str]:
 
 
 class Library:
-    """The loaded shared library, with ctypes signatures applied to all 17 functions.
+    """The loaded shared library, with ctypes signatures applied to every declared function.
 
     `path` accepts a library file, the archive's `lib/` directory, or a
     directory containing both the library and `include/rci.h`.
@@ -341,6 +482,22 @@ class Library:
             raise RciError(reply["error"])
         return reply
 
+    def form_boundary(self, profile: str, style: Optional[str] = None) -> str:
+        """The multipart boundary the profile's browser would use (ABI 9).
+
+        `style` is `"webkit"`, `"firefox"`, or None for the profile's own
+        `form_boundary`. Use this when a caller builds a `multipart/form-data`
+        body itself: the boundary is part of the bytes a fingerprint sees.
+        """
+        reply = self._take(
+            self.dll.rci_form_boundary(
+                profile.encode(), style.encode() if style is not None else None
+            )
+        )
+        if "error" in reply:
+            raise RciError(reply["error"])
+        return str(reply["boundary"])
+
     def profile(self, name: str) -> "Profile":
         return Profile(name, self.profile_info(name))
 
@@ -358,6 +515,66 @@ class Library:
             )
         )
         return Response(reply, self)
+
+    # -- ABI 6: non-HTTP protocols with the profile's ClientHello -----------
+    def ftp_get(self, profile: str, url: str, user: Optional[str] = None,
+                password: Optional[str] = None, ca_pem: Optional[str] = None) -> "Response":
+        """Download a file over FTP/FTPS with the profile's fingerprint on both
+        channels (curl_cffi has no equivalent: it inherits curl's FTP)."""
+        reply = self._take(
+            self.dll.rci_ftp_get(
+                profile.encode(), url.encode(),
+                user.encode() if user is not None else None,
+                password.encode() if password is not None else None,
+                ca_pem.encode() if ca_pem is not None else None,
+            )
+        )
+        return Response(reply, self)
+
+    def protocol_run(self, profile: str, url: str, action: Optional[Mapping[str, Any]] = None,
+                     ca_pem: Optional[str] = None) -> "Response":
+        """Run one SMTP/IMAP/POP3/LDAP/MQTT/RTSP exchange over the profile's TLS.
+
+        `action` is the protocol's parameter object: SMTP
+        `{"from":...,"to":[...],"subject":...,"body":...,"ehlo_name":...}`,
+        IMAP/POP3 `{"command":"..."}`, everything else `{}` or None.
+        """
+        payload = json.dumps(dict(action)) if action else None
+        reply = self._take(
+            self.dll.rci_protocol_run(
+                profile.encode(), url.encode(),
+                payload.encode() if payload is not None else None,
+                ca_pem.encode() if ca_pem is not None else None,
+            )
+        )
+        return Response(reply, self)
+
+    def tls_connect(self, profile: str, host: str, port: int, sni: Optional[str] = None,
+                    alpn: Optional[Sequence[str]] = None,
+                    ca_pem: Optional[str] = None) -> "TlsStream":
+        """A bare TCP socket with the profile's TLS handshake on it.
+
+        `alpn` is the ALPN list (`["smtp"]`); None keeps the profile's own
+        browsers list, `[]` sends none. `ca_pem` (full PEM text) adds trust
+        roots on top of the system store. Use it to speak a protocol this
+        library does not implement (NNTP, DICT, ...) while keeping the
+        ClientHello the preset sends.
+        """
+        alpn_json = json.dumps(list(alpn)) if alpn is not None else None
+        if ca_pem is not None:
+            pointer = self.dll.rci_tls_connect_with_ca(
+                profile.encode(), host.encode(), port,
+                (sni or host).encode(), alpn_json.encode() if alpn_json else None,
+                ca_pem.encode(),
+            )
+        else:
+            pointer = self.dll.rci_tls_connect(
+                profile.encode(), host.encode(), port,
+                (sni or host).encode(), alpn_json.encode() if alpn_json else None,
+            )
+        if not pointer:
+            raise RciError(self._last_error())
+        return TlsStream(self, pointer)  # type: ignore[arg-type]
 
     def load_fingerprints(self, document: Any) -> None:
         """Register a library-schema document for this process.
@@ -378,6 +595,21 @@ class Library:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class RetryStrategy:
+    """curl_cffi's `RetryStrategy`: how many times, how long, and how to grow.
+
+    `delay` and `jitter` are seconds, as in curl_cffi. The binding expands the
+    object into the ABI's `retry`, `retry_delay_ms`, `retry_jitter_ms` and
+    `retry_backoff` keys.
+    """
+
+    count: int = 0
+    delay: float = 0.0
+    jitter: float = 0.0
+    backoff: str = "linear"
+
+
 class Client:
     """One profile's handle. Not thread-safe: one handle per thread.
 
@@ -387,11 +619,58 @@ class Client:
         Client("chrome150", timeout_ms=10_000,
                headers=[("accept-language", "zh-CN")],
                follow_safe=True, proxy="socks5://127.0.0.1:1080")
+
+    Any key `rci_client_new_with_options` accepts works here, including the
+    fingerprint knobs (`ciphers`, `http2_settings`, `grease`, ...), `ja3`,
+    `akamai`, `perk`, `retry`, `ca_pem` and `discard_cookies`.
     """
 
-    def __init__(self, profile: str, library: Optional[Library] = None, **options: Any) -> None:
+    def __init__(self, profile: str = "chrome", library: Optional[Library] = None,
+                 raise_for_status: bool = False, **options: Any) -> None:
+        """`profile` is the preset name; `impersonate=` is curl_cffi's name for
+        the same argument and wins when both are given."""
         self._lib = library or default_library()
+        if alias := options.pop("impersonate", None):
+            profile = alias
+        if profile is None:
+            profile = "chrome"
+        # curl_cffi's `Session(raise_for_status=True)`: every response raises
+        # on a non-ok status. It is a client-side policy, so it is not sent to
+        # the library.
+        self._raise_for_status = raise_for_status
         self.profile = profile
+        options = dict(options)
+        retry = options.get("retry")
+        if isinstance(retry, RetryStrategy):
+            # curl_cffi's `_normalize_retry` raises `ValueError` for a bad
+            # strategy; keep that exception class (policy, not translation),
+            # then hand the strategy object to the ABI, which does the
+            # expansion (`retry`/`retry_delay_ms`/`retry_jitter_ms`/`retry_backoff`).
+            if retry.count < 0 or retry.delay < 0 or retry.jitter < 0:
+                raise ValueError("retry count, delay and jitter must be >= 0")
+            if retry.backoff not in ("linear", "exponential"):
+                raise ValueError("retry backoff must be 'linear' or 'exponential'")
+            options["retry"] = {
+                "count": retry.count, "delay": retry.delay,
+                "jitter": retry.jitter, "backoff": retry.backoff,
+            }
+        # curl_cffi accepts a callable for default_encoding too; the ABI takes
+        # a label, so it is applied on the response side when the callable is
+        # given (see Response.text).
+        if callable(options.get("default_encoding")):
+            self._encoding = options.pop("default_encoding")
+        else:
+            self._encoding = None
+        # curl_cffi's `Session(verify=True)` reads REQUESTS_CA_BUNDLE; the ABI
+        # takes the PEM, so the binding reads the variable here when the caller
+        # named neither `ca_pem` nor an obvious opt-out.
+        if "ca_pem" not in options:
+            bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
+            if bundle and os.path.isfile(bundle):
+                with open(bundle, encoding="utf-8") as pem:
+                    options["ca_pem"] = pem.read()
+        options = _translate_curl_cffi_options(options, at_handle=True)
+        self._ca_pem = options.get("ca_pem")
         payload = _options_json(options)
         handle = self._lib.dll.rci_client_new_with_options(
             profile.encode(), payload.encode() if payload else None
@@ -407,22 +686,48 @@ class Client:
         url: str,
         headers: Optional[Iterable[Sequence[str]]] = None,
         body: Optional[bytes | str] = None,
+        *,
+        content: Any = None,
+        **options: Any,
     ) -> "Response":
-        """Send one request. `headers` is an iterable of (name, value) pairs.
+        """Send one request. `headers` is an iterable of (name, value) pairs
+        (a mapping also works; a `None` value removes the header).
 
-        The ABI has two request functions: `rci_request` takes a
-        length-delimited byte body, `rci_request_with` takes per-request
-        headers and a NUL-terminated string body. Per-request headers together
-        with a binary body is the one combination neither covers, so it is
-        refused here rather than silently dropping the body.
+        `rci_request` takes a length-delimited byte body without per-request
+        headers; when headers and a binary body come together this routes
+        through `rci_request_with_options` (`body` + `body_hex: true`), which
+        carries both, so no combination is refused.
+
+        `content=` is curl_cffi's streaming upload: a binary file object or an
+        iterable of bytes, sent while it is produced (see `request_upload`).
+        Any other keyword (`params=`, `allow_redirects=`, `timeout_ms=`, ...)
+        is a `rci_request_with_options` key, so curl_cffi's
+        `client.get(url, params={...})` works unchanged. `stream=True` returns
+        a `StreamResponse` over network chunks, exactly as curl_cffi's does.
         """
         self._check()
+        stream = options.pop("stream", None)
+        if stream:
+            return self.stream(method, url, headers=headers, body=body, **options)
+        if content is not None:
+            if body is not None:
+                raise ValueError("pass either body or content, not both")
+            options = {"headers": headers, **options} if headers else dict(options)
+            return self.request_upload(method, url, content, **options)
+        if options:
+            if body is not None:
+                if isinstance(body, (bytes, bytearray, memoryview)):
+                    options["body"] = bytes(body).hex()
+                    options["body_hex"] = True
+                else:
+                    options["body"] = body
+            if headers:
+                options["headers"] = headers
+            return self.request_options(method, url, **options)
         if headers and isinstance(body, (bytes, bytearray)) and body:
-            raise ValueError(
-                "per-request headers with a binary body is not in the C ABI; "
-                "use Client.request_with_headers (string body) or send the "
-                "bytes without headers"
-            )
+            # The ABI carries a binary body and per-request headers together
+            # only through the options call.
+            return self.request_options(method, url, body=bytes(body).hex(), body_hex=True, headers=headers)
         if headers or isinstance(body, str):
             return self.request_with_headers(method, url, headers, body)
         raw = body
@@ -436,25 +741,29 @@ class Client:
             ctypes.cast(buffer, ctypes.c_void_p) if buffer else None,
             len(raw) if raw else 0,
         )
-        return Response(self._lib._take(pointer), self._lib)
+        return self._response(Response(self._lib._take(pointer), self._lib))
 
-    def get(self, url: str, headers: Optional[Iterable[Sequence[str]]] = None) -> "Response":
-        return self.request("GET", url, headers=headers)
+    def get(self, url: str, headers: Optional[Iterable[Sequence[str]]] = None,
+            **options: Any) -> "Response":
+        """curl_cffi's `client.get(url, params=...)`; `options` are the
+        `rci_request_with_options` keys."""
+        return self.request("GET", url, headers=headers, **options)
 
     def post(
         self,
         url: str,
-        body: bytes | str,
+        body: bytes | str | None = None,
         headers: Optional[Iterable[Sequence[str]]] = None,
+        **options: Any,
     ) -> "Response":
-        return self.request("POST", url, headers=headers, body=body)
+        return self.request("POST", url, headers=headers, body=body, **options)
 
     def request_with_headers(
         self, method: str, url: str, headers: Optional[Iterable[Sequence[str]]],
         body: Optional[bytes | str] = None,
     ) -> "Response":
         """`rci_request_with`: per-request headers, NUL-terminated string body."""
-        headers_json = json.dumps(list(headers)) if headers else None
+        headers_json = json.dumps(_header_pairs(headers)) if headers else None
         text = body.decode("utf-8") if isinstance(body, (bytes, bytearray)) else body
         self._check()
         pointer = self._lib.dll.rci_request_with(
@@ -462,7 +771,138 @@ class Client:
             headers_json.encode() if headers_json is not None else None,
             text.encode() if text is not None else None,
         )
-        return Response(self._lib._take(pointer), self._lib)
+        return self._response(Response(self._lib._take(pointer), self._lib))
+
+    def request_options(
+        self, method: str, url: str, content: Any = None, **options: Any
+    ) -> "Response":
+        """`rci_request_with_options`: query params, JSON/form bodies, Basic auth,
+        a per-request timeout or a redirect override.
+
+            client.request_options("POST", url, json={"a": 1}, params=[("q", "x")])
+            client.request_options("GET", url, params=[("page", "2")])
+
+        `params`, `form` and `cookies` take a mapping or a sequence of pairs.
+        A binary body is `body=` (lowercase hex) with `body_hex=True`, as
+        curl_cffi's `data=` takes bytes. The response carries `ok`, `reason`,
+        `elapsed_ms` and sizes in addition to the usual fields.
+        `content=` takes bytes, text, a file object or an iterable of bytes and
+        streams the body, so a large upload is never held in memory.
+
+        curl_cffi's own spellings are translated here so the same call works:
+        `timeout=` (seconds, or a `(connect, read)` pair), `data=` (dict, list,
+        str or bytes), a dict `files=` / `extra_fp=`, `verify=` (a bool or a CA
+        file path), `cert=` (a path or `(cert, key)` paths), and `quote=`.
+        """
+        if content is not None:
+            if isinstance(content, (bytes, bytearray, memoryview)):
+                options["body"] = bytes(content).hex()
+                options["body_hex"] = True
+            elif isinstance(content, str):
+                options["body"] = content
+            else:
+                return self.request_upload(method, url, content, **options)
+        # ABI 10: a `curl_cffi=` kwarg is the caller's raw curl_cffi arguments,
+        # and the ABI translates them itself; otherwise translate here so the
+        # historical per-kwarg spelling still works.
+        if "curl_cffi" in options:
+            self._check()
+            payload = _options_json({key: value for key, value in options.items() if value is not None})
+            pointer = self._lib.dll.rci_request_with_options(
+                self._handle, method.encode(), url.encode(), payload.encode()
+            )
+            return self._response(Response(self._lib._take(pointer), self._lib))
+        options = _translate_curl_cffi_options(options)
+        self._check()
+        payload = _options_json({key: value for key, value in options.items() if value is not None})
+        pointer = self._lib.dll.rci_request_with_options(
+            self._handle, method.encode(), url.encode(), payload.encode()
+        )
+        return self._response(Response(self._lib._take(pointer), self._lib))
+
+    def request_upload(self, method: str, url: str, content: Any, **options: Any) -> "Response":
+        """Upload `content` while it is produced (curl_cffi's iterable `content=`).
+
+        `content` may be a binary file object (read with `.read(size)`), an
+        iterable of bytes-like chunks, or a generator. Each piece is pulled on
+        demand by `rci_request_upload`, so the body is never assembled in
+        memory; HTTP/1.1 sends it chunked. `options` are the
+        `request_options` keys, except a second body source (`body`, `json`,
+        `form`, `files`, `http3`), which is refused.
+
+        An async iterable cannot drive this synchronous callback; pass bytes
+        from a worker thread instead.
+        """
+        if hasattr(content, "__aiter__"):
+            raise TypeError(
+                "an async iterable cannot drive a synchronous upload; "
+                "collect it in a thread or pass a file object"
+            )
+        self._check()
+        # `headers` may arrive as a mapping, including `None` values; the ABI
+        # wants the sequence form.
+        if own_headers := options.get("headers"):
+            options["headers"] = _header_pairs(own_headers)
+        clash = {"body", "body_hex", "json", "form", "files", "http3"} & options.keys()
+        if clash:
+            raise ValueError(
+                f"{', '.join(sorted(clash))} cannot be combined with a streaming upload: "
+                "the body comes from content"
+            )
+        read = getattr(content, "read", None)
+        if callable(read):
+            chunk_size = 64 * 1024
+
+            def file_chunks():
+                while True:
+                    piece = read(chunk_size)
+                    if not piece:
+                        return
+                    yield piece
+
+            chunks: Iterator[Any] = file_chunks()
+        else:
+            chunks = iter(content)
+
+        failure: list[BaseException] = []
+
+        def next_chunk(_userdata, buffer, capacity):
+            # ctypes calls this synchronously on the thread inside the C ABI.
+            try:
+                while True:
+                    piece = next(chunks)
+                    if isinstance(piece, str):
+                        piece = piece.encode("utf-8")
+                    piece = bytes(piece)
+                    if not piece:
+                        continue
+                    if len(piece) > capacity:
+                        raise ValueError(
+                            f"an upload chunk is {len(piece)} bytes, over the "
+                            f"{capacity}-byte callback buffer"
+                        )
+                    ctypes.memmove(buffer, piece, len(piece))
+                    return len(piece)
+            except StopIteration:
+                return 0
+            except BaseException as error:  # noqa: BLE001 - reported to the caller
+                failure.append(error)
+                return -1
+
+        callback = _READ_CALLBACK(next_chunk)
+        payload = _options_json({key: value for key, value in options.items() if value is not None})
+        pointer = self._lib.dll.rci_request_upload(
+            self._handle,
+            method.encode(),
+            url.encode(),
+            payload.encode() if payload else None,
+            callback,
+            None,
+        )
+        reply = self._lib._take(pointer)
+        if failure:
+            raise failure[0]
+        return self._response(Response(reply, self._lib))
 
     # -- introspection -------------------------------------------------------
     def last_headers(self) -> list[list[str]]:
@@ -473,12 +913,309 @@ class Client:
         self._check()
         return self._lib._take(self._lib.dll.rci_client_activity(self._handle))
 
+    def terminate(self) -> None:
+        """Stop an in-flight request (curl_cffi's `Session.terminate`)."""
+        self._check()
+        self._lib._take(self._lib.dll.rci_client_terminate(self._handle))
+
+    def reset_terminate(self) -> None:
+        """Clear the terminate flag so the handle can send again."""
+        self._check()
+        self._lib._take(self._lib.dll.rci_client_reset_terminate(self._handle))
+
+    def head(self, url: str, **options: Any) -> "Response":
+        """curl_cffi's `Session.head`."""
+        return self.request_options("HEAD", url, **options)
+
+    def put(self, url: str, content: Any = None, **options: Any) -> "Response":
+        return self._body_call("PUT", url, content, options)
+
+    def delete(self, url: str, content: Any = None, **options: Any) -> "Response":
+        return self._body_call("DELETE", url, content, options)
+
+    def patch(self, url: str, content: Any = None, **options: Any) -> "Response":
+        return self._body_call("PATCH", url, content, options)
+
+    def options_http(self, url: str, **options: Any) -> "Response":
+        """The HTTP OPTIONS verb; `options()` is the handle's recorded options."""
+        return self.request_options("OPTIONS", url, **options)
+
+    def _body_call(self, method: str, url: str, content: Any, options: dict[str, Any]) -> "Response":
+        if isinstance(content, (bytes, bytearray, memoryview)):
+            options["body"] = bytes(content).hex()
+            options["body_hex"] = True
+        elif isinstance(content, str):
+            options["body"] = content
+        return self.request_options(method, url, **options)
+
+    def stream(self, method: str, url: str, headers: Optional[Iterable[Sequence[str]]] = None,
+               body: Optional[str] = None, **options: Any) -> "StreamResponse":
+        """Send one request and hand the response to the caller piece by piece
+        (curl_cffi's `stream=True`).
+
+        `rci_request_stream` reports the head once and then the body in 64 KiB
+        chunks. This binding drives it synchronously and buffers each piece
+        as it arrives; the chunks are real network reads, not a slice of an
+        already-buffered body. Use `iter_content`/`iter_lines` or `content`.
+
+        `options` beyond the head/body pair (`params=`, `timeout_ms=`, ...) go
+        through the ABI 7 streaming entry, which carries them while still
+        handing each network chunk straight back; a stream never falls back to
+        buffering the whole body. `RequestOptions.headers` may carry a `None`
+        value, so a dict works too.
+        """
+        self._check()
+        headers_json = json.dumps(_header_pairs(headers)) if headers else None
+        chunks: list[bytes] = []
+        head: dict[str, Any] = {}
+        failure: list[BaseException] = []
+
+        def on_head(_userdata: Any, status: int, version: bytes, url_text: bytes, headers_text: bytes) -> None:
+            head.update(status=status, version=(version or b"").decode(), url=(url_text or b"").decode())
+            if headers_text:
+                try:
+                    head["headers"] = json.loads(headers_text)
+                except json.JSONDecodeError:
+                    head["headers"] = []
+            else:
+                head["headers"] = []
+
+        def on_chunk(_userdata: Any, pointer: Any, length: int) -> int:
+            if length:
+                chunks.append(ctypes.string_at(pointer, length))
+            return 0
+
+        head_callback = _HEAD_CALLBACK(on_head)
+        chunk_callback = _CHUNK_CALLBACK(on_chunk)
+        try:
+            if options:
+                # Per-request options (params, json/form, timeout, ...) ride the
+                # ABI 7 streaming entry, so the chunks are still the network's.
+                payload = _options_json({key: value for key, value in options.items() if value is not None})
+                if headers:
+                    merged = json.loads(payload) if payload else {}
+                    merged["headers"] = json.loads(headers_json)
+                    payload = json.dumps(merged)
+                if body is not None:
+                    merged = json.loads(payload) if payload else {}
+                    merged["body"] = body
+                    payload = json.dumps(merged)
+                reply = self._lib._take(self._lib.dll.rci_request_stream_with_options(
+                    self._handle, method.encode(), url.encode(),
+                    payload.encode() if payload else None,
+                    head_callback, chunk_callback, None,
+                ))
+            else:
+                reply = self._lib._take(self._lib.dll.rci_request_stream(
+                    self._handle, method.encode(), url.encode(),
+                    headers_json.encode() if headers_json else None,
+                    body.encode() if body is not None else None,
+                    head_callback, chunk_callback, None,
+                ))
+        except BaseException as error:  # noqa: BLE001 - re-raised below
+            failure.append(error)
+            reply = {}
+        if failure:
+            raise failure[0]
+        if "error" in reply:
+            _raise_error(reply)
+        return StreamResponse(head, chunks, self._lib, reply.get("cookies"))
+
+    def http3_stream(self, addr: str, method: str, host: str, path: str,
+                     headers: Optional[Iterable[Sequence[str]]] = None,
+                     body: Optional[str] = None) -> "StreamResponse":
+        """Send an HTTP/3 request and hand the response to the caller as it
+        arrives (curl_cffi's `http_version="v3"` with `stream=True`)."""
+        self._check()
+        headers_json = json.dumps([[str(n), str(v)] for n, v in headers]) if headers else None
+        chunks: list[bytes] = []
+        head: dict[str, Any] = {}
+
+        def on_head(_userdata: Any, status: int, version: bytes, url_text: bytes, headers_text: bytes) -> None:
+            head.update(status=status, version=(version or b"").decode(), url=(url_text or b"").decode())
+            try:
+                head["headers"] = json.loads(headers_text) if headers_text else []
+            except json.JSONDecodeError:
+                head["headers"] = []
+
+        def on_chunk(_userdata: Any, pointer: Any, length: int) -> int:
+            if length:
+                chunks.append(ctypes.string_at(pointer, length))
+            return 0
+
+        head_callback = _HEAD_CALLBACK(on_head)
+        chunk_callback = _CHUNK_CALLBACK(on_chunk)
+        reply = self._lib._take(self._lib.dll.rci_http3_stream(
+            self._handle, addr.encode(), method.encode(), host.encode(), path.encode(),
+            headers_json.encode() if headers_json else None,
+            body.encode() if body is not None else None,
+            head_callback, chunk_callback, None,
+        ))
+        if "error" in reply:
+            _raise_error(reply)
+        head.update(reply)
+        head.setdefault("chunks", chunks)
+        return StreamResponse(head, chunks, self._lib, reply.get("cookies"))
+
+    def start(self, method: str, url: str, **options: Any) -> "Job":
+        """Start a request on the library's own thread (rci_request_start).
+
+        Returns a `Job`; `job.wait()` blocks, `job.poll()` is `None` while it
+        runs. This is the primitive an async wrapper drives without blocking.
+        """
+        self._check()
+        payload = _options_json(options)
+        job = self._lib.dll.rci_request_start(
+            self._handle, method.encode(), url.encode(), payload.encode() if payload else None
+        )
+        if not job:
+            raise RciError("rci_request_start returned NULL")
+        return Job(self._lib, job)
+
+    def ws_connect(
+        self,
+        url: str,
+        headers: Optional[Iterable[Sequence[str]]] = None,
+        on_open: Optional[Callable[[], None]] = None,
+        on_message: Optional[Callable[["Message"], None]] = None,
+        on_error: Optional[Callable[[str], None]] = None,
+        on_close: Optional[Callable[[int, str], None]] = None,
+        on_data: Optional[Callable[[str, bytes], None]] = None,
+        **options: Any,
+    ) -> "WebSocket":
+        """curl_cffi's `ws_connect`: open a WebSocket through the handle's
+        emulated client, so the upgrade carries the profile's ClientHello.
+
+        `options` are the connection-level keys `rci_websocket_open_with_options`
+        accepts: `cookies`, `auth`, `bearer`, `params`, `timeout_ms`,
+        `interface`, `proxy`, `proxy_auth`, `protocols`, `max_message_size`,
+        `max_frame_size`, and the buffer-size and `accept_unmasked_frames` knobs.
+        The `on_*` callbacks are registered with the handshake and run by
+        `WebSocket.run_forever()`; they fire on the thread that calls it.
+        """
+        self._check()
+        headers_json = json.dumps([[str(n), str(v)] for n, v in headers]) if headers else None
+        options_json = json.dumps({key: value for key, value in options.items() if value is not None}) if options else None
+        socket = WebSocket(self, url, on_data)
+        has_callbacks = any(callback is not None for callback in (on_open, on_message, on_error, on_close, on_data))
+        if has_callbacks:
+            # The callables and the ctypes wrappers must outlive the call:
+            # the ABI stores the raw function pointers on the handle, and a
+            # collected CFUNCTYPE object leaves a dangling pointer.
+            socket._callbacks = (on_open, on_message, on_error, on_close, on_data)
+            callbacks = socket._make_callbacks(on_open, on_message, on_error, on_close)
+            socket._ctypes_callbacks = callbacks
+            reply = self._lib._take(self._lib.dll.rci_websocket_open_with_callbacks(
+                self._handle, url.encode(),
+                headers_json.encode() if headers_json else None,
+                options_json.encode() if options_json else None,
+                *callbacks, None,
+            ))
+        else:
+            reply = self._lib._take(self._lib.dll.rci_websocket_open_with_options(
+                self._handle, url.encode(),
+                headers_json.encode() if headers_json else None,
+                options_json.encode() if options_json else None,
+            ))
+        if reply:
+            raise RciError(str(reply.get("error", "the handshake failed")))
+        return socket
+
+    def options(self) -> dict[str, Any]:
+        """The options this handle was built from (`rci_client_options`)."""
+        self._check()
+        return self._lib._take(self._lib.dll.rci_client_options(self._handle))["options"]
+
+    def cookies(self) -> list[dict[str, Any]]:
+        """The cookie jar: name/value/domain/path/secure/http_only/expires."""
+        self._check()
+        return self._lib._take(self._lib.dll.rci_client_cookies(self._handle))["cookies"]
+
+    @property
+    def cookie_jar(self) -> "ClientCookies":
+        """curl_cffi's `session.cookies`: a mapping from name to value.
+
+        `session.cookies["sid"]` is the value; `get(name, domain=, path=)`
+        narrows to one scope, as curl_cffi's `Cookies.get` does. The full
+        attribute rows stay available through `cookies()`.
+        """
+        return ClientCookies(self)
+
+    def cookie(self, name: str, default: Any = None, domain: Optional[str] = None,
+               path: Optional[str] = None) -> Any:
+        """curl_cffi's `Cookies.get(name, default, domain, path)`."""
+        return self.cookie_jar.get(name, default, domain=domain, path=path)
+
+    def set_cookie(
+        self,
+        name: str,
+        value: str,
+        *,
+        domain: str = "",
+        path: str = "/",
+        secure: bool = False,
+        http_only: bool = False,
+        expires: int = 0,
+    ) -> None:
+        """Add or replace one cookie in the jar (curl's COOKIELIST write form)."""
+        self._check()
+        payload = {
+            "name": name, "value": value, "domain": domain, "path": path,
+            "secure": secure, "http_only": http_only, "expires": expires,
+        }
+        self._lib._take(self._lib.dll.rci_client_set_cookie(self._handle, json.dumps(payload).encode()))
+
+    def cookie_header(self, url: str, cookies: Any = None,
+                      protocol: Optional[str] = None) -> list[str]:
+        """The `Cookie` header values curl_cffi would send for `url` (ABI 8).
+
+        The jar is scoped the RFC 6265 way, `cookies` (a mapping or pairs) is
+        laid over it, and the whole set is in libcurl's last-in-first-out wire
+        order (`c=3; b=2; a=1` for `{"a": 1, "b": 2, "c": 3}`). `protocol` is
+        `"1.1"`, `"2"` or `"3"`; HTTP/2 and HTTP/3 split when the handle's
+        `split_cookies` says so, and the default keeps one combined header.
+        """
+        self._check()
+        options: dict[str, Any] = {}
+        if cookies is not None:
+            if isinstance(cookies, Mapping):
+                options["cookies"] = [[str(k), str(v)] for k, v in cookies.items()]
+            else:
+                options["cookies"] = [[str(k), str(v)] for k, v in cookies]
+        if protocol is not None:
+            options["protocol"] = str(protocol)
+        payload = json.dumps(options) if options else None
+        reply = self._lib._take(self._lib.dll.rci_cookie_header(
+            self._handle, url.encode(), payload.encode() if payload else None))
+        return list(reply.get("headers", []))
+
+    def delete_cookies(self, name: str | None = None, *, domain: str | None = None, path: str | None = None) -> int:
+        """Remove cookies: one by name (all scopes, or an exact domain/path),
+        or every cookie when `name` is None. Returns the count removed."""
+        self._check()
+        selector = {"all": True} if name is None else {"name": name}
+        if name is not None and domain is not None:
+            selector["domain"] = domain
+        if name is not None and path is not None:
+            selector["path"] = path
+        reply = self._lib._take(self._lib.dll.rci_client_delete_cookies(self._handle, json.dumps(selector).encode()))
+        return int(reply.get("removed", 0))
+
     def wire_profile(self) -> str:
         """The preset whose bytes this handle sends."""
         self._check()
         return self._lib._take_text(self._lib.dll.rci_client_profile(self._handle))
 
     # -- lifecycle ------------------------------------------------------------
+    def _response(self, response: "Response") -> "Response":
+        """Apply the client's response-side policies (`raise_for_status`,
+        a callable `default_encoding`)."""
+        if self._encoding is not None:
+            response._encoding_callable = self._encoding
+        if self._raise_for_status:
+            response.raise_for_status()
+        return response
+
     def _check(self) -> None:
         if not self._handle:
             raise RciError("client is closed")
@@ -502,21 +1239,963 @@ class Client:
             pass
 
 
+def _is_utf8(body: bytes) -> bool:
+    try:
+        body.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _json_path(value: Any, path: str) -> Any:
+    """The subset of JSONPath curl_cffi accepts: `$`, `.key`, `["key"]`, `[n]`."""
+    rest = path.strip()
+    if rest.startswith("$"):
+        rest = rest[1:]
+    while rest:
+        if rest.startswith("."):
+            rest = rest[1:]
+        if rest.startswith("["):
+            end = rest.index("]")
+            token = rest[1:end]
+            key: Any = int(token) if token.isdigit() else token.strip("\"'")
+            value = value[key]
+            rest = rest[end + 1:]
+            continue
+        stop = len(rest)
+        for mark in (".", "["):
+            at = rest.find(mark)
+            if at != -1:
+                stop = min(stop, at)
+        value = value[rest[:stop]]
+        rest = rest[stop:]
+    return value
+
+
 def _options_json(options: Mapping[str, Any]) -> str:
     if not options:
         return ""
     payload = {}
     for key, value in options.items():
-        if key == "headers" and value:
-            payload["headers"] = [[str(n), str(v)] for n, v in value]
+        if key == "curl_cffi":
+            # ABI 10: the ABI translates the curl_cffi spellings itself, so a
+            # binding passes the raw object through instead of pre-translating.
+            payload["curl_cffi"] = value
         else:
+            # `headers`/`params`/`form`/`cookies` travel as whatever the caller
+            # gave (a dict, a pair list, or curl_cffi's `"Name: value"` lines);
+            # the ABI (ABI 11) accepts all three shapes, so no flattening here.
             payload[key] = value
     return json.dumps(payload)
+
+
+def _header_pairs(headers: Any) -> list[list[str]]:
+    """`{"Name": "v"}`, `[("Name", "v")]` or `["Name: v"]` -> `[["Name", "v"]]`.
+
+    A `None` value stays `None`, which the ABI reads as "remove this header"
+    (curl_cffi's `headers={"Name": None}`).
+    """
+    if isinstance(headers, Mapping):
+        return [[str(name), None if value is None else str(value)] for name, value in headers.items()]
+    pairs: list[list[Any]] = []
+    for item in headers:
+        if isinstance(item, str):
+            name, _, value = item.partition(":")
+            pairs.append([name.strip(), value.strip()])
+        else:
+            name, value = item
+            pairs.append([str(name), None if value is None else str(value)])
+    return pairs
+
+
+def _pair_list(value: Any) -> list[list[str]]:
+    """A mapping or a sequence of pairs -> `[[name, value], ...]`."""
+    if isinstance(value, Mapping):
+        return [[str(name), str(item)] for name, item in value.items()]
+    return [[str(name), str(item)] for name, item in value]
+
+
+def _translate_curl_cffi_options(options: Mapping[str, Any], at_handle: bool = False) -> dict[str, Any]:
+    """Reduce the Python-only parts of curl_cffi's arguments, then leave the
+    rest to the ABI.
+
+    ABI 10/11 translates curl_cffi's own spellings itself — `timeout` (seconds,
+    or a `(connect, read)` pair), `verify` (bool or CA path), `cert` (a path or a
+    `(cert, key)` pair), `http_version` (curl numbers or `"v1"` names),
+    `form_boundary` (a bool), `quote`, `allow_redirects`/`follow`, and
+    `extra_fp`'s field names — on both a handle and a request, whether they are
+    top-level keys or nested under `curl_cffi`. So the binding only has to deal
+    with the types a JSON boundary cannot carry:
+
+    * `data=` / `files=` whose payload is Python `bytes` -> base64 / hex;
+    * an `ExtraFingerprints` dataclass -> a plain dict;
+    * a `CurlMime` multipart builder -> the ABI's `files` triples.
+
+    Everything else passes through unchanged; the ABI is the authority on the
+    keys and reports a typo as an error rather than a silent default.
+    """
+    out: dict[str, Any] = dict(options)
+
+    # data=: curl_cffi takes a mapping / pair list (a urlencoded form), a str
+    # (a text body), or bytes (a binary body). The type is Python's to know, so
+    # the shape is decided here; the ABI's `curl_cffi` object has no `data` for
+    # the top-level spelling.
+    if "data" in out:
+        data = out.pop("data")
+        if isinstance(data, Mapping) or (isinstance(data, (list, tuple)) and data and isinstance(data[0], (list, tuple))):
+            out.setdefault("form", _pair_list(data))
+        elif isinstance(data, str):
+            out.setdefault("body", data)
+        elif isinstance(data, (bytes, bytearray, memoryview)):
+            out.setdefault("body", bytes(data).hex())
+            out.setdefault("body_hex", True)
+
+    # files=: the ABI reads curl_cffi's `{"name": (file_name, bytes)}` mapping,
+    # but a Python `bytes` payload has to travel as base64.
+    if "files" in out and isinstance(out["files"], Mapping):
+        converted = _translate_files(out["files"])
+        if converted is not None:
+            out["files"] = converted
+
+    # extra_fp=: the ABI expands the field names; a dataclass is a Python type
+    # it cannot see, so listener it to a dict here.
+    if "extra_fp" in out:
+        extra = out["extra_fp"]
+        if extra is not None and not isinstance(extra, Mapping):
+            out["extra_fp"] = {name: getattr(extra, name) for name in dir(extra) if not name.startswith("_")}
+
+    # quote="": curl_cffi's default `""` means "encode params"; `False` means
+    # the caller already did. An empty string and None are the ABI's default.
+    if "quote" in out and out["quote"] is not False:
+        out.pop("quote")
+
+    # impersonate= is handled by Client(); a `default_headers` request key is
+    # the ABI's `base_headers` inverse and is already accepted by name.
+    return out
+
+
+def _translate_files(files: Any) -> Any:
+    if not isinstance(files, Mapping):
+        return files  # already the ABI's triples
+    triples: list[list[Any]] = []
+    for name, value in files.items():
+        if isinstance(value, (tuple, list)):
+            file_name, payload = value[0], value[1]
+            triples.append([str(name), _base64_bytes(payload), [str(file_name), "application/octet-stream"]])
+        elif isinstance(value, str) and value.startswith("@"):
+            triples.append([str(name), value, None])  # an @path the ABI streams
+        elif isinstance(value, (bytes, bytearray)):
+            triples.append([str(name), _base64_bytes(bytes(value)), [str(name), "application/octet-stream"]])
+        else:
+            triples.append([str(name), value, None])
+    return triples
+
+
+def _base64_bytes(payload: bytes) -> str:
+    import base64
+    return base64.b64encode(payload).decode("ascii")
 
 
 # ---------------------------------------------------------------------------
 # Profile and Response
 # ---------------------------------------------------------------------------
+
+
+class AsyncClient:
+    """A `Client` whose requests do not block the event loop (curl_cffi's
+    `AsyncSession`).
+
+    The ABI's three-state job is the primitive: `rci_request_start` runs the
+    request on the library's thread and `await request()` parks the coroutine
+    on `rci_request_poll`, polled in an executor, so the loop keeps serving
+    other tasks. The rest of the surface is the same as `Client`.
+    """
+
+    def __init__(self, profile: str = "chrome", library: Optional[Library] = None, **options: Any) -> None:
+        self._client = Client(profile, library=library, **options)
+
+    async def __aenter__(self) -> "AsyncClient":
+        return self
+
+    async def __aexit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._client.close()
+
+    async def stream(self, method: str, url: str, **options: Any) -> "StreamResponse":
+        """`await client.stream(...)`: the same streamed response, in a thread."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, lambda: self._client.stream(method, url))
+
+    async def ws_connect(self, url: str, headers: Optional[Iterable[Sequence[str]]] = None) -> "AsyncWebSocket":
+        """curl_cffi's `AsyncSession.ws_connect`; the handshake runs in a thread."""
+        loop = asyncio.get_running_loop()
+        socket = await loop.run_in_executor(None, self._client.ws_connect, url, headers)
+        return AsyncWebSocket(self, socket)
+
+    async def request(self, method: str, url: str, **options: Any) -> "Response":
+        """`await client.request("GET", url, ...)` — curl_cffi's `AsyncSession.request`."""
+        client = self._client
+        client._check()
+        payload = _options_json(options)
+        loop = asyncio.get_running_loop()
+        job = client._lib.dll.rci_request_start(
+            client._handle, method.encode(), url.encode(), payload.encode() if payload else None
+        )
+        if not job:
+            raise RciError("rci_request_start returned NULL")
+
+        def wait_once() -> "Response":
+            # `rci_request_wait` blocks on a condition variable in the library,
+            # so it runs in the executor: the event loop stays free, and there
+            # is no 1 ms poll/sleep loop per request.
+            pointer = client._lib.dll.rci_request_wait(job, 30_000)
+            if pointer is None or pointer == 0:
+                raise RciError("the job did not finish within 30 s")
+            return Response(client._lib._take(pointer), client._lib)
+
+        try:
+            return await loop.run_in_executor(None, wait_once)
+        finally:
+            client._lib.dll.rci_request_job_free(job)
+
+    async def request_options(self, method: str, url: str, content: Any = None, **options: Any) -> "Response":
+        if content is not None:
+            raise TypeError("an async client streams content in a thread; pass the body through options")
+        return await self.request(method, url, **options)
+
+    async def get(self, url: str, **options: Any) -> "Response":
+        return await self.request("GET", url, **options)
+
+    async def post(self, url: str, content: Any = None, **options: Any) -> "Response":
+        if isinstance(content, (bytes, bytearray, memoryview)):
+            options["body"] = bytes(content).hex()
+            options["body_hex"] = True
+        elif isinstance(content, str):
+            options["body"] = content
+        elif content is not None:
+            raise TypeError("an async client takes a str or bytes body; use request_upload for streams")
+        return await self.request("POST", url, **options)
+
+    def cookies(self) -> list[dict[str, Any]]:
+        return self._client.cookies()
+
+    def set_cookie(self, name: str, value: str, **attributes: Any) -> None:
+        self._client.set_cookie(name, value, **attributes)
+
+    def delete_cookies(self, name: Optional[str] = None, **attributes: Any) -> int:
+        return self._client.delete_cookies(name, **attributes)
+
+
+class AsyncWebSocket:
+    """A `WebSocket` whose blocking calls run in an executor (curl_cffi's
+    `AsyncWebSocket`).
+
+    `await ws.recv()` runs `rci_websocket_recv` in a worker thread, so the
+    event loop keeps serving; the frame types are the same as `WebSocket`.
+    """
+
+    def __init__(self, client: "AsyncClient", socket: "WebSocket") -> None:
+        self._client = client
+        self._socket = socket
+
+    async def _call(self, function: Any, *args: Any) -> Any:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, function, *args)
+
+    async def send(self, payload: str | bytes) -> None:
+        await self._call(self._socket.send, payload)
+
+    async def send_str(self, text: str) -> None:
+        await self._call(self._socket.send_str, text)
+
+    async def send_binary(self, payload: bytes) -> None:
+        await self._call(self._socket.send_binary, bytes(payload))
+
+    async def send_json(self, value: Any) -> None:
+        await self._call(self._socket.send_json, value)
+
+    async def ping(self, payload: bytes = b"") -> None:
+        await self._call(self._socket.ping, bytes(payload))
+
+    async def pong(self, payload: bytes = b"") -> None:
+        await self._call(self._socket.pong, bytes(payload))
+
+    async def recv(self) -> tuple[str, bytes]:
+        return await self._call(self._socket.recv)
+
+    async def recv_str(self) -> str:
+        return await self._call(self._socket.recv_str)
+
+    async def recv_json(self) -> Any:
+        return await self._call(self._socket.recv_json)
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        await self._call(self._socket.close, code, reason)
+
+    @property
+    def close_code(self) -> Optional[int]:
+        return self._socket.close_code
+
+    @property
+    def close_reason(self) -> Optional[str]:
+        return self._socket.close_reason
+
+    async def __aenter__(self) -> "AsyncWebSocket":
+        return self
+
+    async def __aexit__(self, *_exc: Any) -> None:
+        await self.close()
+
+
+class StreamResponse:
+    """A `Response` whose body arrived as network chunks.
+
+    It exposes the same helpers as `Response`; `chunks` keeps the pieces as
+    they came off the wire, so `iter_content(chunk_size=0)` yields them
+    without re-slicing.
+    """
+
+    def __init__(self, head: Mapping[str, Any], chunks: list[bytes], library: "Library",
+                 parsed_cookies: Optional[list[dict[str, Any]]] = None) -> None:
+        body = b"".join(chunks)
+        self.raw = {
+            "status": head.get("status", 0),
+            "version": head.get("version", ""),
+            "url": head.get("url", ""),
+            "headers": head.get("headers", []),
+            "body": body,
+            # The ABI's text rule applies here too: valid UTF-8 is text.
+            "body_is_text": _is_utf8(body),
+            "chunks": list(chunks),
+            # ABI 12: the response's parsed `Set-Cookie` rows, when the
+            # streaming entry reported them; the binding does not re-split.
+            "cookies": parsed_cookies,
+        }
+        self._lib = library
+
+    @property
+    def chunks(self) -> list[bytes]:
+        return list(self.raw["chunks"])
+
+    def iter_content(self, chunk_size: int = 0, decode_unicode: bool = False) -> "Iterator[bytes]":
+        """The chunks as they arrived; `chunk_size` re-slices them."""
+        if chunk_size <= 0:
+            yield from self.raw["chunks"]
+        else:
+            for chunk in self.raw["chunks"]:
+                for start in range(0, len(chunk), chunk_size):
+                    yield chunk[start:start + chunk_size]
+
+    def iter_lines(self, chunk_size: int = 0, decode_unicode: bool = False, delimiter: Optional[bytes] = None) -> "Iterator[Any]":
+        separator = delimiter if delimiter is not None else b"\n"
+        for line in self.content.split(separator):
+            yield line.decode("utf-8", "replace") if decode_unicode else line
+
+    @property
+    def body_is_text(self) -> bool:
+        return bool(self.raw["body_is_text"])
+
+    @property
+    def content(self) -> bytes:
+        return b"".join(self.raw["chunks"])
+
+    @property
+    def text(self) -> str:
+        if self.body_is_text:
+            return self.content.decode("utf-8")
+        return self.content.decode("utf-8", "replace")
+
+    def json(self, **kw: Any) -> Any:
+        return json.loads(self.text, **kw)
+
+    def header(self, name: str) -> Optional[str]:
+        lowered = name.lower()
+        for key, value in self.raw["headers"]:
+            if key.lower() == lowered:
+                return value
+        return None
+
+    status = property(lambda self: int(self.raw["status"]))
+    version = property(lambda self: str(self.raw["version"]))
+    url = property(lambda self: str(self.raw["url"]))
+
+    # The same curl_cffi names `Response` carries.
+    status_code = property(lambda self: int(self.raw["status"]))
+    http_version = property(lambda self: {"HTTP/1.0": 10, "HTTP/1.1": 11, "HTTP/2.0": 20, "HTTP/3.0": 30}.get(str(self.raw["version"]), 0))
+
+    @property
+    def headers(self) -> "ResponseHeaders":
+        return ResponseHeaders(self.raw["headers"])
+
+    @property
+    def cookies(self) -> "ResponseCookies":
+        return ResponseCookies(self.raw["headers"], self.raw.get("cookies"))
+
+    @property
+    def ok(self) -> bool:
+        return 200 <= self.status < 400
+
+    def __iter__(self) -> "Iterator[bytes]":
+        return iter(self.raw["chunks"])
+
+    def close(self) -> None:
+        """curl_cffi's `Response.close()`. The stream is already fully read,
+        so there is nothing to release; this keeps `with client.stream(...)`
+        working."""
+        return None
+
+    def __enter__(self) -> "StreamResponse":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+
+class Job:
+    """A request running off the calling thread (`rci_request_start`)."""
+
+    def __init__(self, library: "Library", handle: Any) -> None:
+        self._lib = library
+        self._handle = handle
+        self._reply: Optional[Response] = None
+
+    def poll(self) -> Optional["Response"]:
+        """`None` while the request runs, the `Response` once it finished."""
+        if self._reply is not None:
+            return self._reply
+        pointer = self._lib.dll.rci_request_poll(self._handle)
+        if pointer is None or pointer == 0:
+            return None
+        self._reply = Response(self._lib._take(pointer), self._lib)
+        return self._reply
+
+    def wait(self, timeout: float = 30.0) -> "Response":
+        """Block until the response is ready (ABI 10's `rci_request_wait`).
+
+        The library does the waiting on a condition variable, so this binding
+        no longer polls: a missed notify, a timer and a sleep are all gone.
+        """
+        if self._reply is not None:
+            return self._reply
+        deadline_ms = max(1, int(float(timeout) * 1000))
+        pointer = self._lib.dll.rci_request_wait(self._handle, deadline_ms)
+        if pointer is None or pointer == 0:
+            raise RciError("the job did not finish within %.1f s" % timeout)
+        self._reply = Response(self._lib._take(pointer), self._lib)
+        return self._reply
+
+    def free(self) -> None:
+        """Release the job; a running request detaches and finishes unseen."""
+        if self._handle is not None:
+            self._lib.dll.rci_request_job_free(self._handle)
+            self._handle = None
+
+    def __enter__(self) -> "Job":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.free()
+
+
+class WebSocket:
+    """A WebSocket opened by `Client.ws_connect` (curl_cffi's `WebSocket`).
+
+    The frames and the close code/reason come from the ABI's recv JSON; a
+    close frame arrives as `{"kind":"close","close":{"code":...,"reason":...}}`.
+    """
+
+    def __init__(self, client: "Client", url: str = "", on_data: Optional[Callable[[str, bytes], None]] = None) -> None:
+        self._client = client
+        self._url = url
+        self._on_data = on_data
+        self.close_code: Optional[int] = None
+        self.close_reason: Optional[str] = None
+        # Kept alive for the socket's lifetime; see Client.ws_connect.
+        self._callbacks: Any = None
+        self._ctypes_callbacks: Any = None
+
+    def _make_callbacks(
+        self,
+        on_open: Optional[Callable[[], None]],
+        on_message: Optional[Callable[["Message"], None]],
+        on_error: Optional[Callable[[str], None]],
+        on_close: Optional[Callable[[int, str], None]],
+    ) -> "tuple[Any, Any, Any, Any, Any, Any, Any, Any]":
+        """The four ctypes callbacks the ABI stores on the handle."""
+        names = {1: "text", 2: "binary", 3: "ping", 4: "pong", 5: "close"}
+
+        def _on_open(_userdata: Any) -> None:
+            if on_open is not None:
+                on_open()
+
+        def _on_message(_userdata: Any, kind: int, pointer: Any, length: int) -> None:
+            payload = ctypes.string_at(pointer, length) if length else b""
+            name = names.get(kind, "unknown")
+            if on_message is not None:
+                on_message(Message(name, payload))
+            if self._on_data is not None:
+                self._on_data(name, payload)
+
+        def _on_error(_userdata: Any, text: Any) -> None:
+            message = (text or b"").decode("utf-8", "replace")
+            if on_error is not None:
+                on_error(message)
+
+        def _on_close(_userdata: Any, code: int, reason: Any) -> None:
+            text = (reason or b"").decode("utf-8", "replace")
+            self.close_code, self.close_reason = code, text
+            if on_close is not None:
+                on_close(code, text)
+
+        return (
+            _EVENT_CALLBACK(_on_open),
+            _MESSAGE_CALLBACK(_on_message),
+            _TEXT_CALLBACK(_on_error),
+            _CLOSE_CALLBACK(_on_close),
+        )
+
+    def _recv(self) -> dict[str, Any]:
+        reply = self._client._lib._take(self._client._lib.dll.rci_websocket_recv(self._client._handle))
+        if "error" in reply:
+            _raise_error(reply)
+        if reply.get("kind") == "close" and isinstance(reply.get("close"), dict):
+            self.close_code = int(reply["close"].get("code", 0))
+            self.close_reason = reply["close"].get("reason")
+        return reply
+
+    def send(self, payload: str | bytes) -> None:
+        """Send a text frame (`str`) or a binary one (`bytes`)."""
+        binary = not isinstance(payload, str)
+        data = payload.encode() if isinstance(payload, str) else bytes(payload)
+        self._send_kind("binary" if binary else "text", data)
+
+    def send_str(self, text: str) -> None:
+        self._send_kind("text", text.encode())
+
+    def send_binary(self, payload: bytes) -> None:
+        self._send_kind("binary", bytes(payload))
+
+    def send_json(self, value: Any) -> None:
+        self.send_str(json.dumps(value))
+
+    def ping(self, payload: bytes = b"") -> None:
+        self._send_kind("ping", bytes(payload))
+
+    def pong(self, payload: bytes = b"") -> None:
+        self._send_kind("pong", bytes(payload))
+
+    def _send_kind(self, kind: str, data: bytes) -> None:
+        buffer = ctypes.create_string_buffer(data) if data else None
+        pointer = ctypes.cast(buffer, ctypes.c_void_p) if buffer is not None else None
+        reply = self._client._lib._take(self._client._lib.dll.rci_websocket_send_kind(
+            self._client._handle, pointer, len(data), json.dumps({"kind": kind}).encode()))
+        if reply:
+            raise RciError(str(reply.get("error", "the frame was not sent")))
+
+    def recv(self) -> tuple[str, bytes]:
+        """The next `(kind, payload)`; kind is text, binary, ping, pong or close."""
+        record = self._recv()
+        body = record.get("body", "")
+        payload = body.encode() if record.get("body_is_text", True) else bytes.fromhex(body)
+        return str(record.get("kind", "unknown")), payload
+
+    def recv_str(self) -> str:
+        kind, payload = self.recv()
+        if kind != "text":
+            raise RciError(f"the next frame is {kind}, not text")
+        return payload.decode()
+
+    def recv_json(self) -> Any:
+        return json.loads(self.recv_str())
+
+    def close(self, code: int = 1000, reason: str = "") -> None:
+        """Close with an RFC 6455 code and reason (curl_cffi's `close(code, reason)`)."""
+        reply = self._client._lib._take(self._client._lib.dll.rci_websocket_close_with(
+            self._client._handle, code, reason.encode() if reason else None))
+        if reply:
+            raise RciError(str(reply.get("error", "the close frame was not sent")))
+
+    def run_forever(self) -> None:
+        """Drive the socket until the peer closes (curl_cffi's `run_forever`).
+
+        The `on_*` callbacks were registered by `ws_connect`; this runs the
+        ABI's callback loop, so no Python polling thread is involved.
+        """
+        ran = self._client._lib._take(self._client._lib.dll.rci_websocket_run(self._client._handle))
+        if ran and "error" in ran:
+            raise RciError(str(ran["error"]))
+
+    def __enter__(self) -> "WebSocket":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+
+class Message:
+    """One WebSocket frame, as `run_forever` reports it."""
+
+    __slots__ = ("type", "data")
+
+    def __init__(self, type_name: str, data: bytes) -> None:
+        self.type = type_name
+        self.data = data
+
+    def __repr__(self) -> str:
+        return f"Message({self.type!r}, {self.data!r})"
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Message) and (self.type, self.data) == (other.type, other.data)
+
+    def __hash__(self) -> int:
+        return hash((self.type, self.data))
+
+    def __enter__(self) -> "WebSocket":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+
+class ResponseCookie:
+    """One `Set-Cookie` cookie, with the attributes the header carried."""
+
+    __slots__ = ("name", "value", "domain", "path", "secure", "http_only", "expires", "raw")
+
+    def __init__(self, name: str, value: str, domain: str = "", path: str = "/", secure: bool = False,
+                 http_only: bool = False, expires: Optional[int] = None, raw: str = "") -> None:
+        self.name = name
+        self.value = value
+        self.domain = domain
+        self.path = path
+        self.secure = secure
+        self.http_only = http_only
+        self.expires = expires
+        self.raw = raw
+
+    @classmethod
+    def parse(cls, header: str) -> "ResponseCookie":
+        parts = [part.strip() for part in header.split(";")]
+        name, _, value = parts[0].partition("=")
+        cookie = cls(name.strip(), value.strip(), raw=header)
+        for attribute in parts[1:]:
+            key, _, val = attribute.partition("=")
+            key = key.strip().lower()
+            val = val.strip()
+            if key == "domain":
+                cookie.domain = val
+            elif key == "path":
+                cookie.path = val or "/"
+            elif key == "secure":
+                cookie.secure = True
+            elif key == "httponly":
+                cookie.http_only = True
+            elif key in ("max-age", "expires"):
+                # Max-Age wins; an HTTP-date is left as 0 (a session cookie)
+                # unless it parses, because the ABI reports Unix time.
+                try:
+                    cookie.expires = int(val)
+                except ValueError:
+                    cookie.expires = cookie.expires or 0
+        return cookie
+
+    def __repr__(self) -> str:
+        return f"ResponseCookie({self.name!r}, domain={self.domain!r}, path={self.path!r})"
+
+
+class ResponseHeaders:
+    """curl_cffi's `Response.headers`: a case-insensitive multi-dict view.
+
+    `headers["content-type"]` is the first value with repeated values joined
+    by `", "` (RFC 7230 §3.2.2, curl_cffi's rule); `get_list` returns every
+    value; `multi_items` returns the pairs in arrival order.
+    """
+
+    __slots__ = ("_pairs",)
+
+    def __init__(self, pairs: Iterable[Sequence[str]]) -> None:
+        self._pairs = [(str(name), "" if value is None else str(value)) for name, value in pairs]
+
+    def __getitem__(self, name: str) -> str:
+        values = self.get_list(name)
+        if not values:
+            raise KeyError(name)
+        return ", ".join(values)
+
+    def get(self, name: str, default: Any = None) -> Any:
+        values = self.get_list(name)
+        return ", ".join(values) if values else default
+
+    def get_list(self, name: str) -> list[str]:
+        lowered = name.lower()
+        return [value for key, value in self._pairs if key.lower() == lowered]
+
+    def multi_items(self) -> list[tuple[str, str]]:
+        return list(self._pairs)
+
+    def keys(self) -> list[str]:
+        seen: dict[str, None] = {}
+        for key, _ in self._pairs:
+            seen.setdefault(key, None)
+        return list(seen)
+
+    def items(self) -> list[tuple[str, str]]:
+        return [(key, self[key]) for key in self.keys()]
+
+    def __contains__(self, name: Any) -> bool:
+        return bool(self.get_list(str(name)))
+
+    def __iter__(self) -> "Iterator[str]":
+        return iter(self.keys())
+
+    def __len__(self) -> int:
+        return len(self._pairs)
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, ResponseHeaders):
+            return self._pairs == other._pairs
+        if isinstance(other, Mapping):
+            return dict(self.items()) == dict(other.items())
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return f"ResponseHeaders({dict(self.items())!r})"
+
+    def as_dict(self) -> dict[str, str]:
+        return dict(self.items())
+
+
+class ClientCookies:
+    """curl_cffi's `Session.cookies`: the handle's jar as a mapping.
+
+    `session.cookies["sid"]` is the value; `get(name, domain=, path=)` picks
+    one scope and raises `CookieConflict` (as curl_cffi does) when two
+    different domains hold different values for the same name.
+    """
+
+    __slots__ = ("_client",)
+
+    def __init__(self, client: "Client") -> None:
+        self._client = client
+
+    def _rows(self) -> list[dict[str, Any]]:
+        return self._client.cookies()
+
+    def __getitem__(self, name: str) -> str:
+        value = self.get(name)
+        if value is None:
+            raise KeyError(name)
+        return value
+
+    def get(self, name: str, default: Any = None, domain: Optional[str] = None,
+            path: Optional[str] = None) -> Any:
+        value: Any = None
+        matched_domain = ""
+        for row in self._rows():
+            if row.get("name") != name:
+                continue
+            if domain is not None and row.get("domain") != domain:
+                continue
+            if path is not None and row.get("path") != path:
+                continue
+            if (
+                value is not None
+                and not matched_domain.endswith(str(row.get("domain") or ""))
+                and not str(row.get("domain") or "").endswith(matched_domain)
+                and value != row.get("value")
+            ):
+                raise CookieConflict(
+                    f"multiple cookies named {name!r} on {matched_domain!r} and "
+                    f"{row.get('domain')!r}; pass domain="
+                )
+            value = row.get("value")
+            matched_domain = str(row.get("domain") or "")
+        return default if value is None else value
+
+    def get_dict(self, domain: Optional[str] = None, path: Optional[str] = None) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for row in self._rows():
+            if domain is not None and row.get("domain") != domain:
+                continue
+            if path is not None and row.get("path") != path:
+                continue
+            out[row["name"]] = row["value"]
+        return out
+
+    def keys(self) -> list[str]:
+        return [row["name"] for row in self._rows()]
+
+    def __contains__(self, name: Any) -> bool:
+        return self.get(str(name)) is not None
+
+    def __iter__(self) -> "Iterator[str]":
+        return iter(self.keys())
+
+    def __len__(self) -> int:
+        return len(self._rows())
+
+    def __repr__(self) -> str:
+        return f"ClientCookies({self.get_dict()!r})"
+
+
+class ResponseCookies:
+    """curl_cffi's `Response.cookies`: a mapping from name to cookie value.
+
+    `cookies["sid"]` is the decoded value, as with curl_cffi's `Cookies`;
+    `cookies.jar` is every `ResponseCookie` with its attributes.
+    """
+
+    __slots__ = ("jar",)
+
+    def __init__(self, headers: Iterable[Sequence[str]], parsed: Optional[Iterable[Mapping[str, Any]]] = None) -> None:
+        collected: dict[str, ResponseCookie] = {}
+        if parsed is not None:
+            # The native layer already parsed the Set-Cookie fields with its
+            # RFC 6265 code (correct default path, Unix expiry, host_only);
+            # prefer it so the binding does not re-implement the parse.
+            for row in parsed:
+                name = str(row.get("name", ""))
+                if not name:
+                    continue
+                collected[name] = ResponseCookie(
+                    name, str(row.get("value", "")),
+                    domain=str(row.get("domain", "")), path=str(row.get("path", "/")),
+                    secure=bool(row.get("secure", False)), http_only=bool(row.get("http_only", False)),
+                    expires=int(row.get("expires", 0) or 0),
+                )
+        else:
+            for key, value in headers:
+                if str(key).lower() != "set-cookie":
+                    continue
+                cookie = ResponseCookie.parse("" if value is None else str(value))
+                if cookie.name:
+                    collected[cookie.name] = cookie
+        self.jar = collected
+
+    def __getitem__(self, name: str) -> str:
+        return self.jar[name].value
+
+    def get(self, name: str, default: Any = None) -> Any:
+        cookie = self.jar.get(name)
+        return default if cookie is None else cookie.value
+
+    def cookie_of(self, name: str) -> Optional[ResponseCookie]:
+        return self.jar.get(name)
+
+    def get_dict(self) -> dict[str, str]:
+        return {name: cookie.value for name, cookie in self.jar.items()}
+
+    def keys(self) -> list[str]:
+        return list(self.jar)
+
+    def __contains__(self, name: Any) -> bool:
+        return name in self.jar
+
+    def __iter__(self) -> "Iterator[str]":
+        return iter(self.jar)
+
+    def __len__(self) -> int:
+        return len(self.jar)
+
+    def __repr__(self) -> str:
+        return f"ResponseCookies({self.get_dict()!r})"
+
+
+class TlsStream:
+    """A TCP socket carrying the profile's TLS handshake (`rci_tls_connect`).
+
+    A file-like object, so a caller can drive any protocol over it with
+    `read`/`write`/`readline`. Iterating yields lines. `close()` sends
+    `close_notify`; the socket is released either way.
+    """
+
+    def __init__(self, library: "Library", pointer: Any) -> None:
+        self._lib = library
+        self._pointer = pointer
+        self._closed = False
+
+    def read(self, size: int = -1) -> bytes:
+        """Read up to `size` bytes; `-1` reads until the peer closes."""
+        pieces: list[bytes] = []
+        if size is None or size < 0:
+            while True:
+                piece = self._read_once(65536)
+                if not piece:
+                    break
+                pieces.append(piece)
+        else:
+            remaining = size
+            while remaining > 0:
+                piece = self._read_once(min(remaining, 65536))
+                if not piece:
+                    break
+                pieces.append(piece)
+                remaining -= len(piece)
+        return b"".join(pieces)
+
+    def _read_once(self, capacity: int) -> bytes:
+        buffer = ctypes.create_string_buffer(capacity)
+        got = int(self._lib.dll.rci_tls_read(self._pointer, buffer, capacity))
+        if got < 0:
+            raise RciError(self._lib._last_error() or "TLS read failed")
+        return buffer.raw[:got]
+
+    def readline(self, limit: int = -1) -> bytes:
+        """Read through the next `\\n` (or `limit` bytes)."""
+        line = bytearray()
+        while limit < 0 or len(line) < limit:
+            piece = self._read_once(1)
+            if not piece:
+                break
+            line += piece
+            if piece == b"\n":
+                break
+        return bytes(line)
+
+    def write(self, data: bytes | str) -> int:
+        """Write all of `data`; a large write is sent in pieces."""
+        payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        sent = 0
+        while sent < len(payload):
+            chunk = payload[sent:]
+            written = int(self._lib.dll.rci_tls_write(self._pointer, chunk, len(chunk)))
+            if written < 0:
+                raise RciError(self._lib._last_error() or "TLS write failed")
+            if written == 0:
+                raise RciError("TLS write accepted no bytes")
+            sent += written
+        return sent
+
+    def flush(self) -> None:
+        return None
+
+    def __iter__(self) -> "Iterator[bytes]":
+        while True:
+            line = self.readline()
+            if not line:
+                return
+            yield line
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._lib.dll.rci_tls_shutdown(self._pointer)
+            self._lib.dll.rci_tls_free(self._pointer)
+
+    def __enter__(self) -> "TlsStream":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            if not self._closed:
+                self._lib.dll.rci_tls_free(self._pointer)
+        except Exception:  # noqa: BLE001 - interpreter shutdown is not worth crashing over
+            pass
 
 
 class Profile:
@@ -543,9 +2222,14 @@ class Response:
         self.raw = dict(reply)
         self._lib = library
         if "error" in reply:
-            raise RciError(str(reply["error"]))
+            _raise_error(reply)
 
-    _FIELDS = ("status", "version", "url", "headers", "body", "body_is_text")
+    _FIELDS = (
+        "status", "version", "url", "body", "body_is_text",
+        # Present on the rci_request_with_options response.
+        "ok", "reason", "elapsed_ms", "download_size", "upload_size",
+        "header_size", "redirect_count", "primary_ip", "primary_port",
+    )
 
     def __getattr__(self, item: str) -> Any:
         if item in Response._FIELDS:
@@ -559,7 +2243,15 @@ class Response:
 
     @property
     def ok(self) -> bool:
-        return 200 <= int(self.raw.get("status", 0)) < 300
+        """curl_cffi's `Response.ok`: 200 <= status < 400."""
+        if "ok" in self.raw:
+            return bool(self.raw["ok"])
+        return 200 <= int(self.raw.get("status", 0)) < 400
+
+    @property
+    def reason(self) -> str:
+        """The status reason phrase; "" when the ABI did not report one."""
+        return str(self.raw.get("reason", ""))
 
     @property
     def body_is_text(self) -> bool:
@@ -567,14 +2259,44 @@ class Response:
 
     @property
     def text(self) -> str:
-        """The body as text. Raises when the body is binary; use `content`."""
-        if not self.body_is_text:
-            raise ValueError("binary body; use Response.content")
-        return self.raw.get("body", "")
+        """The body as text, decoded the way curl_cffi's `Response.text` is.
+
+        A response whose Content-Type names a non-UTF-8 charset (a GBK page,
+        say) is decoded by the ABI into `"text"`, and that value is returned
+        here, so `response.text` works exactly as with curl_cffi. A body that
+        is not UTF-8 and named no charset is genuinely binary: this raises, and
+        `content` returns the bytes.
+        """
+        # ABI 9's `decoded_text` is the final text, so the binding no longer
+        # branches on the charset. It is authoritative when the body is text,
+        # or when the charset is not UTF-8 (a GBK page); for a genuinely
+        # binary body with the UTF-8 default it is a lossy rendering, and this
+        # binding keeps its documented "binary body; use content" error, which
+        # also lets a callable `default_encoding` decide the decode instead.
+        encoding = str(self.raw.get("encoding", "utf-8")).lower()
+        decoded = self.raw.get("decoded_text")
+        if decoded is not None and not isinstance(decoded, (dict, list)):
+            if self.body_is_text or encoding not in ("utf-8", "utf8"):
+                return str(decoded)
+        # An older library (ABI 8 or earlier) has no `decoded_text`; its
+        # `text` is the non-UTF-8 decode, and `body` covers the rest.
+        legacy = self.raw.get("text")
+        if legacy is not None and encoding not in ("utf-8", "utf8"):
+            return str(legacy)
+        if self.body_is_text:
+            return self.raw.get("body", "")
+        callback = getattr(self, "_encoding_callable", None)
+        if callback is not None:
+            # curl_cffi's callable `default_encoding`: bytes -> text.
+            return callback(self.content)
+        raise ValueError("binary body; use Response.content")
 
     @property
     def content(self) -> bytes:
-        """The body as bytes, decoding the hex form when `body_is_text` is false."""
+        """The body as bytes: `body_base64` (ABI 9), else the ABI 8 hex form."""
+        encoded = self.raw.get("body_base64")
+        if isinstance(encoded, str):
+            return base64.b64decode(encoded)
         if self.body_is_text:
             return self.raw.get("body", "").encode("utf-8")
         return bytes.fromhex(self.raw.get("body", ""))
@@ -591,9 +2313,162 @@ class Response:
     def header_names(self) -> list[str]:
         return [key for key, _ in self.raw.get("headers", [])]
 
-    def json(self) -> Any:
-        """Parse the body as JSON (text bodies only)."""
-        return json.loads(self.text)
+    def json(self, path: Optional[str] = None, **kw: Any) -> Any:
+        """Parse the body as JSON (curl_cffi's `Response.json(path=None, **kw)`).
+
+        `path` is a dotted key path (`"$.a.b"`, `"a.b"` or `"a[0]"`), which is
+        the subset of JSONPath curl_cffi documents for this argument.
+        """
+        value = json.loads(self.text, **kw)
+        if path is None:
+            return value
+        return _json_path(value, path)
+
+    @property
+    def is_redirect(self) -> bool:
+        """curl_cffi's `Response.is_redirect`: 3xx with a `Location` header."""
+        return 300 <= int(self.raw.get("status", 0)) < 400 and self.header("location") is not None
+
+    @property
+    def history(self) -> list[dict[str, Any]]:
+        """The redirect hops of this response, each `{status, url}`."""
+        return list(self.raw.get("history") or [])
+
+    @property
+    def redirect_url(self) -> Optional[str]:
+        """curl_cffi's `redirect_url`: the URL a redirect points at.
+
+        A followed redirect reports the ABI's `redirect_url` (the first
+        `Location`); an unfollowed 3xx falls back to resolving this
+        response's own `Location`.
+        """
+        if self.raw.get("redirect_url"):
+            return str(self.raw["redirect_url"])
+        if not self.is_redirect:
+            return None
+        location = self.header("location") or ""
+        try:
+            return urljoin(self.raw.get("url", ""), location)
+        except ValueError:
+            return location or None
+
+    # -- curl_cffi attribute aliases ----------------------------------------
+    # curl_cffi's `Response` is an object with these names. A binding written
+    # against it reads `r.status_code`, `r.headers["x"]`, `r.cookies["sid"]`;
+    # these aliases make the same code run here without a rewrite.
+
+    @property
+    def status_code(self) -> int:
+        """curl_cffi's `Response.status_code`; the ABI's `status`."""
+        return int(self.raw.get("status", 0))
+
+    @property
+    def http_version(self) -> int:
+        """curl_cffi's `Response.http_version`: `10`, `11`, `20`, `30`."""
+        version = str(self.raw.get("version", ""))
+        return {"HTTP/1.0": 10, "HTTP/1.1": 11, "HTTP/2.0": 20, "HTTP/3.0": 30}.get(version, 0)
+
+    @property
+    def charset(self) -> str:
+        """curl_cffi's `Response.charset`: an alias for `encoding`."""
+        return str(self.raw.get("encoding", "utf-8"))
+
+    @property
+    def request(self) -> Any:
+        """curl_cffi's `Response.request`: `{method, url, headers, body_size}`."""
+        return self.raw.get("request")
+
+    @property
+    def headers(self) -> "ResponseHeaders":
+        """curl_cffi's `Response.headers`: a case-insensitive multi-dict.
+
+        `r.headers["content-type"]` joins repeated values with `", "` like
+        curl_cffi; `get_list` returns every value.
+        """
+        return ResponseHeaders(self.raw.get("headers", []))
+
+    @property
+    def raw_headers(self) -> list[list[str]]:
+        """The header pairs in arrival order, before the multi-dict view."""
+        return [list(pair) for pair in self.raw.get("headers", [])]
+
+    @property
+    def cookies(self) -> "ResponseCookies":
+        """curl_cffi's `Response.cookies`: the `Set-Cookie` cookies by name.
+
+        `r.cookies["sid"]` is the cookie's value, as with curl_cffi; the full
+        object (attributes included) is `r.cookies.cookie_of("sid")`.
+        """
+        return ResponseCookies(self.raw.get("headers", []), self.raw.get("cookies"))
+
+    def iter_content(self, chunk_size: int = 0, decode_unicode: bool = False) -> "Iterator[bytes]":
+        """Iterate the body in bytes (curl_cffi's `Response.iter_content`).
+
+        The body is already in memory (the ABI returns it whole), so chunking
+        here is a slice of it; `chunk_size` of 0 yields one chunk.
+        """
+        data = self.content
+        if chunk_size <= 0:
+            yield data
+            return
+        for start in range(0, len(data), chunk_size):
+            yield data[start:start + chunk_size]
+
+    def iter_lines(self, chunk_size: int = 0, decode_unicode: bool = False, delimiter: Optional[bytes] = None) -> "Iterator[Any]":
+        """Iterate the body lines, split on `delimiter` (default `\n`).
+
+        curl_cffi's `Response.iter_lines`; the body is buffered, so this is a
+        split over `content`, not an incremental read.
+        """
+        separator = delimiter if delimiter is not None else b"\n"
+        for line in self.content.split(separator):
+            yield line.decode("utf-8", "replace") if decode_unicode else line
+
+    def markdown(self) -> str:
+        """curl_cffi's `Response.markdown`: text/plain or text/markdown passes
+        through; an HTML body is reduced to text with a small tag stripper,
+        because the binding has no Markdown dependency."""
+        content_type = (self.header("content-type") or "").lower()
+        if "text/plain" in content_type and self.body_is_text:
+            return self.text
+        if "markdown" in content_type and self.body_is_text:
+            return self.text
+        html = self.text
+        # A deliberately small reduction: script/style bodies and tags out,
+        # entities left as written, blank-line runs collapsed.
+        import re
+        html = re.sub(r"<script[^>]*>.*?</script>", "", html, flags=re.S | re.I)
+        html = re.sub(r"<style[^>]*>.*?</style>", "", html, flags=re.S | re.I)
+        html = re.sub(r"<[^>]+>", "", html)
+        lines = [line.strip() for line in html.splitlines()]
+        return "\n".join(line for line in lines if line)
+
+    def __bool__(self) -> bool:
+        """curl_cffi's `bool(Response)`: true when `ok`."""
+        return self.ok
+
+    def raise_for_status(self) -> "Response":
+        """Raise `RciError` unless 200 <= status < 400 (curl_cffi's rule)."""
+        if not self.ok:
+            raise RciError(f"HTTP Error {self.raw.get('status')}: {self.reason}")
+        return self
+
+    @property
+    def elapsed(self) -> Any:
+        """curl_cffi's `Response.elapsed`: a `timedelta`, 0 when the call did
+        not report one (only `rci_request_with_options` reports `elapsed_ms`)."""
+        import datetime
+
+        return datetime.timedelta(milliseconds=int(self.raw.get("elapsed_ms", 0)))
+
+    @property
+    def history(self) -> list[dict[str, Any]]:
+        """The redirects this response followed, as `{"status", "url"}` rows.
+
+        The ABI reports only the hops this request made, so a later request on
+        the same handle does not inherit an earlier one's history.
+        """
+        return list(self.raw.get("history") or [])
 
 
 # ---------------------------------------------------------------------------
@@ -628,3 +2503,111 @@ def load_fingerprints(document: Any) -> None:
 def get(profile: str, url: str) -> Response:
     """One-shot GET: builds a client, sends, frees."""
     return default_library().get(profile, url)
+
+
+# curl_cffi's one-shot module functions (`curl_cffi.requests.get(url,
+# impersonate=...)`). They take an `impersonate=` keyword; the profile falls
+# back to `chrome` when none is given. Each builds a handle, sends, frees.
+def request(method: str, url: str, *, impersonate: Optional[str] = None,
+            library: Optional[Library] = None, **options: Any) -> Response:
+    """curl_cffi's module-level `request`: one request on a throwaway handle."""
+    with Client(impersonate or "chrome", library=library, **{k: v for k, v in options.items() if _is_handle_option(k)}) as client:
+        return client.request(method, url, **{k: v for k, v in options.items() if not _is_handle_option(k)})
+
+
+def get(url: str, *, impersonate: Optional[str] = None, library: Optional[Library] = None, **options: Any) -> Response:
+    return request("GET", url, impersonate=impersonate, library=library, **options)
+
+
+def post(url: str, *, body: Any = None, impersonate: Optional[str] = None,
+         library: Optional[Library] = None, **options: Any) -> Response:
+    return request("POST", url, impersonate=impersonate, library=library, body=body, **options)
+
+
+# The option keys `rci_client_new_with_options` (a handle) accepts, so a
+# module-level call can split them from the per-request ones.
+_HANDLE_OPTION_KEYS = frozenset({
+    "timeout_ms", "connect_timeout_ms", "proxy", "proxies", "proxy_auth", "follow_redirects",
+    "follow_safe", "max_redirects", "pool_max_idle_per_host", "headers", "split_cookies",
+    "http1_only", "http_version", "insecure", "interface", "dns", "doh_url", "pkcs12_base64",
+    "pkcs12_password", "cert_pem_base64", "key_pem_base64", "base_headers", "default_headers",
+    "ciphers", "curves", "sigalgs", "target_name", "http2_settings", "http2_window_update",
+    "http2_initial_window_size", "http2_streams", "http2_no_priority", "http2_pseudo_order",
+    "extension_order", "permute_extensions", "grease", "ech_config", "alps", "new_alps_codepoint",
+    "cert_compression", "session_ticket", "pre_shared_key", "signed_cert_timestamps",
+    "status_request", "trust_anchors", "record_size_limit", "delegated_credentials",
+    "key_shares_limit", "tls_min_version", "form_boundary", "header_order", "proxy_credential_no_reuse",
+    "discard_cookies", "retry", "retry_statuses", "retry_delay_ms", "retry_jitter_ms",
+    "retry_backoff", "auth", "cookies", "params", "base_url", "ca_pem", "no_system_proxy",
+    "default_encoding", "cache", "debug", "curl_options", "akamai", "perk", "ja3",
+    # ABI 10: the curl_cffi-shaped argument object and the body-size cap.
+    "curl_cffi", "max_filesize",
+    # ABI 4/5 handle-only keys the set used to miss, so a module-level call
+    # routes them to the handle instead of the request (which rejects them).
+    "http3_settings", "http3_curves", "http3_sigalgs", "http3_pseudo_order",
+    "http3_header_order", "http3_extension_order", "quic_cid",
+    "initial_packet_number", "quic_transport_parameters",
+    "ws_header_order", "ws_disable_ticket", "ws_cert_compression",
+    "http2_stream_weight", "http2_stream_exclusive", "stream_buffer_chunks",
+})
+
+
+def _is_handle_option(key: str) -> bool:
+    return key in _HANDLE_OPTION_KEYS
+
+
+# curl_cffi's `Session` is this binding's `Client`: the same handle-backed
+# object whose constructor takes the options, and the same verbs. The alias
+# means `from rci_bindings import Session` runs curl_cffi-shaped code as is.
+Session = Client
+AsyncSession = AsyncClient
+
+
+# ---------------------------------------------------------------------------
+# ABI 3: streaming and WebSocket
+# ---------------------------------------------------------------------------
+
+# (userdata, bytes, length) -> int; 0 keeps reading.
+_CHUNK_CALLBACK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+# (userdata, status, version, url, headers_json) -> None.
+_HEAD_CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint16, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p)
+# (userdata, buffer, capacity) -> bytes written; 0 is end of body, <0 aborts.
+_READ_CALLBACK = ctypes.CFUNCTYPE(ctypes.c_longlong, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+# WebSocket events: on_open(), on_message(kind, bytes, len), on_error(text),
+# on_close(code, reason).
+_EVENT_CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+_MESSAGE_CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t)
+_TEXT_CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_char_p)
+_CLOSE_CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint16, ctypes.c_char_p)
+
+
+def _install_stream_types(library: Any) -> None:
+    library.rci_request_stream.restype = ctypes.c_void_p
+    library.rci_request_stream.argtypes = [
+        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    library.rci_websocket_open.restype = ctypes.c_void_p
+    library.rci_websocket_open.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    library.rci_websocket_send.restype = ctypes.c_void_p
+    library.rci_websocket_send.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    library.rci_websocket_recv.restype = ctypes.c_void_p
+    library.rci_websocket_recv.argtypes = [ctypes.c_void_p]
+    library.rci_websocket_close.restype = ctypes.c_void_p
+    library.rci_websocket_close.argtypes = [ctypes.c_void_p]
+    library.rci_websocket_open_with_callbacks.restype = ctypes.c_void_p
+    library.rci_websocket_open_with_callbacks.argtypes = [
+        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+        _EVENT_CALLBACK, _MESSAGE_CALLBACK, _TEXT_CALLBACK, _CLOSE_CALLBACK, ctypes.c_void_p]
+    library.rci_websocket_run.restype = ctypes.c_void_p
+    library.rci_websocket_run.argtypes = [ctypes.c_void_p]
+    library.rci_http3_stream.restype = ctypes.c_void_p
+    library.rci_http3_stream.argtypes = [
+        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.c_char_p, ctypes.c_char_p, _HEAD_CALLBACK, _CHUNK_CALLBACK, ctypes.c_void_p]
+    library.rci_websocket_send_kind.restype = ctypes.c_void_p
+    library.rci_websocket_send_kind.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+    library.rci_websocket_close_with.restype = ctypes.c_void_p
+    library.rci_websocket_close_with.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_char_p]
+    library.rci_websocket_open_with_options.restype = ctypes.c_void_p
+    library.rci_websocket_open_with_options.argtypes = [
+        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]

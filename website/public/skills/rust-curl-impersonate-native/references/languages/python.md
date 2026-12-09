@@ -20,7 +20,7 @@ looks in `../lib`, `./lib`, and `target/release`.
 
 What it does for you:
 
-- parses `rci.h` at load time and applies all 17 ctypes signatures, so a new
+- parses `rci.h` at load time and applies all 27 ctypes signatures, so a new
   function in the header appears without touching the binding;
 - `restype = c_void_p` for every `char *` result, and `c_char_p` for the
   borrowed `rci_last_error`;

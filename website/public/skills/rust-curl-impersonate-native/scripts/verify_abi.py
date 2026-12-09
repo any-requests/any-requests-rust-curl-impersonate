@@ -18,14 +18,35 @@ import json
 import os
 import sys
 
-# The 17 exports of ABI v2, grouped by what a check needs them for.
-EXPECTED_EXPORTS = {
+# The 36 exports of ABI v5. A library that reports ABI 3 has the first 22 and
+# ABI 4 the first 27; the calls of a newer ABI are checked only when the
+# library advertises them.
+ABI3_EXPORTS = {
     "rci_version", "rci_targets", "rci_profiles", "rci_profile_info",
     "rci_client_new", "rci_client_new_with_options", "rci_client_free",
-    "rci_client_profile", "rci_request", "rci_request_with", "rci_get",
-    "rci_http3_get", "rci_client_last_headers", "rci_client_activity",
-    "rci_last_error", "rci_load_fingerprints", "rci_string_free",
+    "rci_client_profile", "rci_request", "rci_request_with",
+    "rci_request_stream", "rci_get", "rci_http3_get", "rci_websocket_open",
+    "rci_websocket_send", "rci_websocket_recv", "rci_websocket_close",
+    "rci_client_last_headers", "rci_client_activity", "rci_last_error",
+    "rci_load_fingerprints", "rci_string_free",
 }
+ABI4_EXPORTS = {
+    "rci_client_terminate", "rci_client_reset_terminate",
+    "rci_request_with_options", "rci_client_options", "rci_client_cookies",
+}
+ABI5_EXPORTS = {
+    "rci_request_upload", "rci_request_start", "rci_request_poll",
+    "rci_request_job_free", "rci_client_set_cookie", "rci_client_delete_cookies",
+    "rci_websocket_send_kind", "rci_websocket_close_with",
+    "rci_websocket_open_with_options", "rci_http3_stream",
+    "rci_websocket_open_with_callbacks", "rci_websocket_run",
+}
+ABI6_EXPORTS = {
+    "rci_tls_connect", "rci_tls_connect_with_ca", "rci_tls_read",
+    "rci_tls_write", "rci_tls_shutdown", "rci_tls_free", "rci_ftp_get",
+    "rci_protocol_run",
+}
+EXPECTED_EXPORTS = ABI3_EXPORTS | ABI4_EXPORTS | ABI5_EXPORTS | ABI6_EXPORTS
 
 # Reference fingerprints for chrome150, from a capture; a wrapper whose profile
 # does not take effect will not reproduce them.
@@ -67,14 +88,26 @@ def load(path):
         "rci_client_new_with_options": ([ctypes.c_char_p, ctypes.c_char_p], P),
         "rci_client_free": ([P], None),
         "rci_client_profile": ([P], P),
+        "rci_client_terminate": ([P], P),
+        "rci_client_reset_terminate": ([P], P),
         "rci_request": ([P, ctypes.c_char_p, ctypes.c_char_p, P, ctypes.c_size_t], P),
         "rci_request_with": ([P, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
                               ctypes.c_char_p], P),
+        "rci_request_stream": ([P, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                                ctypes.c_char_p, P, P, P], P),
         "rci_get": ([ctypes.c_char_p, ctypes.c_char_p], P),
         "rci_http3_get": ([ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
                            ctypes.c_char_p], P),
+        "rci_websocket_open": ([P, ctypes.c_char_p, ctypes.c_char_p], P),
+        "rci_websocket_send": ([P, P, ctypes.c_size_t, ctypes.c_int], P),
+        "rci_websocket_recv": ([P], P),
+        "rci_websocket_close": ([P], P),
+        "rci_request_with_options": ([P, ctypes.c_char_p, ctypes.c_char_p,
+                                      ctypes.c_char_p], P),
         "rci_client_last_headers": ([P], P),
         "rci_client_activity": ([P], P),
+        "rci_client_options": ([P], P),
+        "rci_client_cookies": ([P], P),
         "rci_last_error": ([], ctypes.c_char_p),
         "rci_load_fingerprints": ([ctypes.c_char_p], P),
         "rci_string_free": ([P], None),
@@ -124,18 +157,33 @@ def main():
     args = parser.parse_args()
 
     lib, missing = load(args.lib)
+    missing = set(missing)
+
+    # ABI generation. ABI 3 is the floor: it is the first release with the
+    # streaming and WebSocket calls this skill documents.
+    version = lib.rci_version()
+    check("rci_version >= 3", version >= 3, f"got {version}")
+    if version < 3:
+        sys.exit("this library predates the ABI 3 release; fetch a newer release")
+
+    required = (
+        EXPECTED_EXPORTS if version >= 6
+        else ABI3_EXPORTS | ABI4_EXPORTS | ABI5_EXPORTS if version >= 5
+        else ABI3_EXPORTS | ABI4_EXPORTS if version >= 4
+        else ABI3_EXPORTS
+    )
+    lacking = sorted(required & missing)
     # A library that lacks most exports is not worth 15 lines of failures.
-    if missing:
-        print(f"FAIL all 17 exports present — missing: {', '.join(sorted(missing))}")
+    if lacking:
+        print(f"FAIL every export of ABI {version} present — missing: "
+              f"{', '.join(lacking)}")
         sys.exit(1)
     check("library loads", True)
-    check("all 17 exports present", True)
-
-    # ABI generation.
-    version = lib.rci_version()
-    check("rci_version >= 2", version >= 2, f"got {version}")
-    if version < 2:
-        sys.exit("this library predates the v2 ABI; fetch a newer release")
+    check(f"every export of ABI {version} present", True)
+    if version >= 4 and missing:
+        check("ABI 4 exports all present", False, ", ".join(sorted(missing)))
+    if version >= 5 and missing:
+        check("ABI 5 exports all present", False, ", ".join(sorted(missing)))
 
     # Profile queries.
     targets = take(lib, lib.rci_targets())
@@ -166,6 +214,18 @@ def main():
     check("client handle created", bool(handle))
     check("rci_client_profile is a bare string",
           bool(handle) and take_text(lib, lib.rci_client_profile(handle)) == "chrome150")
+    if version >= 4:
+        handle_options = take(lib, lib.rci_client_options(handle))
+        check("rci_client_options wraps the options object",
+              isinstance(handle_options, dict) and isinstance(handle_options.get("options"), dict),
+              str(handle_options)[:80])
+        handle_cookies = take(lib, lib.rci_client_cookies(handle))
+        check("rci_client_cookies reports a cookie list",
+              isinstance(handle_cookies, dict) and isinstance(handle_cookies.get("cookies"), list),
+              str(handle_cookies)[:80])
+        check("terminate round-trips",
+              take(lib, lib.rci_client_terminate(handle)) == {}
+              and take(lib, lib.rci_client_reset_terminate(handle)) == {})
     bad = lib.rci_client_new(b"not-a-profile")
     check("unknown profile returns NULL", not bad)
     error = lib.rci_last_error()

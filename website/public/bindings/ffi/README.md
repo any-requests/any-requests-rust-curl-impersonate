@@ -63,7 +63,36 @@ python3 bindings/ffi/python/demo.py chrome150 https://tls.peet.ws/api/all
 `python/demo.py` uses `ctypes`; copy its wrapper into your project rather than
 shelling out. `python/smoke.py` exercises every function and is what CI runs.
 
-## API (ABI version 4, 27 functions)
+### Already using `curl_cffi`? Change nothing else
+
+`python/curl_cffi/` is a facade with curl_cffi's API — `Session`,
+`AsyncSession`, `Response`, `Headers`, `Cookies`, `WebSocket`, the exception
+hierarchy, `CurlHttpVersion`/`CurlFollow`, `is_pro`, the module-level
+`get`/`post`/`request`. Put `python/` on `PYTHONPATH` ahead of a real
+curl_cffi install and an existing script runs against this library unchanged:
+
+```python
+from curl_cffi import requests
+
+s = requests.Session(impersonate="chrome150")
+r = s.get("https://tls.peet.ws/api/all", params={"a": "1"}, timeout=20)
+print(r.status_code, r.http_version, r.json()["tls"]["ja4"])
+```
+
+Every error object the ABI returns now carries a `kind`
+(`timeout`, `connection`, `dns`, `proxy`, `ssl`, `too_many_redirects`, ...),
+which the facade maps onto curl_cffi's exception classes, so `except Timeout:`
+and friends behave the same. `python/tests_cffi/` holds the facade's tests;
+`test_dual_run` runs one body of curl_cffi code on both implementations and
+compares the results field by field.
+
+Coverage is checked by comparing `dir()` against a real curl_cffi: every public
+member of the top-level module and of `Session`/`Response`/`WebSocket`/
+`Headers`/`Cookies` exists here. The low-level `Curl`/`AsyncCurl` constructors
+raise `NotImplementedError` (this project does not link libcurl) rather than
+pretending; `CurlOpt`/`CurlInfo`/`CurlECode` enumerate the codes the ABI accepts.
+
+## API (version 10, 51 functions)
 
 The complete per-function reference — prototype, ownership, `options_json`
 keys, callback typedefs, and the JSON keys each call returns — is
@@ -72,7 +101,7 @@ kept current by CI. This table is the one-line summary.
 
 | Function | Purpose |
 |---|---|
-| `rci_version()` | ABI version (3) |
+| `rci_version()` | ABI version (8) |
 | `rci_targets()` | the 48 preset names, JSON array |
 | `rci_profiles()` | every selectable name (presets + library records) |
 | `rci_profile_info(profile)` | family/platform/fidelity/http1_only/has_http3/deviation for one name |
@@ -84,17 +113,35 @@ kept current by CI. This table is the one-line summary.
 | `rci_get(profile, url)` | one-shot GET |
 | `rci_http3_get(profile, addr, host, path)` | GET over HTTP/3 with a profile that carries an H3 record |
 | `rci_request_stream(handle, method, url, headers_json, body, head, chunk, userdata)` | send one request, report the head once and the body per 64 KiB chunk |
+| `rci_request_stream_with_options(handle, method, url, options_json, head, chunk, userdata)` | the same streaming model, carrying `rci_request_with_options`'s per-request options (ABI 7) |
+| `rci_cookie_header(handle, url, options_json)` | the `Cookie` header values curl_cffi would send (jar scoped, request cookies laid over, last-in-first-out wire order; ABI 8) |
+| `rci_form_boundary(profile, style)` | the multipart boundary the profile's browser would use (`------WebKitFormBoundary…` or `------geckoformboundary…`), so a binding that encodes a multipart body itself does not invent one; ABI 9 |
+| `rci_request_upload(handle, method, url, options_json, read, userdata)` | send one request whose body the `read` callback produces; a positive return is a byte count, 0 ends it, negative fails |
+| `rci_request_start(handle, method, url, options_json)` | start a request on a background thread, return a job |
+| `rci_request_poll(job)` | `NULL` while the job runs, the response JSON once finished |
+| `rci_request_wait(job, timeout_ms)` | block on a condition variable until the job finishes (`NULL` on timeout), the single wait a binding used to poll for |
+| `rci_request_job_free(job)` | release a job; freeing a running one detaches it |
 | `rci_websocket_open(handle, url, headers_json)` | upgrade to a WebSocket with the handle's emulated handshake |
 | `rci_websocket_send(handle, payload, len, binary)` | send one frame |
-| `rci_websocket_recv(handle)` | receive the next frame (blocking) |
+| `rci_websocket_recv(handle)` | receive the next frame (blocking); a close frame carries `close:{code,reason}` |
+| `rci_websocket_send_kind(handle, payload, len, kind_json)` | send a text, binary, ping or pong frame |
+| `rci_websocket_close_with(handle, code, reason)` | close with an RFC 6455 code and reason |
 | `rci_websocket_close(handle)` | close the socket |
 | `rci_client_profile(handle)` | the preset whose bytes the handle sends |
 | `rci_client_last_headers(handle)` | headers of the most recent response |
 | `rci_client_activity(handle)` | cookie changes and redirect history |
 | `rci_client_cookies(handle)` | the cookie jar with name/value/domain/path/secure/http_only/expires |
+| `rci_client_set_cookie(handle, json)` | add or replace one cookie in the jar |
+| `rci_client_delete_cookies(handle, json)` | remove one cookie by name (or an exact key), or every cookie; `{"removed":n}` |
 | `rci_client_options(handle)` | the options a handle was built from (`{"options": {...}}`) |
 | `rci_load_fingerprints(json)` | add records to the library at runtime (a provider) |
 | `rci_client_free(handle)` | release a handle |
+| `rci_tls_connect(profile, host, port, sni, alpn_json)` | a TCP socket carrying the profile's TLS handshake, for a protocol this library does not implement |
+| `rci_tls_connect_with_ca(profile, host, port, sni, alpn_json, ca_pem)` | same, with extra PEM trust roots |
+| `rci_tls_read(stream, buffer, len)` / `rci_tls_write(stream, buffer, len)` | decrypted bytes through that socket |
+| `rci_tls_shutdown(stream)` / `rci_tls_free(stream)` | send `close_notify` / release the stream |
+| `rci_ftp_get(profile, url, user, password, ca_pem)` | download over FTP/FTPS with the fingerprint on both channels |
+| `rci_protocol_run(profile, url, action_json, ca_pem)` | one SMTP/IMAP/POP3/LDAP/MQTT/RTSP exchange over the profile's TLS |
 | `rci_last_error()` | last handle-construction error on this thread |
 | `rci_string_free(text)` | release a returned string |
 
@@ -107,17 +154,22 @@ Responses are JSON objects:
   "url": "https://example.com/",
   "headers": [["content-type", "text/html"], ...],
   "body": "...",
-  "body_is_text": true
+  "body_is_text": true,
+  "cookies": [{"name":"sid","value":"abc","domain":"example.com","path":"/",
+               "secure":false,"http_only":true,"host_only":true,"expires":0}, ...]
 }
 ```
 
 A body that is not valid UTF-8 comes back as lowercase **hex** with
-`body_is_text: false`, so no byte is lost through a `char *`. Errors are
+`body_is_text: false`, so no byte is lost through a `char *`. `cookies` is the
+response's own `Set-Cookie` fields parsed with the library's RFC 6265 code
+(`expires` is Unix time, `0` for a session cookie, `host_only` means no
+`Domain=`), so a binding need not re-implement the parse. Errors are
 `{"error":"..."}`.
 
 ## Notes for binding authors
 
-- Every call blocks on the calling thread. Reuse one `RciClient` per
+- Every call except `rci_request_start`/`poll` blocks on the calling thread. Reuse one `RciClient` per
   thread/task; do not call `rci_get` in a hot loop.
 - All returned strings are owned by the library; free them with
   `rci_string_free`. A handle must be freed with `rci_client_free`.
@@ -143,46 +195,50 @@ the response shapes, and working examples for C, C++, Python, Node, Go,
 Java/Kotlin, PHP, C# and Swift. This file keeps the function list; that one
 shows how to call it from each language.
 
-Six ready-made bindings ship with every release archive, so a consumer does not
+Nine ready-made bindings ship with every release archive, so a consumer does not
 have to write the glue. Each carries its own tests and a README in the
 repository:
 
-- `python/rci_bindings.py` — ctypes; reads `rci.h` at load time and applies all
-  17 signatures, so it cannot drift from the header. `python/tests/` has 19
-  offline checks plus an optional HTTP/3 case.
+- `python/rci_bindings.py` — ctypes; reads `rci.h` at load time and applies every
+  declared signature, so it cannot drift from the header. Besides the sync
+  `Client` it ships a `Job` (`Client.start()`), an `AsyncClient` (`await
+  client.get(...)`, driven by `rci_request_poll` in an executor), an
+  `AsyncWebSocket`, a `WebSocket` (`Client.ws_connect()`), and `Client.stream()`
+  (a `StreamResponse` whose chunks are real network reads). `python/tests/` has 41 offline tests
+  plus an optional HTTP/3 case.
 - `java/` — a standalone Maven project with a JNA binding (`RciLibrary`, a
-  `RustCurlImpersonate` facade, a dependency-free JSON reader) and 16 JUnit
-  tests. JNA rather than Panama because Panama is still preview on JDK 21 and
+  `RustCurlImpersonate` facade, a dependency-free JSON reader) and 22 JUnit
+  tests (one network test skips offline). JNA rather than Panama because Panama is still preview on JDK 21 and
   needs `--enable-native-access`.
 - `go/` — a cgo binding (`rci.Library`-style API: `NewClient`, `Get`,
   `RequestWithHeaders`, `Close`) whose tests cover errors, binary bodies,
-  redirect policy, the cookie jar and runtime registration. 13 tests.
+  redirect policy, the cookie jar and runtime registration. 20 tests.
 - `node/rci.js` — koffi (prebuilt FFI, no native build tools). `node --test`
-  runs 13 checks; `Rci.load({ ffi })` swaps in ffi-napi.
-- `php/rci.php` — PHP 7.4+ FFI. `tests.php` runs 30 checks, and its first block
+  runs 23 checks; `Rci.load({ ffi })` swaps in ffi-napi.
+- `php/rci.php` — PHP 7.4+ FFI. `tests.php` runs 42 checks, and its first block
   compares the inline `FFI::cdef` declarations against `rci.h`; PHP is the one
   language whose declarations are hand-held, so that comparison is its gate.
 - `include/rci.hpp` (`cpp/` in the repository) — a header-only C++17 layer:
   move-only handle and owned strings, `{"error": ...}` as exceptions, no JSON
-  dependency. `tests.cpp` runs 29 checks and compiles with `-Wall -Wextra
+  dependency. `tests.cpp` runs 46 checks and compiles with `-Wall -Wextra
   -Werror`.
 
 - `ruby/rci.rb` — Fiddle from the standard library, no gem. `tests/test_rci.rb`
-  runs 30 checks; Fiddle has no typed declarations, so the binding carries the
+  runs 52 checks; Fiddle has no typed declarations, so the binding carries the
   argument counts and its first check compares them against `rci.h`.
-- `csharp/Rci.cs` — P/Invoke, no NuGet. `tests/` runs 29 checks. The native
+- `csharp/Rci.cs` — P/Invoke, no NuGet. `tests/` runs 50 checks. The native
   handle is an `IntPtr` with an interlocked release flag; a `SafeHandle` was
   tried and removed because its finalizer could free the client while the
   library was still finishing a request that threw, which the C allocator
   reported as an intermittent "double free" at process exit.
 - `dart/lib/rci.dart` — `dart:ffi` plus `package:ffi`. `test/rci_test.dart`
-  runs 28 checks; `package:ffi` must be imported without `show`, because the
+  runs 40 checks; `package:ffi` must be imported without `show`, because the
   UTF-8 helpers are extension methods.
 
 All of them run against the offline server (`python/testserver.py`, or
 `local_echo_server.py` in the skill) in CI as well as locally; the Go, Node,
 PHP, C++, Ruby, C# and Dart ones are new on 2026-11-29 and were exercised from
-both the repository and a packed archive. The Python and Java suites were last run
-  against the locally built library on 2026-11-26 (19/1 skipped and 16/1
-  skipped without the HTTP/3 opt-in). `tools/gen_signatures.py --check` is the gate that keeps
-`rci.h` and the Java declarations in step.
+both the repository and a packed archive. The Python and Java suites were last
+run against the locally built library on 2026-12-03 (28/1 and 21/1 skipped
+without the HTTP/3 opt-in). `tools/gen_signatures.py --check` is the gate that
+keeps `rci.h` and the Java declarations in step.

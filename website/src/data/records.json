@@ -1,7 +1,7 @@
 {
  "generatedFrom": "src/fingerprint/builtin.json",
- "baseRecords": 242,
- "aliases": 49,
+ "baseRecords": 243,
+ "aliases": 69,
  "records": [
   {
    "name": "go1.26",
@@ -1032,6 +1032,19 @@
    "fidelity": "exact",
    "source": "tls.peet.ws capture, tools/capture/raw/chrome160.json",
    "ja4": "t13d1518h2_8daaf6152771_4980c97edce0",
+   "http1Only": false,
+   "deviations": []
+  },
+  {
+   "name": "chrome161",
+   "family": "chrome",
+   "client": "Chrome for Testing Canary (headless)",
+   "version": "161.0.8196.0",
+   "platform": "linux",
+   "library": "",
+   "fidelity": "exact",
+   "source": "tls.peet.ws capture, tools/capture/raw/chrome161.json",
+   "ja4": "t13d1519h2_8daaf6152771_3d1b1b7bef36",
    "http1Only": false,
    "deviations": []
   },
@@ -3568,6 +3581,86 @@
   {
    "name": "dotnet",
    "target": "dotnet8_http2"
+  },
+  {
+   "name": "edge",
+   "target": "edge101"
+  },
+  {
+   "name": "edge_99",
+   "target": "edge99"
+  },
+  {
+   "name": "edge_101",
+   "target": "edge101"
+  },
+  {
+   "name": "safari",
+   "target": "safari270"
+  },
+  {
+   "name": "safari15_3",
+   "target": "safari153"
+  },
+  {
+   "name": "safari_15.3_macos",
+   "target": "safari153"
+  },
+  {
+   "name": "safari15_5",
+   "target": "safari155"
+  },
+  {
+   "name": "safari_15.5_macos",
+   "target": "safari155"
+  },
+  {
+   "name": "safari17_0",
+   "target": "safari170"
+  },
+  {
+   "name": "safari_17.0_macos",
+   "target": "safari170"
+  },
+  {
+   "name": "safari17_2_ios",
+   "target": "safari172_ios"
+  },
+  {
+   "name": "safari_17.2_ios",
+   "target": "safari172_ios"
+  },
+  {
+   "name": "safari18_0",
+   "target": "safari180"
+  },
+  {
+   "name": "safari_18.0_macos",
+   "target": "safari180"
+  },
+  {
+   "name": "safari18_0_ios",
+   "target": "safari180_ios"
+  },
+  {
+   "name": "safari_18.0_ios",
+   "target": "safari180_ios"
+  },
+  {
+   "name": "safari18_4",
+   "target": "safari184"
+  },
+  {
+   "name": "safari18_4_ios",
+   "target": "safari184_ios"
+  },
+  {
+   "name": "safari_beta",
+   "target": "safari270"
+  },
+  {
+   "name": "safari_ios_beta",
+   "target": "safari270_ios"
   }
  ]
 }

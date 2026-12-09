@@ -1,22 +1,22 @@
 openapi: 3.1.0
 info:
-  title: rust-curl-impersonate — the files an agent needs
+  title: any-requests-rust-curl-impersonate — the files an agent needs
   version: 1.0.0
   description: >
     Machine-readable index of this project's agent entry points. Every entry is
     a URL that resolves without a login. Start at agent.md: it is the
     human-and-agent readable overview with the same links, in prose.
   contact:
-    url: https://github.com/crawler-requests/rust-curl-impersonate
+    url: https://github.com/any-requests/any-requests-rust-curl-impersonate
 # Paths are relative to the published site: agent.md, the skill mirror
 # (/skills/...), and copies of /README.md, /rci.h and /docs/*. Nothing an agent
 # needs lives on raw.githubusercontent.com or github.com.
 servers:
-- url: https://crawler-requests.github.io/rust-curl-impersonate
+- url: https://any-requests.github.io/any-requests-rust-curl-impersonate
   description: the published site — agent entry points and the skill mirror
-- url: https://raw.githubusercontent.com/crawler-requests/rust-curl-impersonate/main
+- url: https://raw.githubusercontent.com/any-requests/any-requests-rust-curl-impersonate/main
   description: the repository source, served raw (the /docs and /bindings paths)
-- url: https://github.com/crawler-requests/rust-curl-impersonate/releases
+- url: https://github.com/any-requests/any-requests-rust-curl-impersonate/releases
   description: prebuilt libraries for 18 targets
 paths:
   /agent.md:
@@ -39,7 +39,7 @@ paths:
       summary: >
         A Claude Code marketplace manifest. `claude plugin marketplace add
         <this URL>` then `claude plugin install
-        rust-curl-impersonate-native@rust-curl-impersonate` installs the skill;
+        rust-curl-impersonate-native@any-requests-rust-curl-impersonate` installs the skill;
         the catalog's plugin entry is the archive next to it.
       tags:
       - skill

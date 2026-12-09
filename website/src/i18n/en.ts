@@ -5,7 +5,7 @@ import type { Messages } from "./messages";
 
 export const en: Messages = {
   meta: {
-    title: "rust-curl-impersonate · real client handshakes, in Rust",
+    title: "any-requests-rust-curl-impersonate · real client handshakes, in Rust",
     description:
       "The Rust implementation of curl-impersonate. {records} captured records covering Chrome, Firefox, Safari, Android, OkHttp, Cronet, WebView and language runtimes.",
   },
@@ -401,7 +401,7 @@ export const en: Messages = {
         git: "# Way one: as a git dependency (recommended, latest commit)\n",
         abi: "# Way two: the prebuilt C ABI shared library (for Python / Node / Go / Java / C++)\n",
         archive: "# Every archive ships rci.h, librust_curl_impersonate_ffi.* and python/demo.py\n",
-        releases: "# See https://github.com/crawler-requests/rust-curl-impersonate/releases\n",
+        releases: "# See https://github.com/any-requests/any-requests-rust-curl-impersonate/releases\n",
       },
     },
     minimal: {

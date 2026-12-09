@@ -7,7 +7,15 @@ description: Use when integrating rust-curl-impersonate as a native library from
 
 The fingerprint logic exists once, in Rust. Every other language talks to it
 through **one C ABI**: a shared library (`.so` / `.dylib` / `.dll`) or a static
-one (`.a` / `.lib`) plus `rci.h`, with **17 exported functions in ABI v2**.
+one (`.a` / `.lib`) plus `rci.h`, with **51 exported functions in ABI v10**.
+A library that reports ABI 3 (`v0.4.0`) has the first 22; ABI 4 adds five
+(`rci_request_with_options`, `rci_client_cookies`, `rci_client_options` and the
+two terminate calls), ABI 5 adds twelve (`rci_request_upload`, the
+`rci_request_start`/`poll`/`job_free` background job, cookie-jar writes,
+WebSocket callbacks and the HTTP/3 streaming entry), ABI 6 adds eight (FTP,
+the non-HTTP protocol runner and the raw `rci_tls_*` stream), and ABI 7–10 add
+one each: `rci_request_stream_with_options`, `rci_cookie_header`,
+`rci_form_boundary` and `rci_request_wait`.
 
 This skill is the working procedure. It exists because a C ABI has no
 reflection: an agent that guesses at signatures, ownership, or the JSON shapes
@@ -69,12 +77,12 @@ library.
 ## Step 2 — verify the ABI before writing any code
 
 ```sh
-python3 scripts/verify_abi.py --lib rci/lib            # 15 offline checks
+python3 scripts/verify_abi.py --lib rci/lib            # 18 offline checks
 python3 scripts/verify_abi.py --lib rci/lib --echo     # + a live request
 ```
 
-It proves what wrappers otherwise find out at runtime: all 17 exports present,
-`rci_version() >= 2`, 48 presets, `NULL` handle/string handling, unknown
+It proves what wrappers otherwise find out at runtime: all 36 exports present,
+`rci_version() >= 4`, 48 presets, `NULL` handle/string handling, unknown
 profile and unknown option errors, and — with `--echo` — that the JA4 and
 Akamai h2 fingerprints on `tls.peet.ws` match the `chrome150` capture. If the
 fingerprints do not match, the profile's bytes are not going out; stop and fix
@@ -93,9 +101,10 @@ wrappers most often:
    and request returns a JSON object, errors included (`{"error": "..."}`).
 3. **Binary bodies come back as lowercase hex** with `body_is_text: false` —
    decode it, never treat it as text.
-4. **Redirects are not followed by default.** `follow_safe: true` follows and
-   refuses loopback/private targets; `follow_safe: false` follows without the
-   filter. `follow_redirects` does not currently change behaviour.
+4. **Redirects are followed by default (ABI 4, like curl_cffi).**
+   `follow_redirects: false` returns the first 3xx as-is; `follow_safe: true`
+   keeps following but refuses loopback/private targets. A wrapper written
+   against ABI 3 must opt out explicitly.
 5. **One handle per thread.** Every call blocks. Reuse one handle; do not call
    `rci_get` in a loop.
 
@@ -104,7 +113,7 @@ wrappers most often:
 Do not write a new ctypes/JNA layer from scratch if the archive already has one:
 
 - **Python**: copy `rci/python/rci_bindings.py` into the project (it parses
-  `rci.h` at load time and applies all 17 signatures). Its `Client`,
+  `rci.h` at load time and applies all 36 signatures). Its `Client`,
   `Profile`, `Response` types already decode hex bodies and raise on errors.
 - **Java**: copy `rci/java/` (or run `mvn package` there) and depend on JNA.
 

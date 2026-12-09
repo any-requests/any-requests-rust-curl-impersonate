@@ -37,8 +37,8 @@ const STATE_CLASS: Record<string, string> = {
 export function LimitsPage() {
   const { t } = useMessages();
   const l = t.limits;
-  const README = "https://github.com/crawler-requests/rust-curl-impersonate#boringssl-patches-a-fingerprint-identical-to-the-real-browser";
-  const ZH_README = "https://crawler-requests.github.io/rust-curl-impersonate/README.zh-CN.md";
+  const README = "https://github.com/any-requests/any-requests-rust-curl-impersonate#boringssl-patches-a-fingerprint-identical-to-the-real-browser";
+  const ZH_README = "https://any-requests.github.io/any-requests-rust-curl-impersonate/README.zh-CN.md";
 
   // The patch paragraph names two commands, a hash and two documents inline;
   // the bundle supplies the prose and the `{slot}` names, this fills them.
@@ -129,11 +129,10 @@ export function LimitsPage() {
         <h2 className="section__title">{l.patch.title}</h2>
         <CodeBlock>
           <Comment>{l.patch.comments.build}</Comment>
-          {"scripts/boringssl/build.sh\n"}
-          {"eval \"$(scripts/boringssl/build.sh --env)\"\n"}
-          {"cargo build --release\n\n"}
+          {"cargo build --release --example echo\n"}
+          {"target/release/examples/echo chrome160 https://tls.peet.ws/api/all\n\n"}
           <Comment>{l.patch.comments.nopatch}</Comment>
-          {"# cargo build --release\n"}
+          {"eval \"$(scripts/boringssl/build.sh --env)\"\n"}
         </CodeBlock>
         <p className="section__lede" style={{ marginTop: 22 }}>
           {patchSentence()}

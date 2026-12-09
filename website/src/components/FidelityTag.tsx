@@ -23,7 +23,7 @@ export function FidelityTag({ value }: { value: Fidelity }) {
       title={entry.hint}
       style={
         value === "exact"
-          ? { background: "#e8efe9", color: "#3f7d5a" }
+          ? { background: "#eef1e2", color: "#556b3c" }
           : value === "close"
             ? { background: "#f3e4dc", color: "#8f4a30" }
             : undefined

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  JNA wrapper for the rust-curl-impersonate C ABI (ABI version 2).
+  JNA wrapper for the any-requests-rust-curl-impersonate C ABI (ABI version 2).
 
   Build:   mvn -q package
   Test:    mvn -q test -Drci.lib=/path/to/librust_curl_impersonate_ffi.so
@@ -16,13 +16,13 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
   <modelVersion>4.0.0</modelVersion>
 
-  <groupId>io.github.crawler-requests</groupId>
+  <groupId>io.github.any-requests</groupId>
   <artifactId>rust-curl-impersonate-jna</artifactId>
   <version>0.4.0</version>
   <packaging>jar</packaging>
 
-  <name>rust-curl-impersonate JNA binding</name>
-  <description>Java access to the rust-curl-impersonate C ABI (browser TLS and HTTP/2 fingerprints)</description>
+  <name>any-requests-rust-curl-impersonate JNA binding</name>
+  <description>Java access to the any-requests-rust-curl-impersonate C ABI (browser TLS and HTTP/2 fingerprints)</description>
   <licenses>
     <license>
       <name>MIT</name>

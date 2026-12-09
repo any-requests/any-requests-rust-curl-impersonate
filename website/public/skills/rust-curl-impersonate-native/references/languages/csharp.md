@@ -1,8 +1,9 @@
 # C# / .NET
 
-Not run on this machine (no .NET toolchain), but the pattern is fixed by the
-ABI. The one non-obvious rule: strings are UTF-8, so every `char *` argument
-needs `LPUTF8Str`.
+Exercised on this machine with .NET 8 against the ABI 4 library; the full
+P/Invoke binding and its 41 checks live in the upstream repository's
+`bindings/ffi/csharp/`. The one non-obvious rule: strings are UTF-8, so every
+`char *` argument needs `LPUTF8Str`.
 
 ```csharp
 using System;

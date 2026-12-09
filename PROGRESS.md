@@ -43,8 +43,8 @@ curl-impersonate 里会改变线上字节的伪装字段，已经接到公开的
 - 平台覆盖与静态库（2026-11-26，`v0.3.0` 在真实 Actions 上 19/19 全绿后发布 18 个平台归档）：本仓库的主要用途是被别的语言当 native 依赖内嵌，所以每个归档现在同时带 **cdylib 与 staticlib**（`librust_curl_impersonate_ffi.a` / `.lib`），静态库在打包时 `strip --strip-debug`（120MB→54MB），链接说明写在归档根的 `USING_THIS_ARCHIVE.md`——**静态形式必须用 C++ 链接器**（BoringSSL 是 C++）。平台从 9 个扩到 18 个：Linux glibc x86_64/aarch64/armv7hf/i686、Linux musl x86_64/aarch64、macOS x86_64/arm64、Windows x86_64/arm64/i686、Android 四 ABI（arm64-v8a/armeabi-v7a/x86_64/x86）、iOS arm64 真机 + arm64/x86_64 模拟器。构建踩坑：NDK 的 clang wrapper 命名随版本变（NDK 27 是 `aarch64-linux-android21-clang`、NDK 30 是 `arm64-`；armv7 是 `armv7a-linux-androideabi`），workflow 逐名探测；Zig 的 target 必须写完整 system（`arm-linux-musleabihf`，写 `arm-musleabihf` 会 UnknownOperatingSystem）；i686 Linux 的 cc-rs/cmake 需要 wrapper 脚本而非 `gcc -m32` 字符串，且必须带 `-msse2`（BoringSSL x86 汇编要求）；iOS 要设 SDKROOT 与 IPHONEOS_DEPLOYMENT_TARGET。`armv7-musl` 与 `i686-musl` 放弃：`btls 0.5.6` 把 i64 传给 `time_t`，32 位 musl 的 `time_t` 是 32 位，编译期 E0308，属上游 bug。`verify_archive` 现在要求 shared 与 static 两种库都在，归档数量断言从矩阵自动推导。
 - Release 归档内容补全（2026-11-25）：归档原先只有 `rci.h`/库/`echo`/README，README 却让使用者"复制一个 ctypes wrapper"，而归档里没有 wrapper。现在每个归档都附 `python/demo.py` 与 `python/LIBRARY_PATH.md`（说明如何把 `RCI_LIB` 指向解压出的 `lib/`）。`demo.py` 也从只调 `rci_get` 升级为带上下文管理的 `Client` 类（选项、逐请求头、`last_headers`、`activity`、二进制 body 的十六进制解码），`RCI_LIST=1` 打印可选 profile。解压 v0.2.0 产物实测：`demo.py chrome150` 对 tls.peet.ws 返回 200、JA4 `t13d1516h2_8daaf6152771_d8a2da3f94cd`、Akamai h2 `1:65536;2:0;4:6291456;6:262144|15597570|0|m,s,a,p`，`RCI_LIST` 打印 48 预置 / 339 可选 profile。另用 C 直接 `#include "rci.h"` 链接发布产物调用成功，`bin/echo` 返回 200。
 - 封装指引与两套现成绑定（2026-11-27）：用户的核心问题是「上层语言封装时怎么知道 native 层暴露了哪些函数和签名」，所以把 `docs/embedding.md` 从「示例片段」重写为「可核查的接口契约」：17 个函数逐个列出签名与所有权、选项键表、三步响应 JSON、`profile_info` 字段、5 条与直觉不一致的实测行为（默认不跟随重定向、`follow_redirects` 当前不改变行为、`follow_safe` 才跟随、同名头后者胜、`rci_last_error` 只记建句柄失败）。另外实测确认 `rci_request` 的 POST 不被本地测试服务器回显（testserver 把 `/echo` 的 POST 当结束连接处理，非客户端问题）。新增可发布的 Python 封装 `bindings/ffi/python/rci_bindings.py`：加载时直接解析 `rci.h` 得到 17 条签名（头文件新增函数无需改代码）、带 `Library`/`Profile`/`Client`/`Response`、二进制 body 自动解十六进制、逐请求头与二进制 body 组合直接报 `ValueError`（ABI 里没有这个组合）。新增 Java 封装 `bindings/ffi/java/`（独立 Maven 工程、JNA、零 JSON 依赖、`RciLibrary` 17 条声明与 `rci.h` 一一对应、`RustCurlImpersonate` 门面、`Response.content()` 解十六进制）。新增 `tools/gen_signatures.py`：从头文件生成 Java 方法体与可编译的 C 声明块（`--check` 作为 CI 门禁，头文件与 Java 声明不一致即红；`--go` 的输出实测能被 `cc -Wall -Wextra -Werror` 编译）。CI 的 `ffi` job 新增三道门：签名一致性、Python 封装 20 条测试、Java 封装 16 条 JUnit 测试（含一条重试 6 次的真实 HTTP/3 用例）。`scripts/package_artifact.py` 把 `rci_bindings.py`、`tests/`、`java/`（不含 `target/`）打进每个归档，`REQUIRED` 同步加两项；解压实测：Python 20 条、Java 16 条均通过。语言实测矩阵：C（gcc 动态、`g++ -x c` 与 `cc -lstdc++` 静态）均输出 `abi 2` 与 200；C++ `g++`、Go cgo、Node koffi、PHP FFI 各返回 200；Python 与 Java 封装对 `tls.peet.ws` 取到 JA4 `t13d1516h2_8daaf6152771_d8a2da3f94cd` 与 Akamai h2 `1:65536;2:0;4:6291456;6:262144|15597570|0|m,s,a,p`。Swift/C#/Android 本机无工具链，文档中标注未实测。
-- 可安装 skill 仓库（2026-11-27）：新建 `crawler-requests/rust-curl-impersonate-skills`（私有），做成 Claude Code 插件：`.claude-plugin/marketplace.json` + `skills/rust-curl-impersonate-native/`（plugin.json、SKILL.md、scripts、references、assets）。安装 `claude plugin marketplace add crawler-requests/rust-curl-impersonate-skills` → `claude plugin install rust-curl-impersonate-native@rust-curl-impersonate-skills`，本地路径与 GitHub 远程两条路径都实测成功；已安装后技能注册表要下一次会话才可见，README 里写明了。四个脚本：`fetch_library.py`（host 判定含 musl/glibc、18 目标、断点续传、SHA256SUMS 校验、解包）、`verify_abi.py`（15 项离线检查 + `--echo` 断言 JA4/Akamai h2；缺导出时快速失败；`--echo` 网络失败给出「这是网络不是库」提示）、`gen_declarations.py`（`--java/--go/--ctypes/--list`，`--header` 缺省读 `rci/include/rci.h`，`--go` 输出含 `stdlib.h` 且能被 `cc -Wextra -Werror` 编译）、`local_echo_server.py`（`/`、`/index.html`、`/echo`、`/redirect`、`/binary`、`/rci-smoke.bin`）。`assets/` 带 ctypes 与 JNA 两套封装的上游同源副本，`scripts/sync.py --check` 检查是否与上游分叉（CI 之外用于发版清单）。CI 两个 job：validate（manifest 一致、front matter ≤500 字符、脚本可编译、生成块编译、回显服务各路由、Java 干净构建）与 live（用 skill 自己的下载器取最新 Release、校验 SHA256、跑 `verify_abi.py` 与 `--echo`、用该 Release 跑自带 Python 封装 19 项），均绿。端到端验证：两个全新 agent 分别只用 skill 完成 Go 与 Java 集成，本地 200 且对 `tls.peet.ws` 取到与文档逐字符一致的 JA4 `t13d1516h2_8daaf6152771_d8a2da3f94cd` 与 Akamai h2 `1:65536;2:0;4:6291456;6:262144|15597570|0|m,s,a,p`；两轮共暴露 8 处真实缺陷（Go 生成块缺 `stdlib.h`、端口 8765/8766 不一致、`--lib` 帮助歧义、`--echo` 网络失败误导、缺 `RCI_BASE`、`--header` 必填与示例矛盾、assets 缺 `testserver.py`、测试计数表述），全部已修并复验。
-- 导航栏 GitHub 徽标改为显示 star 数（2026-11-27）：原先只显示仓库名，现在徽标右侧读 GitHub API 的 `stargazers_count`。缓存从 localStorage 改为 IndexedDB（`website/src/data/starCache.ts`，库名 `rust-curl-impersonate`、store `github-stars`、键为仓库全名，记录 `{stars, at}`），TTL 仍是半小时：命中新鲜记录不发请求；过期记录先画出旧数字再后台刷新；从未有过记录才从空徽标开始。请求在模块级共享一个 in-flight promise，Strict Mode 双挂载不会打两次；请求失败（离线、403 限流、被墙）保留上一次数字，没有就只剩图标和仓库名。所有存储失败（隐私窗口抛异常、`indexedDB` 不存在、记录损坏）都退化为无缓存，页面不报错。Playwright 逐项验证 16/16 通过：冷访问 1 次请求并写库、半小时内 0 请求、过期 1 次请求且 2.5s 时从 7.8k 换成 4.3k、403 与断网保留旧值、无缓存失败时徽标仍在且 title 为「星标数未知」、`indexedDB` 抛异常或缺失时照常显示。
+- 可安装 skill 仓库（2026-11-27）：新建 `any-requests/any-requests-rust-curl-impersonate-skills`（私有），做成 Claude Code 插件：`.claude-plugin/marketplace.json` + `skills/rust-curl-impersonate-native/`（plugin.json、SKILL.md、scripts、references、assets）。安装 `claude plugin marketplace add any-requests/any-requests-rust-curl-impersonate-skills` → `claude plugin install rust-curl-impersonate-native@any-requests-rust-curl-impersonate-skills`，本地路径与 GitHub 远程两条路径都实测成功；已安装后技能注册表要下一次会话才可见，README 里写明了。四个脚本：`fetch_library.py`（host 判定含 musl/glibc、18 目标、断点续传、SHA256SUMS 校验、解包）、`verify_abi.py`（15 项离线检查 + `--echo` 断言 JA4/Akamai h2；缺导出时快速失败；`--echo` 网络失败给出「这是网络不是库」提示）、`gen_declarations.py`（`--java/--go/--ctypes/--list`，`--header` 缺省读 `rci/include/rci.h`，`--go` 输出含 `stdlib.h` 且能被 `cc -Wextra -Werror` 编译）、`local_echo_server.py`（`/`、`/index.html`、`/echo`、`/redirect`、`/binary`、`/rci-smoke.bin`）。`assets/` 带 ctypes 与 JNA 两套封装的上游同源副本，`scripts/sync.py --check` 检查是否与上游分叉（CI 之外用于发版清单）。CI 两个 job：validate（manifest 一致、front matter ≤500 字符、脚本可编译、生成块编译、回显服务各路由、Java 干净构建）与 live（用 skill 自己的下载器取最新 Release、校验 SHA256、跑 `verify_abi.py` 与 `--echo`、用该 Release 跑自带 Python 封装 19 项），均绿。端到端验证：两个全新 agent 分别只用 skill 完成 Go 与 Java 集成，本地 200 且对 `tls.peet.ws` 取到与文档逐字符一致的 JA4 `t13d1516h2_8daaf6152771_d8a2da3f94cd` 与 Akamai h2 `1:65536;2:0;4:6291456;6:262144|15597570|0|m,s,a,p`；两轮共暴露 8 处真实缺陷（Go 生成块缺 `stdlib.h`、端口 8765/8766 不一致、`--lib` 帮助歧义、`--echo` 网络失败误导、缺 `RCI_BASE`、`--header` 必填与示例矛盾、assets 缺 `testserver.py`、测试计数表述），全部已修并复验。
+- 导航栏 GitHub 徽标改为显示 star 数（2026-11-27）：原先只显示仓库名，现在徽标右侧读 GitHub API 的 `stargazers_count`。缓存从 localStorage 改为 IndexedDB（`website/src/data/starCache.ts`，库名 `any-requests-rust-curl-impersonate`、store `github-stars`、键为仓库全名，记录 `{stars, at}`），TTL 仍是半小时：命中新鲜记录不发请求；过期记录先画出旧数字再后台刷新；从未有过记录才从空徽标开始。请求在模块级共享一个 in-flight promise，Strict Mode 双挂载不会打两次；请求失败（离线、403 限流、被墙）保留上一次数字，没有就只剩图标和仓库名。所有存储失败（隐私窗口抛异常、`indexedDB` 不存在、记录损坏）都退化为无缓存，页面不报错。Playwright 逐项验证 16/16 通过：冷访问 1 次请求并写库、半小时内 0 请求、过期 1 次请求且 2.5s 时从 7.8k 换成 4.3k、403 与断网保留旧值、无缓存失败时徽标仍在且 title 为「星标数未知」、`indexedDB` 抛异常或缺失时照常显示。
 
 `cargo test` 通过（库测试 31、`tests/api.rs` 10、`tests/fingerprints.rs` 19、`tests/providers.rs` 15、`tests/wire.rs` 14、文档测试 2）。抓包测试解密真实 Initial：Chrome 150 的包号是 1，Firefox 147 的包号等于准备结果（1..=1024），包头 Source Connection ID 与传输参数 `0x0f` 相同；Firefox 147 / Safari 270 在 ClientHello 里通告的 `active_connection_id_limit` 分别是 8 / 64，chrome152 不发该参数。同一端点上的第二条连接会把自己的 Source Connection ID 写进 `0x0f`。`websocket_deflate_offers_permessage_deflate`、`preset_form_boundary_matches_webkit_or_firefox` 和 `chrome150_names_the_mldsa_deviation_and_drops_those_algorithms` 走公开客户端。示例 `echo`、`h3probe`、`h3decode`、`cloud_provider`、`custom_provider` 可以编译。
 
@@ -52,7 +52,7 @@ curl-impersonate 里会改变线上字节的伪装字段，已经接到公开的
 - `http1_only` 选项实际不生效的缺陷（2026-11-27）：wreq 的每-profile ALPN 列表优先于连接器级的 HTTP 版本偏好，`ClientBuilder::http1_only` 只改了偏好，于是 `chrome150` 带 `http1_only: true` 仍协商到 h2（实测 `HTTP/2.0`）。修复在 `prepare.rs::apply_tls`：`http1_only` 为真时把 profile 的 ALPN 列表收敛到 `http/1.1`（非空列表才动，抓包本来没有 ALPN 的保持为空）。回归测试 `tests/api.rs::http1_only_override_narrows_the_offered_alpn`，撤掉修复即失败（`left: [h2, http/1.1]`）。实测 `chrome150` + `http1_only` 现在返回 `HTTP/1.1`，记录本身是 h1 的 `node22_https` 保持不变；JA4 与 Akamai h2 指纹不受影响。
 - 运行时注册指纹在注册时不校验 cipher/曲线/签名算法名的缺陷（2026-11-27）：`rci_load_fingerprints` 原先对未知的 `ciphers`/`curves`/`sigalgs` 返回 `{}`，记录进库，直到 `rci_client_new` 才报 `NO_CIPHER_MATCH`/`UNSUPPORTED_ELLIPTIC_CURVE`/`INVALID_SIGNATURE_ALGORITHM` —— 与「文档先整体校验再接纳，坏的一份整份拒绝」的承诺不符，封装者会看到「加载成功、首请求失败」。修复：`Fingerprint::wire_check()` 用记录建一次 wreq client，`register_provider` 与 `load_json` 都调用它，BoringSSL 不认的名单在注册时就整份回滚。回归测试 `tests/providers.rs::a_record_with_a_unknown_cipher_is_rejected_at_registration`。顺带发现 BoringSSL 的 cipher 列表至少要一条 TLS 1.2 套件，只写 `TLS_AES_*` 会被判 `NO_CIPHER_MATCH`，测试夹具与 `examples/custom_provider.rs` 已改成含 TLS 1.2 suite 的列表，README 写明这条。
 - 封装者无法在不加 `wreq` 直依赖的情况下命名返回类型的缺陷（2026-11-27）：`Client::get` 返回 `wreq::RequestBuilder`、`send` 返回 `wreq::Response`、`multipart` 返回 `wreq::Form`，而这些类型不在本 crate 的导出面里 —— 写一个「存下响应」或「自己声明请求构造函数」的上层封装就必须额外加一条 `wreq` 依赖（git/path 指向本仓库的 vendor）。修复：`lib.rs` 新增 `pub use wreq::{Request, RequestBuilder, Response}` 与 `MultipartForm`/`MultipartPart`，独立消费者（只依赖本 crate、不含任何 `wreq` 依赖）实测可写 `fn build(&Client) -> RequestBuilder` 与 `let r: Response`。
-- Agent 直接对接入口（2026-11-27）：README 只告诉 agent「去 git 仓库装 skill」，而 agent 需要一个能直接跟的 URL。现在站点（https://crawler-requests.github.io/rust-curl-impersonate/）发布 `agent.md`（入口：一条命令安装、契约与封装文件全表、5 条会咬封装的已知行为）与 `agent.openapi.yaml`（同一索引的机器可读版，19 条 path），并把 skill 镜像到 `/skills/rust-curl-impersonate-native/`（29 个文件：SKILL.md、references、4 个脚本、ctypes 与 JNA 两套封装）、插件市场 `/.claude-plugin/marketplace.json`、插件 archive `rust-curl-impersonate-native.zip`（30 个文件、55 KB）。仓库文档（README、rci.h、docs/embedding.md、docs/wrapper-guide.md、provider-protocol、bindings README）也镜像到站点，agent 全程只依赖一个域。安装：`claude plugin marketplace add https://crawler-requests.github.io/rust-curl-impersonate/.claude-plugin/marketplace.json` + `claude plugin install rust-curl-impersonate-native@rust-curl-impersonate`。实测踩到三条 marketplace 规则并据此改设计：① HTTP 拉取的 marketplace 是 catalog，无本地目录，`./skills/...` 相对条目在安装时被拒；改为 `archive` 源指向静态 zip。② 站点 marketplace 必须换名（`rust-curl-impersonate`），否则与 skills 仓库同名触发 extraKnownMarketplaces 冲突。③ archive URL 必须 https 且不能指向回环。本地以 `http.server` 服务同一份目录：`plugin validate` 通过、catalog 被接受、`plugin details` 报 1 个 skill（~127 always-on tokens）；另用 git-subdir catalog 亦实测安装成功。发布后在线上逐条 URL 复验（agent.md/agent.openapi.yaml/marketplace.json/zip/SKILL.md/api.md/9 个语言文件/4 个脚本全部 200）并跑 `check_agent_entry.py --live`。新增 `scripts/sync_agent_mirror.py`（镜像 + 确定性重建 zip，`--check` 对漂移返回 1）与 `scripts/check_agent_entry.py`（离线：文件存在、清单一致、zip 内容、文档副本；`--live`：逐个 URL 200），CI 的 test job 加了对应门禁。
+- Agent 直接对接入口（2026-11-27）：README 只告诉 agent「去 git 仓库装 skill」，而 agent 需要一个能直接跟的 URL。现在站点（https://any-requests.github.io/any-requests-rust-curl-impersonate/）发布 `agent.md`（入口：一条命令安装、契约与封装文件全表、5 条会咬封装的已知行为）与 `agent.openapi.yaml`（同一索引的机器可读版，19 条 path），并把 skill 镜像到 `/skills/rust-curl-impersonate-native/`（29 个文件：SKILL.md、references、4 个脚本、ctypes 与 JNA 两套封装）、插件市场 `/.claude-plugin/marketplace.json`、插件 archive `rust-curl-impersonate-native.zip`（30 个文件、55 KB）。仓库文档（README、rci.h、docs/embedding.md、docs/wrapper-guide.md、provider-protocol、bindings README）也镜像到站点，agent 全程只依赖一个域。安装：`claude plugin marketplace add https://any-requests.github.io/any-requests-rust-curl-impersonate/.claude-plugin/marketplace.json` + `claude plugin install rust-curl-impersonate-native@any-requests-rust-curl-impersonate`。实测踩到三条 marketplace 规则并据此改设计：① HTTP 拉取的 marketplace 是 catalog，无本地目录，`./skills/...` 相对条目在安装时被拒；改为 `archive` 源指向静态 zip。② 站点 marketplace 必须换名（`any-requests-rust-curl-impersonate`），否则与 skills 仓库同名触发 extraKnownMarketplaces 冲突。③ archive URL 必须 https 且不能指向回环。本地以 `http.server` 服务同一份目录：`plugin validate` 通过、catalog 被接受、`plugin details` 报 1 个 skill（~127 always-on tokens）；另用 git-subdir catalog 亦实测安装成功。发布后在线上逐条 URL 复验（agent.md/agent.openapi.yaml/marketplace.json/zip/SKILL.md/api.md/9 个语言文件/4 个脚本全部 200）并跑 `check_agent_entry.py --live`。新增 `scripts/sync_agent_mirror.py`（镜像 + 确定性重建 zip，`--check` 对漂移返回 1）与 `scripts/check_agent_entry.py`（离线：文件存在、清单一致、zip 内容、文档副本；`--live`：逐个 URL 200），CI 的 test job 加了对应门禁。
 - 发布前检查发现的三处归档缺陷（2026-11-29）：① `package_artifact.py` 的 `release_dir_for` 取「第一个有库文件的候选目录」，本地存在 11/26 的 `target/x86_64-unknown-linux-gnu/release/` 时，11/29 刚构建的原生库被忽略，归档里装的是三天前的旧二进制（且该目录没有 `examples/echo`，`bin/echo` 也因此悄悄缺失）——等于把修好的 `http1_only`/async-abort 全部退回。改为：两个候选都存在时按库文件 mtime 取新的；实测重新打包后 `.so` 为 11/29 构建、`bin/echo` 就位。② `python/smoke.py` 用 `ROOT = <file>/../../..`，这个值只在仓库布局成立；在归档里它指向 `/`（或 `/tmp`，取决于解包位置），于是报 `build the library first: /tmp/target/... is missing`，被弃用的 `target/rci-smoke.bin` 也无法写入。改为按 `lib/`/`include/` 是否存在判定仓库/归档布局，两者都不需要 `RCI_LIB`；实测归档内直接 `python3 python/smoke.py` 全部检查通过。③ `package_artifact.py --version` 与 `Cargo.toml` 之间没有任何校验，workflow 只把 tag 名透传，打错 tag 会发出「文件名 v0.5.0、manifest 里 0.1.0」的归档；新增 `manifest_version()` 门禁（不匹配即 exit 1），并给 release workflow 的预发布版本（`x.y.z-suffix`）留 `--allow-version-mismatch` 的出口。CI 的 ffi job 新增「归档可独立使用」门禁：打包 → 在归档目录里跑 `smoke.py`（不给任何环境变量）→ 用归档里的库跑 shipped pytest → `cmp` 比对归档内的 `.so` 与本 job 刚构建的产物逐字节一致。本地按 CI 原文以 `env -i` 跑通：19 passed/1 skipped、`cmp` 一致、归档 29 个文件。
 - 四种新语言封装（2026-11-29）：归档新增 `go/`、`node/`、`php/`、`cpp/`（C++ 头在 `include/rci.hpp`），与既有 Python、Java 并列。每个都做同样四件事——所有 `char *` 由封装释放、`{"error"}` 转成语言异常、`body_is_text:false` 时解十六进制、句柄绑到语言作用域——各自带测试与 README：Go 13 项（cgo，`go test ./...`）、Node 13 项（koffi，`node --test`）、PHP 30 项（`tests.php`，第一块比对内联 `FFI::cdef` 与 `rci.h` 的函数名）、C++ 29 项（`-Wall -Wextra -Werror` 编译通过）。实现取舍：Go 的 `import "C"` 按文件生效，所有 cgo 调用收在 `cgo.go` 一个文件、公开 API 不出现 `C.`；句柄按 `rci.h` 声明成 `RciClient *`（cgo 拒绝把 `void *` 传进 `void *` 形参）；Node 把 `char *` 声明成 `void *` 以免 koffi 复制后丢指针；C++ 用约 200 行手写扫描读 flat JSON 键，裸布尔走 `flatToken`——第一版把布尔当带引号字符串，导致二进制身体被误标为文本（测试当场抓到）。离线服务器补两条路由：`python/testserver.py` 与 skill 的 `local_echo_server.py` 都新增 GET `/echo` 与 `/cookie`（两条 `Set-Cookie`），否则 cookie 罐与 GET 头回显无法离线验证。验证：六种封装在归档内（Python 19+1skip、Java 16+1skip、Go 13、Node 13+1skip、PHP 30/30、C++ 29/29）与仓库布局下均通过；`cargo test --workspace` 139 项、clippy 干净、`gofmt`/`go vet`/`node --check`/`php -l` 无告警；归档 41 个文件、23 MB。CI 的 ffi job 新增「Go/Node/PHP/C++ 封装」门禁，归档 `REQUIRED` 加 `include/rci.hpp`、`go/go.mod`、`node/rci.js`、`php/rci.php`、`cpp/tests.cpp`。
 - 又三种语言封装：Ruby、C#/.NET、Dart（2026-11-29）。归档现在带 9 套封装：Python、Java、Go、Node、PHP、C++、Ruby、C#、Dart，全部在归档内与仓库布局下实测。**Ruby** 用标准库 `Fiddle`（无 gem）：Fiddle 没有类型声明也没有反射，所以 `rci.rb` 自带 17 个函数与参数个数表，`tests/test_rci.rb` 第一块比对这张表与 `rci.h`——这是它唯一的漂移门禁；30 项通过。**C#/.NET** 用 P/Invoke（无 NuGet）：29 项通过。过程中查出一个真实的间歇性崩溃：`double free or corruption (fasttop)`，进程退出时才报，三次里约两次。逐步二分到「异常从断言助手里抛出、`using var` 客户端在 lambda 作用域退出时把 handle 再释放一次」的时序问题；先改成 `SafeHandle` 更糟（finalizer 会与库自身的收尾竞争），最后改为 `IntPtr` + `Interlocked.Exchange` 的释放标志，`Dispose` 幂等、无终结器参与，连跑五次零复现。**Dart** 用 `dart:ffi`：28 项通过；两处坑——`package:ffi` 必须**不带 `show`** 导入（`Utf8` 与 `toNativeUtf8`/`toDartString` 在 extension 上，`show` 会把扩展藏掉），`Fiddle::Library` 并不存在（那是模块 DSL），要用 `Fiddle::Handle`。CI 新增 `sdk-bindings` job（`ruby/setup-ruby` + `setup-dotnet` + `setup-dart`），已在本地按 CI 原文跑通 30/29/28；归档 53 个文件。本机为实测另装了 ruby 3.2、dotnet 8.0.134、Dart 3.14.1。
@@ -64,6 +64,20 @@ curl-impersonate 里会改变线上字节的伪装字段，已经接到公开的
 - README 双语化与仓库元数据（2026-11-30）：`README.md` 改为**英文默认**（全文重写，10 节与中文版一一对应），原中文稿移到 `docs/README.zh-CN.md` 并加上 `[English](../README.md)` 语言切换；两份顶部都有指向站点与另一语言的链接。同步更新四处依赖 README 的清单：`scripts/sync_agent_mirror.py`（DOCS 加中文 README）、`scripts/check_agent_entry.py`、CI 的 agent 入口门禁、以及站点 `website/public/` 副本。移到 `docs/` 后中文稿的相对链接会全断（原稿按仓库根写 `docs/embedding.md`、`bindings/ffi/README.md`），已按新基准批量改为 `embedding.md` / `../bindings/ffi/README.md` 并逐条验证 0 断链。站点 `LimitsPage.tsx` 里指向 README 的锚点原本是中文标题 `#boringssl-补丁…`，现改为英文标题锚点并附中文 README 链接；`npx tsc --noEmit` 与 `vite build` 均通过，`dist/` 里两份 README 都在。GitHub 仓库元数据一并更新：description 改为英文（48 个浏览器指纹 + 162 条抓包记录 + 9 种语言 C ABI 绑定），homepage 指向站点，topics 从 0 补到 12 个（rust / curl-impersonate / tls-fingerprint / http2 / http3 / quic / boringssl / ja3 / ja4 / scraping / ffi / browser-fingerprinting）。验证：`cargo test --workspace` 426 项全绿、格式/结构/入口门禁全绿。
 - README 重写与仓库元数据（2026-12-01）：`README.md`（English，默认）与新增的 `README.zh-CN.md`（简体中文）改为同一套章节、同一套数字重写，两者都在仓库根；数字按 `src/fingerprint/builtin.json` 与 CI 产物重新核对（48 预置、242 条基础记录 + 49 别名、28 家族、185 条 exact、17 个 C ABI 函数、18 个发布平台、9 套语言封装、最新 release v0.3.0），旧的「162 条记录」表述全部替换。中文稿从 `docs/README.zh-CN.md` 移到根目录，站点副本改发 `/README.zh-CN.md`，`scripts/sync_agent_mirror.py`、`scripts/check_agent_entry.py`、CI 门禁与 `website/src/pages/LimitsPage.tsx` 的链接同步更新；`bindings/ffi/README.md` 额外发布一份到 `/bindings/ffi/README.md`，使两份 README 的仓库路径链接在站点上原样可用。GitHub 仓库 description 改为英文并补上 242/48/9 的数字，topics 补至 20 个（新增 tls、browser-emulation、http-client、anti-bot、web-scraping、cloudflare、cross-platform、python-bindings），homepage 保持指向站点。验证：`python3 scripts/check_agent_entry.py` 与 `sync_agent_mirror.py --check` 全绿、两份 README 的相对链接与页内锚点 0 断链、`npx tsc -b` 与 `vite build` 通过。
 
+
+## 2026-12-07 ABI 9：把绑定侧的重复逻辑下沉到 Rust
+
+审查结论：49 个 C 函数 7 个封装都声明齐全，重复不在函数层而在语义层——每个封装都在各自语言里重算 Rust 已经算好或本可以算好的东西。ABI 9 把这些一次性收进库里（append-only，旧封装不受影响）：
+
+- response 新增 `decoded_text`（最终文本，恒为 string，body 为 UTF-8 时即 body，否则为按 `encoding` 解码的结果）——9 个封装不再分支 `body`/`text`/`encoding`/`body_is_text` 去实现 `Response.text`；
+- response 新增 `body_base64`（原始字节，标准 base64，与 `body_is_text` 无关）——9 个封装不再手写 hex 解码；`body` 保持 ABI 1-8 的 hex/text 语义不变；
+- 新函数 `rci_form_boundary(profile, style)`——给自建 multipart body 的封装用浏览器原样的边界（webkit `------WebKitFormBoundary` + 16 字母数字 / firefox `------geckoformboundary` + 32 hex），不再自造 `----webkitformboundary` 或 `----RequestsGoBoundary`；
+- 请求选项 `body_encoding`（`text`/`hex`/`base64`），`body_hex` 仍是 ABI 8 拼法；
+- 错误分类补充：`scheme "ftp" is served by rci_ftp_get` 归为 `invalid_schema`（下游据此抛 `InvalidSchema`）。
+
+同步改动：`rci.h`/`abi-lock.json`/`abi-shapes.json`/`abi_guard_generated.rs`/`docs/native-api.md`/`docs/abi-timeline.md` 升到 ABI 9（50 个函数）；9 套封装（Python/Node/Go/Java/C++/C#/PHP/Ruby/Dart）全部切到 `decoded_text`/`body_base64`，并各自加 `form_boundary` 入口与 `rci.h` 漂移门禁；Python 封装补齐 `_HANDLE_OPTION_KEYS` 里漏掉的 http3/quic/ws 键、修 `form_boundary` 的 bool→style 翻译、补 `_BUILTIN_SIGNATURES` 缺的 11 条。下游 `any-requests-python`（ABI 5→9，449 测试通过）、`any-requests-go`（multipart 边界改走引擎）同步。
+
+验证：`check_abi.py`、`gen_signatures.py --check`、`render_api_reference.py` 均绿；Rust 侧 22+133+2+13 项测试通过；9 套封装实测：Python 50、Node 25、Go 全绿、Ruby 55、PHP 45、C++ 47、C# 53、Java 23（各 1 项跳过为联网用例）。
 
 ## 2026-12-02 高版本 Chrome 扩展字段核验（已修复）
 
@@ -484,7 +498,7 @@ FFI 测试 92 + 19 + 12 全绿，说明 ABI 4 功能未因其重写而回归。
 
 ## 2026-12-03 ABI 5 落地于本树（requests-python-5c）
 
-`requests-python-5c` 会话（做 `~/github/crawler-requests/requests-python` 的 curl_cffi
+`requests-python-5c` 会话（做 `~/github/any-requests/requests-python` 的 curl_cffi
 对齐）为「真异步」在本树实现了 ABI 5，并已在 `7b35c1c` 提交：
 
 - `rci_request_start` / `rci_request_poll` / `rci_request_job_free`；`RciClient` 改为
@@ -826,7 +840,7 @@ ABI 5 的第四个函数 `rci_request_upload` 落地（与 `7b35c1c` 的 job 三
 
 ## 2026-12-04 HTTP/2 wire fingerprint: window up 65535, Chrome pseudo order
 
-在与 requests-python 的对拍中发现两处真实线上的 HTTP/2 指纹偏差（tls.peet.ws 回显）：
+在与 any-requests-python 的对拍中发现两处真实线上的 HTTP/2 指纹偏差（tls.peet.ws 回显）：
 
 1. **WINDOW_UPDATE 少 65535。** profile 记录的是捕获里的绝对值（Chrome 为
    `15663105`），但 wreq-proto 把它交给 h2 crate 的
@@ -843,3 +857,812 @@ ABI 5 的第四个函数 `rci_request_upload` 落地（与 `7b35c1c` 的 job 三
 - `akamai_fingerprint` **逐字相同**，`akamai_fingerprint_hash` 相同
 - JA4 相同；JA3 因 `permute_extensions(true)` 每次随机置换而不同（真实 Chrome
   也置换，curl_cffi 不置换），属设计差异而非缺陷
+
+## 2026-12-04 第十七轮：`CURLFOLLOW_FIRSTONLY`、profile 生成器闭环、ALPS 补齐
+
+- **`allow_redirects: "firstonly"` 不再是拒绝项，按 curl 实现。** 之前 ABI 对该
+  枚举值直接报错（"follower cannot reset the method on the first hop only"）。
+  现在按 curl `lib/http.c` 的 `CURLFOLLOW_FIRSTONLY` / `http_ignorecustom` 语义：
+  调用方的自定义方法只用于首跳，跟随的 301/302 丢弃它改用 GET，307/308 重放
+  仍保留，303 本来就换 GET。实现落在 vendor `wreq`：`redirect::FollowMethod`
+  （`ObeyCode`|`FirstOnly`）作为**逐请求**配置（`FollowMethodMethod` +
+  `RequestBuilder::follow_method`），重定向层按 `policy.follow_method()` 决定
+  301/302 分支是否强改 GET。两条回归测试用本地服务端逐跳回显方法名：
+  `first_only_uses_the_caller_method_on_the_first_request_only`（DELETE→GET）与
+  `obey_code_keeps_the_rewrite_rules_the_first_only_switch_skips`（DELETE→DELETE）。
+  句柄级也支持：`rci_client_new_with_options` 的 `follow_redirects` 现在接受
+  bool 或 CurlFollow 名字，`"firstonly"` 对句柄发出的每个请求生效（curl_cffi 的
+  `Session(allow_redirects=CurlFollow.FIRSTONLY)` 正是逐请求转发该值）。回归测试
+  `a_handle_built_with_first_only_applies_it_to_every_request` 走 `rci_request`
+  （无逐请求 options）验证。`rci.h`/`docs/native-api.md` 的 `allow_redirects`
+  文档同步，审查 §4.12 该行改 ✅。
+
+- **profile 生成器真正闭环（`8094602` 的手工补丁改成可重生成）。** 之前
+  `gen_profiles.py` 读的 `patches/curl.patch` 不在树里，上一轮只能把 20 个
+  `headers_pseudo_order` 直接写进生成物。这次把补丁取回放进 `patches/`（280 KB，
+  加 `.gitignore`，脚本按需重新拉），新增 `tools/extract_impersonations.py` 把
+  补丁 hunk 还原成生成器要的 C 表，`python3 -I tools/gen_profiles.py <(...)`
+  现在能一键重生成。顺带修了生成器三个真 bug，都是"解析器把值行当整行比较"：
+  ① `boolean()` 一直用 `expr == "true"` 判定，而传入的是 `.field = true,` 整行，
+  于是 **所有布尔字段（grease/sct/ticket/permute/ech_grease）都被读成 false**；
+  改成取行尾那个词。② 完全没有解析上游的 `.alps`（只认 `tls_use_new_alps_codepoint`），
+  Chrome ≤131 与 edge99/101 因此不发 ALPS——逐版本实测 tls.peet.ws，chrome124
+  现状 15 扩展 `t13d1515h2`，curl_cffi 是 16 扩展 `t13d1516h2`。现在
+  `alps || new_alps` 才发 `alps_protocols`，`new_alps` 才切 codepoint，老版本发
+  旧 codepoint 17513、136 起发 17613。③ 生成器没输出 `Http3Profile::trust_anchors`，
+  只能靠手工加的 10 行；现在随生成输出 `None`。`edge99`/`edge101` 上一轮漏的
+  两个 `m,a,s,p` 也补上了。
+
+- **`firstonly` 与两处伪头序契约的分歧**：`tests/api.rs` 与 `tests/wire.rs` 的旧
+  断言要求"chrome150 的 pseudo_order 未设"，但上游 curl-impersonate 的 chrome150
+  条目确实不设该字段，而 curl 的**内建默认**是 `m,a,s,p`（wreq 默认 `m,s,a,p`）。
+  实测本仓库 chrome150 线上 `akamai_fingerprint ...|m,a,s,p`、JA4
+  `t13d1516h2_8daaf6152771_d8a2da3f94cd`，与 curl_cffi 的 chrome136/146 逐字相同
+  （0.15.0 起 curl_cffi 不再支持 chrome150，故用邻近版本对比）。断言改成断言
+  `m,a,s,p`（builder 会补齐 6 个伪头 ID）。
+
+- 验证：`cargo test --workspace --no-fail-fast` 全绿（lib 322 / api 11 / wire 26 /
+  ffi lib 19 / abi 111 / shapes 13 / doc 3，另 h3 兜底 2 项各 30 s）；
+  `clippy --workspace --all-targets -D warnings` 与 `fmt --check` 干净；ABI 5/39、
+  `gen_signatures.py` 39、`render_api_reference.py` 39、`check_structure.py` 39
+  模块、extensions / regression baseline（312 行）/ provenance / escape-hatches
+  全 0 问题。线上复核：chrome150/136/edge101 的 `akamai_fingerprint` 与 JA4 与
+  curl_cffi 对应版本一致；chrome124 的 JA4 从 `t13d1515h2` 变为 `t13d1516h2`，
+  扩展 21/17513 归位。
+
+- **老版本 Chrome 的 padding 差异记入边界，不做强补。** 本地抓包实测：本仓库
+  chrome100 的 ClientHello handshake body 是 1524 字节，curl_cffi 同一预置的
+  TLS record 只有 517 字节。BoringSSL 只把 256–511 字节的 hello 补到 508 并带
+  扩展 21，所以 curl_cffi 带 padding（JA4 `t13d1516h2`）、我们不带
+  （`t13d1515h2`）。根因是 libcurl 与 wreq+BoringSSL 的 ClientHello 布局不同
+  （记录里的 cipher/扩展集合与上游一致），不是 profile 缺字段；强行
+  `force_padding_len` 只能补上扩展计数、体积仍差约 1000 字节，反而更像伪造，
+  故不做，写进审查报告 §8 的边界。chrome124 起两侧都超窗，不带 padding。
+
+- **`rci_websocket_run` 回调期间的重入修复。** 原实现把 socket 从
+  `handle.socket` 里 `take()` 走后**整个循环期间不再归还**，所以回调里再调
+  `rci_websocket_send`/`send_kind`（"收到消息就回一条"是最常见用法）会拿到
+  空的槽位、报 `no open WebSocket`。现已改为：每次 `dispatch_frame` 之前把
+  socket 放回槽位、返回后再取回，回调内发送真正落到 socket；回调若关闭 socket
+  或嵌套 `recv` 消费完流，循环随即结束。实测 `a_send_from_inside_a_callback_`
+  `reaches_the_socket`（嵌套 send 首次返回 `{}`，服务器关闭后的后续返回
+  broken pipe，属服务器行为）。`rci.h` 补了这段锁/重入语义，并写明回调收到
+  帧后异常会送 `on_error`（C 边界外的异常不会穿回调用方）。这是行为修复，不改
+  任何签名与 JSON 形状，ABI 仍是 5/39。
+
+## 2026-12-04 第十八轮：非 HTTP 协议的指纹（ABI 6，raw TLS）
+
+用户问："为什么一定只覆盖 HTTP？FTP、SMTP 难道不涉及 TLS 指纹吗？"——**「只覆盖
+HTTP」指的是协议实现，不是指纹**。指纹（cipher 顺序、曲线、扩展顺序、GREASE、
+ALPS、ECH、padding、签名算法、JA3/JA4）全部在 **TLS 记录层**，跟 HTTP 无关。之前
+不覆盖 FTP/SMTP 是缺一个"在自己持有的 socket 上跑指纹握手"的入口，不是做不了。
+
+- **核心新增 `src/raw_tls.rs`**：`TlsProfile::from_profile(profile)` 取出预置的
+  全部 TLS 设置，`connect(domain, stream)` 在一个调用方持有的 TCP 流上驱动握手，
+  返回 `RawTlsStream`——之后调用方读写的就是自己协议的加密字节。`with_alpn(...)`
+  可去掉浏览器默认的 `h2`/`http/1.1`（FTP/SMTP 不要），`with_cert_store(...)`
+  可信任私有 CA。支撑它的是 vendor `wreq` 新增的 `tls::raw::RawHandshake`（把
+  `TlsOptions` 打到 `SslConnector` 并做异步握手）与 `TlsConnector::connect_raw`。
+- **C ABI 6（5 → 45 个函数）**：`rci_tls_connect` / `rci_tls_connect_with_ca`
+  （连 TCP + 握手，返回不透明的 `RciTlsStream *`）、`rci_tls_read` / `rci_tls_write`
+  （`int64_t` 读写解密字节，-1 报错）、`rci_tls_shutdown`（close_notify）、
+  `rci_tls_free`。`rci.h`、`abi-lock.json`、`abi_guard_generated.rs`、
+  `docs/native-api.md`、`docs/abi-timeline.md` 全部重生成；`check_abi.py` 与
+  `gen_signatures.py` 的类型映射补了 `unsigned short`/`int64_t`/`unsigned char *`
+  /`RciTlsStream *`；Python 的头解析器同样补了这三个类型。
+- **端到端实测**：Python ctypes 加载 cdylib，`rci_tls_connect_with_ca` 用 chrome150
+  的 ClientHello 与一个 Python `ssl.SSLContext` 服务端握手（协商 `TLS_AES_256_GCM_SHA384`
+  / TLSv1.3），`rci_tls_read` 读到服务端的 `220 ready\r\n`（FTP 式问候），
+  `rci_tls_write` 回 `NOOP\r\n`，服务端收到——这条路径就是"FTP/SMTP STARTTLS 带指纹"。
+  自签证书第一次握手正确报 `CERTIFICATE_VERIFY_FAILED`，传 `ca_pem` 后成功。
+- Rust 测试：`tests/wire.rs::raw_tls_sends_the_same_client_hello_as_the_http_client`
+  （非 GREASE 的扩展集合与 cipher 与 `Client::get` 完全一致）、
+  `raw_tls_works_for_a_protocol_that_is_not_http`、`raw_tls_can_drop_the_browser_alpn_for_a_non_http_server`；
+  `bindings/ffi/tests/abi.rs::tls_connect_drives_a_handshake_on_a_bare_socket`、
+  `tls_connect_with_ca_trusts_a_self_signed_server_and_carries_the_protocol`。
+- 文档：两份 README 的 C ABI 表加"非 HTTP 协议"行并更正"ABI 6/45"；`docs/embedding.md`
+  新增 §2.7（含 C 示例与 STARTTLS 说明）；`docs/reference-coverage.md` 的
+  "FTP/SMTP 不在范围"改为"协议实现不内置，但 ABI 6 的 raw TLS 让指纹架上去"；
+  skill 的 `api.md`/`SKILL.md`/`verify_abi.py` 同步到 45 函数并实跑 `all checks passed`。
+- 验证：`cargo test --workspace` 全绿（lib 322 / api 11 / wire 29 / ffi lib 19 /
+  abi 113 / shapes 13 / doc 4，另 h3 兜底 2 项）+ clippy `-D warnings` + `fmt --check`
+  干净；ABI 6/45、`gen_signatures.py` 45、`render_api_reference.py` 45、
+  `check_structure.py` 40 模块、extensions / baseline / escape-hatches 全 0 问题、
+  镜像 30 文件同步。九绑定中 Python/Java/Go/Node/PHP/C++/Ruby/C# 实跑通过。
+
+## 2026-12-04 第十九轮：FTP/FTPS 成为一等能力（能带 TLS 指纹的协议覆盖）
+
+用户要求："只是能够支持 TLS 指纹的协议我们就要能够支持得上"。
+
+- **`src/ftp.rs`：FTP/FTPS 客户端**，`FtpClient::from_url(profile, url)`。'ftp'
+  明文（无 TLS，供协议对比）、'ftps' 隐式 TLS、'ftpes'/'ftps-explicit' 显式 TLS
+  （先读明文问候再 AUTH TLS）。实现 `USER`/`PASS`/`TYPE I`/`CWD`/`EPSV`→`PASV`
+  回落/`RETR`/`QUIT`；控制通道用有状态的行缓冲（`pending`），多行回复（`227-…`
+  `227 …`）一次读完不丢字节；EPSV 只给端口，数据连接地址回落到控制主机
+  （`0.0.0.0` 在 NAT 下不可用）；数据通道在 `RETR` 的 150 之后才握手，避免
+  阻塞服务端。`credentials`/`sni`（自签证书的主机名）/`with_cert_store`。
+- **C ABI 6 新增 `rci_ftp_get`**（profile, url, user, password, ca_pem），返回
+  普通响应 JSON（`status` 226、`version:"FTP"`、`body`、`download_size`）。
+  `rci_request` 遇到 `ftp://`/`ftps://` 时指向 `rci_ftp_get`，不再报 "unsupported"；
+  其它 scheme 的错误信息改为列出 "HTTP/1.1, HTTP/2, HTTP/3, WebSocket, FTP/FTPS
+  and the raw TLS calls"。ABI 6 由 45 → 46 个函数。
+- **端到端实测**：本地 FTP 服务端（Python 写的），`cargo run --example ftpdebug`
+  对 `ftp://127.0.0.1:PORT/f.txt` 下载成功；隐式 FTPS（Python `ssl` 服务端，
+  信任自签证书 + SNI `localhost`）下载 `hello ftp body` 成功。Rust 测试
+  `tests/ftp.rs`（明文命令会话 3 项）与 `bindings/ffi/tests/abi.rs`
+  （`ftp_get_downloads_over_a_real_conversation`、`a_ftp_url_is_directed_to_...`）。
+- 文档：两份 README 的 ABI 表加 "FTP / FTPS" 行并更正 46；`docs/embedding.md`
+  新增 §2.8；`docs/reference-coverage.md` 的"非 HTTP 协议"行改为"FTP/FTPS 内置，
+  其它协议用 raw TLS"；skill 的 `api.md`/`SKILL.md`/`verify_abi.py` 同步到 46。
+- "能带 TLS 指纹的协议"覆盖盘点：**FTP/FTPS 内置**；**SMTP/IMAP/POP3/LDAP/
+  NNTP 等**用 `rci_tls_connect`（或 Rust `TlsProfile::connect`）握手后由调用方
+  实现命令行，指纹与 FTP 完全一致——不是"不支持"，而是协议命令本身不在本库
+  范围内（与 curl 各协议实现对齐）。未做的是这些协议的**命令层实现**，不是指纹。
+- 验证：`cargo test --workspace` 全绿（lib 322 / api 11 / ftp 3 / wire 29 /
+  ffi lib 19 / abi 115 / shapes 13 / doc 5，另 h3 兜底 2 项）、clippy
+  `-D warnings` 与 `fmt --check` 干净；ABI 6/46、`gen_signatures.py` 46、
+  `render_api_reference.py` 46、`check_structure.py` 41 模块、extensions /
+  baseline / escape-hatches 全 0 问题、镜像 30 文件同步。
+
+## 2026-12-04 第二十轮：所有能带 TLS 指纹的协议都内置实现（ABI 6/47）
+
+用户要求"不要甩锅，所有能支持的全部支持上"。盘点：**除 FTP/FTPS 外，SMTP、
+SMTPS、IMAP、IMAPS、POP3、POP3S、LDAP、LDAPS、MQTT、MQTTS、RTSP、RTSPS 也都能
+带 TLS 指纹**，全部实现了，不再让调用方自己写协议命令层。
+
+- **共享基座 `src/protocol/mod.rs`**：`Stream`（明文 / TLS 二选一，能原地
+  `starttls` 升级）、`LineChannel`（带 `pending` 的行缓冲，多行/未标记回复不丢
+  字节）、`status()` 解析、`connect_tcp`。FTP 复用同一套。
+- **`src/protocol/smtp.rs`**：`SmtpClient`，`smtp://`（EHLO → STARTTLS → 重发
+  EHLO）、`smtps://`（隐式 TLS）；`AUTH PLAIN`（自带 RFC 4648 base64，单测覆盖
+  1/2/3 字节填充）、`MAIL FROM`/`RCPT TO`/`DATA`/点填充/`QUIT`。
+- **`src/protocol/mail.rs`**：`MailClient`，`imap(s)://` 与 `pop3(s)://`。IMAP
+  读未标记 `*` 行直到带 tag 的回复；POP3 读 `+OK` 后的点终止多行。
+- **`src/protocol/ldap.rs`**：`LdapClient`，`ldap://` 走 StartTLS（手写 BER：
+  `ExtendedRequest` 1.3.6.1.4.1.1466.20037）、`ldaps://` 隐式；匿名/简单 bind，
+  解析 `BindResponse` 的 resultCode。
+- **`src/protocol/mqtt.rs`**：`MqttClient`，`mqtt(s)://`。MQTT 3.1.1 CONNECT
+  （协议名、level 4、clean session、可选 user/pass、keepalive 60）+ CONNACK
+  校验（首字节 0x20、返回码 0）。
+- **`src/protocol/rtsp.rs`**：`RtspClient`，`rtsp(s)://`，`DESCRIBE` 读 200。
+- 每个客户端都有 `plain()`（无 TLS，供明文对比与测试）、`sni()`、
+  `with_cert_store()`、`timeout()`。
+- **C ABI 6 新增 `rci_protocol_run(profile, url, action_json, ca_pem)`**
+  （46 → 47 函数），按 scheme 分发到这五个协议，返回 `{status, version, lines…}`；
+  `rci_request` 对它们的报错指明用 `rci_protocol_run`。
+- **端到端实测**：Python TLS 服务端（自签证书 + CA + SNI）+ chrome150 指纹，
+  `smtps://` 发信 `final=250`、`pop3s://` `status=200 lines=2`、`imaps://`
+  `status=200`、`mqtts://` `connected` 全部成功。Rust `tests/protocols.rs` 7 项
+  （scheme 表 + 五个协议明文命令流 + LDAP BER bind 请求）。
+- **仍不在范围（按协议，不是按省略）**：SCP/SFTP 走 SSH 握手（不是 TLS）、
+  TFTP 走 UDP、`file://` 本地读、DICT/Gopher/telnet/RTMP 没有标准 TLS 形态
+  可承载 ClientHello。这几类即使 curl 也把它们排除在 TLS 指纹之外。
+- 验证：`cargo test --workspace` 全绿（lib 323 / api 11 / protocols 7 /
+  wire 29 / ffi lib 19 / abi 117 / shapes 13 / doc 6，另 h3 兜底 2 项）、
+  clippy `-D warnings` 与 `fmt --check` 干净；ABI 6/47、`gen_signatures.py` 47、
+  `render_api_reference.py` 47、`check_structure.py` 47 模块、extensions /
+  baseline / escape-hatches 全 0 问题、镜像 30 文件同步。
+
+## 2026-12-05 native API 对照 curl_cffi 0.15.0：覆盖审计与绑定补齐
+
+用户问题：native API 的封装是否已经完全覆盖 curl_cffi 并且是它的超集。
+完整对照见 `goal-evidence/native-vs-curl-cffi-2026-12-05.md`。
+
+- **结论**：指纹与传输层是 curl_cffi 的严格超集；HTTP 高层请求面 ABI 本体已全覆盖；
+  缺口集中在 Python 绑定的便利层，本轮全部补齐。唯一的"不是超集"是低层 libcurl
+  面（`Curl`/`CurlM`/`CurlMime`/`CurlShare`、全量 `CurlOpt`）——本仓库不链接 libcurl，
+  这是设计边界而非缺失。
+- **Rust/ABI 修复**：`append_query_quoted` 改为 curl_cffi `update_url_params` 语义
+  （URL 中已出现的同名参数替换而非重复追加，重复名才追加）；新增单测
+  `params_replace_an_existing_key_like_curl_cffi`。
+- **Python 绑定修复（均有探针复现）**：`Response.text` 对带 charset 的非 UTF-8 body
+  返回解码文本（原抛 ValueError）；`Response.headers` 改为大小写不敏感 multi-dict
+  （`r.headers["x"]`、`get_list`）；`Response.cookies` 改为映射（`r.cookies["sid"]`
+  是值，`cookie_of()` 取属性）；补 `status_code`/`http_version`/`charset`/`request`
+  属性；`headers`/`cookies`/`params`/`form` 接受 dict；二进制 body + 逐请求头不再被
+  拒绝（走 `body_hex`）；`get`/动词方法接受 `**options`（`params=`、
+  `allow_redirects=`）；新增 `Session`/`AsyncSession` 别名与 `impersonate=` 关键字；
+  新增模块级 `get/post/request(url, impersonate=)`；新增 curl_cffi 参数翻译
+  （`timeout=` 秒、`data=`、dict `files=`、`extra_fp=` 字段映射、`verify=` 路径、
+  `cert=` 路径、`quote=`、`http_version=` `"v1"` 风格）；新增
+  `ftp_get`/`protocol_run`/`tls_connect`（`TlsStream` 文件式封装）。
+- **九套绑定同步到 ABI 6 / 47**：PHP/Ruby 补上此前缺的 11 个 ABI 5/6 声明，C#/Node/
+  Go/Dart 补上 ABI 5/6 声明，各绑定 ABI 下限常量与"rci.h 暴露 N 个函数"断言统一到
+  6/47；C++ 头缺的 17 个流式/WS/ABI 6 函数已在 `rci.hpp` 之外由测试覆盖，本轮确认。
+- **Python 绑定自身**：`ABI_VERSION` 5 → 6，`_BUILTIN_SIGNATURES` 补齐 ABI 6 的 8 个
+  函数，`smoke.py` 断言 6。
+- **验证**：`cargo test --workspace --release` 全绿；clippy `-D warnings` 与 fmt 干净；
+  Python 50 passed/2 skipped、PHP 42/42、Ruby 52/52、Node 23+1skip、C# 50/50、
+  C++ 46/46、Go ok、Java ok；`check_abi`（ABI 6 / 47）、`gen_signatures`、
+  `render_api_reference`、`check_structure`、`check_extensions`、`check_escape_hatches`、
+  `check_regression_baseline`、`check_agent_entry`（含站点镜像）全绿。
+
+## 2026-12-05 curl_cffi 兼容层：一行 import 完成迁移
+
+用户目标：API 尽量贴合 curl_cffi 的习惯，降低用户迁移成本。落地为
+`bindings/ffi/python/curl_cffi/`——一个用同一套 C ABI 实现的 curl_cffi 外观包。
+
+- **一步迁移**：把归档的 `python/`（或仓库 `bindings/ffi/python/`）放进
+  `PYTHONPATH`，`from curl_cffi import requests` 就解析到兼容层，脚本其余不动。
+- **API 面**：`Session`/`AsyncSession`（curl_cffi 的全部构造与请求参数，
+  含 `impersonate=`、`timeout=` 秒或 `(连接,读取)`、`data=`/`json=`/`files=` dict、
+  `extra_fp=`、`verify=` 路径、`cert=` 路径、`quote=`、`CurlHttpVersion`/`CurlFollow`）、
+  `Response`（`status_code`/`text`/`content`/`json`/`headers` multi-dict/
+  `cookies`/`history`/`elapsed`/`http_version`（libcurl 数值）/`iter_*`/
+  `raise_for_status`/`is_redirect`/`bool`）、`Headers`/`Cookies`（含写回句柄）、
+  `WebSocket`/`AsyncWebSocket`、模块级 `get`/`post`/`put`/`patch`/`delete`/`head`/
+  `options`/`request`、`CurlHttpVersion`/`CurlFollow`/`BrowserType`/`is_pro`/
+  `config_warnings`。
+- **异常体系**：`RequestException` 及 20 个子类；`curl_cffi.exceptions`、
+  `curl_cffi.requests.exceptions`、`curl_cffi.requests.errors` 三个路径是同一个类。
+- **ABI 增加错误分类**：每个错误对象新增 `kind` 字段（`timeout`/`connection`/
+  `dns`/`proxy`/`ssl`/`too_many_redirects`/`incomplete_read`/`content_decoding`/
+  `invalid_url`/`invalid_schema`/`invalid`/`request`/`other`），在 `rci.h` 里写成
+  契约，`abi-shapes.json` 冻结。兼容层把 `kind` 映射到 curl_cffi 的异常类，
+  其他语言的绑定也能用同一字段。分类读 wreq `Error` 的结构化方法与 `source()`
+  链（证书错误在链里，不在 `Display` 顶层）。
+- **`RciError` 携带 `kind`**：`rci_bindings.RciError` 增加 `kind` 属性。
+- **对拍证据**：同一段用户代码分别跑真实 curl_cffi 0.15.0 与本兼容层，逐字段一致
+  （`tests_cffi/test_dual_run.py`，CI 里安装 curl_cffi 后生效）；端到端对
+  `tls.peet.ws` 输出逐行相同（JA4 `t13d1516h2_8daaf6152771_d8a2da3f94cd`、
+  Akamai h2、`http_version` 3）。
+- **打包与 CI**：`scripts/package_artifact.py` 把 `curl_cffi/` 与 `tests_cffi/`
+  放进每个归档（`REQUIRED` 增加两项）；CI 的 ffi job 新增"curl_cffi facade"
+  步骤（装 `pytest curl_cffi` 后跑两套测试），归档内也跑一次。
+- **文档**：`docs/embedding.md` §5.8 与 `bindings/ffi/README.md` 新增迁移说明，
+  写明已知不同（`history` 本项目更全；无低层 `Curl*`；`params` dict 值按 `str()`）。
+- 验证：兼容层 18 项、原 Python 测试 50 passed/2 skipped、全 workspace 测试全绿、
+  clippy/fmt 干净、全部 ABI/结构/扩展/镜像门禁通过。
+
+## 2026-12-05 第二轮：兼容面继续扩大 + native 两项真能力
+
+延续兼容层方向，这一轮把 `dir()` 级缺口清零，并补了两项 native 能力（文档已同步）。
+
+### native（ABI 6，仅新增选项键，不改函数签名）
+
+- **逐请求 `connect_timeout_ms`**：只限定连接建立阶段（`tokio::time::timeout`
+  包住 `send()`），不重建客户端、不丢连接池。单测证明三连请求仍复用一条 TCP，
+  6 s 慢响应在 1 s 连接时限下仍返回 200。`rci.h` 与 `docs/native-api.md` 的
+  `rci_request_with_options` 选项表已登记。
+- **逐请求 `http_version="v3"/"v3only"/"3"`**：从 URL 推导 QUIC peer（无端口用
+  443）直接发 HTTP/3；`"v3"` 在 QUIC 失败时回落，`"v3only"` 不回落；与显式
+  `http3` 同用报错，非 https URL 报错。实测 `quic.nginx.org` 返回 `200 HTTP/3.0`。
+  顺带修了 QUIC 分支在运行时内再 `block_on` 解析地址导致的 panic。
+- ABI 测试 117 → 119。
+
+### shim（`bindings/ffi/python/curl_cffi/`）
+
+`dir()` 逐类比对 curl_cffi 0.15.0，`module`/`Session`/`Response`/`WebSocket`/
+`Headers`/`Cookies` 公开成员**缺项 0**。新增会话可写属性
+（`headers.update`/`params`/`auth`/`verify`，含会话与请求的合并规则）、
+`Response.json(path=)`/`markdown()`/链式 `raise_for_status()`/异步
+`aiter_content`·`aiter_lines`·`acontent`·`atext`、`CurlMime` 与 `multipart=`、
+`content=`（bytes/str/文件/可迭代）、`Headers`/`Cookies` 的
+`clear`/`pop`/`popitem`/`setdefault` 与 curl 形态访问器、`WebSocket` 剩余属性、
+`ExtraFingerprints` 数据类与全部类型名、`CurlOpt`/`CurlInfo`/`CurlECode`/
+`CurlWsFlag`/`CurlSslVersion` 枚举名（`Curl`/`AsyncCurl` 明确抛
+`NotImplementedError`）、`AsyncSession.stream`；`stream=True` 改走真网络块。
+
+### 验证
+
+兼容层 24 项（含与真实 curl_cffi 的逐字段对拍）、原 Python 50 passed/2 skipped、
+`cargo test --workspace --release` 全绿（ABI 119）、clippy/fmt 干净、全部门禁与
+归档（`tests_cffi` 24 项 + smoke v6）通过。
+
+## 2026-12-06：native 层的三个真实缺陷 + 响应 cookie 解析收回到原生层
+
+目标：把 native 层封装得更完整，让上层语言绑定少写重复逻辑。逐条读
+`bindings/ffi/src/lib.rs` 的全部请求路径（`rci_request`/`rci_request_with`/
+`rci_request_with_options`/`rci_request_upload`/`rci_request_stream`/WebSocket/
+HTTP/3）并逐项行为探针，发现并修掉三个「不同入口语义不一致」的真实缺陷，
+并把「响应 Set-Cookie 解析」从九个绑定收回到原生层。
+
+### 三个真实缺陷（行为探针复现）
+
+- **句柄级 `auth`（`Session(auth=)`）在 `rci_request_with_options` 上被丢**：
+  旧的两条入口（`rci_request`/`rci_request_with`）会带上 Basic 头，但只要调用方
+  传任意逐请求选项（即走 options 路径），`Authorization` 就消失。探针：同一 handle
+  先 `rci_request_with`（带 `Basic dTpw`）、再 `rci_request_with_options`（`None`）。
+  修复：options 路径现在 `options.auth.or_else(handle_auth)`，逐请求仍覆盖句柄。
+  HTTP/3 路径的 `http3_headers` 也改为接收解析后的 auth。
+- **`rci_request_upload` 同样忽略句柄级 `auth`**：流式上传只读逐请求 `auth`。
+  修复同上。
+- **逐请求 `connect_timeout_ms` 在 `rci_request_with_options` 上被静默忽略**：
+  `rci_request_upload` 用 `tokio::time::timeout` 包住 `send()` 会生效，options 路径
+  却没实现，500 ms 的 bound 对黑洞地址仍等满系统 5 s。修复：options 路径同样用
+  `tokio::time::timeout` 包住 `send()`，连接建立后 body 仍走请求自身的 `timeout`。
+- **WebSocket 握手不继承句柄 auth**：`ws_connect` 在 curl_cffi 里继承
+  `Session(auth=)`；这里改成 `options.auth.or_else(handle_auth)`。
+- **`rci_http3_stream` 不继承句柄 auth**：它直接接管句柄、没有 options 入口，
+  原先也不带 `Session(auth=)`；现在在头部补上句柄的 Basic 凭据（逐请求
+  `headers_json` 里的 `authorization` 仍可覆盖）。
+
+### 响应 cookie 解析收回到原生层（响应新增 `cookies` 键）
+
+- 核心 crate 新增 `parse_set_cookie(uri, set_cookie) -> Option<StoredCookie>`（复用
+  既有的 RFC 6265 解析），`src/lib.rs` 导出。
+- FFI 的每个响应对象（`rci_request`/`rci_request_with_options`/`rci_request_poll`/
+  `rci_request_upload`/`rci_http3_get`，含 HTTP/3 的逐请求路径）新增
+  `cookies:[{name,value,domain,path,secure,http_only,host_only,expires}, ...]`，用库
+  自己的解析，`expires` 为 Unix 秒、`0` 为会话 cookie，`host_only` 表示无 Domain=。
+  这是**新增键**（append-only 允许），`abi-shapes.json` 已登记。
+- Python 绑定的 `ResponseCookies` 优先读原生 `cookies`（处理 Max-Age/Expires 的
+  正确 Unix 时间与默认 Path），不再自己按 `split(';')` 解析；回退到旧解析以兼容没有
+  该键的旧库。
+
+### ABI 7：流式请求也能带逐请求选项（`rci_request_stream_with_options`）
+
+- 上层重复实现的最大一处：`rci_request_stream` 只收 `headers_json`+`body`，不带
+  `params`/`json`/`form`/`timeout`/逐请求 TLS 等。于是 Python 的 `stream()` 在带任何
+  option 时**退化为 `rci_request_with_options` 整包缓冲**（注释自己写明了）。
+- 新增 `rci_request_stream_with_options(handle, method, url, options_json, head,
+  chunk, userdata)`：同样的 head/chunk 回调，但 `options_json` 用
+  `rci_request_with_options` 的全部键。`files`（multipart 编码在 `send` 前不可得）与
+  HTTP/3（走 `rci_http3_stream`）两种被明确拒绝，其余全支持。
+- ABI 6 → **7**：`rci_version()` 返回 7，48 个函数。`abi-lock.json`/时间线/守卫文件
+  由 `check_abi --add`+`--render-timeline` 重新生成。
+- Python 的 `Client.stream(**options)` 改走该入口，真实的网络块不再被整包缓冲。
+- 九套绑定同步声明到 48：Java（`gen_signatures --check`）、PHP 内联 cdef、Ruby
+  `DECLARATIONS`、Node 表、Go cgo extern、C# dlsym、Dart lookupFunction；C++ 用
+  `rci.h` 无独立表。
+
+### 验证
+
+- 回归测试 4 项（`tests/abi.rs`）：`handle_auth_reaches_the_options_path`（含逐请求
+  覆盖）、`handle_auth_reaches_a_streaming_upload`、`a_response_reports_the_parsed_set_cookies`、
+  `a_per_request_connect_timeout_bounds_the_options_path`（黑洞地址 + 500 ms bound，
+  断言 <4 s 返回）；`stream_with_options_carries_params_and_reports_the_same_chunks`、
+  `stream_with_options_refuses_multipart_and_http3`。
+- `cargo test -p rust-curl-impersonate-ffi --release`：ABI 127（+8）、shapes 13、
+  fixtures 20、http3 2 全绿；核心 crate lib 324 全绿（含新 `parse_set_cookie` 单测）。
+- clippy `-D warnings` 与 `rustfmt --check` 干净。
+- 门禁：`check_abi`（ABI 7 / 48）、`test_check_abi`、`render_api_reference`、
+  `gen_signatures --check`、`check_structure`、`check_regression_baseline`、
+  `check_escape_hatches`、`check_agent_entry`（镜像同步后）全过。
+- 九套绑定实测：Python 50 passed/2 skipped、curl_cffi 兼容层 24、PHP 42/42、
+  Ruby 52/52、C# 50/50、C++ 46/46、Go ok、Node 23/24(1 skip)、Java 22/22
+  （Dart 本机无工具链，仅同步了声明）。
+
+## 2026-12-07：上层封装的重复逻辑审计，ABI 8 收掉 cookie 头构造
+
+目标：逐个读父目录 `~/github/any-requests/` 下基于本 ABI 的三套封装
+（`any-requests-python`、`any-requests-java`、`any-requests-go`）与仓库内 9 套
+`bindings/ffi/*`，找哪些逻辑在语言层重复实现、可以下沉 native。完整对照见
+`goal-evidence/wrapper-downshift-audit-2026-12-07.md`。
+
+### 两个真实缺陷（行为探针复现后修复）
+
+- **句柄级 `retry_backoff` 被静默接受**：`{"retry_statuses":[503],"retry_backoff":"sometimes"}`
+  这类「没有 `retry` 的坏 backoff」会在建句柄时通过，只在同时给 `retry` 时才校验。
+  上层每个绑定都原样透传该键，因此是所有语言的共同缺陷。改为在建客户端前无条件
+  校验；`retry_statuses` 的 classifier 现在对传输错误也可重试（curl_cffi 的
+  `retry=` 语义覆盖状态码与失败两种）。
+- **重试预算让 `retry` 形同虚设**：`RetryPolicy::default()` 的 20% 预算被
+  `no_budget()` 关掉，`retry=2` 真的重试两次（与 curl_cffi 的一致）。
+
+### ABI 8：`rci_cookie_header`（收掉语言层的 cookie 头构造）
+
+curl_cffi 把每个 cookie 逐个塞进 libcurl 的 jar，libcurl 读回是 LIFO，所以
+`{"a":1,"b":2,"c":3}` 在线上是 `c=3; b=2; a=1`；本仓库的 jar 保持 RFC 6265 的
+oldest-first，`any-requests-python` 于是自己实现了 `encode_cookie_header`（含反转、
+scope 过滤与逐请求覆盖）。新函数把这件事收回 native：jar 过滤 + 逐请求 cookie
+覆盖 + LIFO 顺序 + HTTP/2/3 的 split，返回 `{"headers":[...]}`。`split_cookies`
+为真且协议是 2/3 时分裂，HTTP/1.1 恒为一条。9 套绑定同步到 49 个函数：
+Python（ctypes 表 + `Client.cookie_header`）、Java（JNA 声明）、Go（cgo extern +
+`cCookieHeader`）、Node（表 + `Client.cookieHeader`）、PHP（cdef）、Ruby
+（DECLARATIONS + `Client#cookie_header`）、C#（dlsym）、Dart（lookupFunction）、
+C++（读 `rci.h`）。`abi-lock.json`/`abi-shapes.json`/时间线/守卫/`native-api.md`
+重新生成，README 与 `docs/embedding.md` 的函数数改成 49。
+
+### 顺带收紧的两个请求入口
+
+- **多 body 源互斥**：`rci_request_with_options` 同时给 `json`/`form`/`files`/`body`
+  过去静默按优先级选一个；现在返回
+  `more than one body source set (...)`，每个语言不必再各写一遍冲突检测。
+- **`files` 的 multipart 确认由 native 生成**：探针验证 WebKit 边界、文件 part 的
+  `Content-Type`/文件名、`upload_size` 都正确，语言层应直接传 `files` 而不是
+  自己拼 multipart。
+
+### 观察（未改代码）
+
+- 语言层的 `params` dict 值 JSON 序列化、`base_url` 的 `urljoin` 细节、`retry`
+  的「状态码也重试」判断，与 native 的 `append_query`/`resolve_request_url`/
+  句柄 `retry*` 语义不同；若语言层改成直接发 `params`/`base_url` 会改变现有
+  curl_cffi 对齐行为，故只记录在审计文档。
+- `any-requests-go` 的 vendor `.so` 还是 v6；`RciLibrary` 声明 ABI 2；本仓库
+  `rci.h` 已到 8。ABI append-only，旧库缺的新函数在 Go 流式路径上仍是
+  「语言层拼 query/header」的退让，升级 vendor 后可用 `rci_request_stream_with_options`。
+
+### 验证
+
+- `cargo test -p rust-curl-impersonate --release`：325 lib 全绿；FFI 20 lib +
+  **131 abi**（+4 新用例）+ 2 http3 + 13 shapes。
+- `cargo clippy --workspace --all-targets --release -D warnings`、`rustfmt --check`
+  干净；`check_abi`（ABI 8 / 49）、`gen_signatures`、`check_structure`、
+  `render_api_reference`、`check_agent_entry`、`sync_agent_mirror --check` 全过。
+- 九套绑定实测：Python 50 passed/2 skipped + 兼容层 24、PHP 42/42、Ruby 52/52、
+  C# 50/50、C++ 46/46、Go ok、Node 23/24(1 skip)、Java 22/22；Dart 本机无工具链，
+  仅同步声明。Python smoke 输出 `all C ABI v8 checks passed`。
+
+## 2026-12-08 — curl_cffi 参数翻译下沉到 ABI（Rust native 层）
+
+### 改的
+
+审计发现「各语言绑定重复」的最大一块不是指纹逻辑，而是**把 curl_cffi 的参数拼写
+换成本项目的 `options_json` 键**：`timeout=` 秒 → `timeout_ms`、`verify=False` →
+`insecure`、`cert=` 路径 → base64 PEM、`extra_fp=` 数据类 → 逐旋钮、
+`allow_redirects` 的 `CurlFollow` 数字 → 名字、dict 形态的
+`headers`/`params`/`form`/`cookies`、`files=` 的 `{"name": (file_name, bytes)}`、
+`http_version` 的 `CURL_HTTP_VERSION_*` 数字、`trust_env=False`、`RetryStrategy`
+对象。这些都在语言侧各写一遍。现在由 ABI 在 `bindings/ffi/src/lib.rs` 一处翻译：
+
+- 句柄与逐请求的 `options_json` 都接受顶层 curl_cffi 拼写（不必包 `curl_cffi`）：
+  `timeout`、`cert`、`verify`、`allow_redirects`/`follow`、`extra_fp`、`base_url`、
+  `proxy`/`proxies`/`proxy_auth`；句柄上再加 `trust_env`、`retry`（对象或整数）。
+- `headers`/`params`/`form`/`cookies` 接受 JSON 对象；`files` 接受 curl_cffi 的
+  `{"name": ...}` 映射与 `(file_name, mime, bytes)` 三元组。
+- `http_version` 接受 curl 数字；`"v3"` 无 QUIC 对端时回退到 HTTP/2 或 1.1
+  （curl 的 `CURL_HTTP_VERSION_V3` 语义），`"v3only"` 不回退；逐请求 `base_url` 解析相对 URL。
+- 归一化在反序列化成严格结构体**之前**做（`normalize_handle_level` /
+  `normalize_request_level` + 一个 `fold_request_aliases`），所以未知键仍报错。
+
+ABI 版本保持 **10**（append-only 门禁不允许为兼容新增抬版本；这些是选项键的
+宽松解析，老调用方行为不变）。`rci.h` 顶部注释、`docs/native-api.md`（重新生成）、
+`docs/embedding.md`、`docs/wrapper-guide.md`（新增 §2.1 说明下沉）同步更新。
+
+### 验证
+
+- `cargo test -p rust-curl-impersonate-ffi`：24 lib + **134 abi**（新增
+  `curl_cffi_spellings_are_normalized_by_the_abi`）+ 2 http3 + 13 shapes 全绿；
+  `cargo test -p rust-curl-impersonate --lib` 325 全绿。
+- 门禁：`check_abi`（ABI 10 / 50）、`gen_signatures --check`、`render_api_reference`、
+  `check_structure`、`check_agent_entry`、`sync_agent_mirror` 全过；`clippy -D warnings`
+  与 `rustfmt --check` 干净。
+- 九套绑定复测（新 `.so`）：Python 52 passed/2 skipped + 兼容层 24、Go ok、
+  Node 25 passed/1 skip、PHP 45/45、Ruby 55/55、C++ 47/47、C# 53/53、Java 23/23。
+- 实测 Node 把 `{headers:{dict}, params:{dict}, timeout:5, allow_redirects:4}`
+  原样转发，由 ABI 译成 `?q=two+words` 与 `x-dict: yes`，绑定零翻译代码。
+
+## 2026-12-08（第二轮）— 后台任务的等待下沉为 `rci_request_wait`
+
+### 改的
+
+审计量化了各语言绑定里仍重复的块，最大的一处是 **`Job.wait` 的轮询**：8 个绑定
+里 7 个各写一遍「poll → sleep(1ms) → 30s 截止」同构循环（Python/Node/Ruby/PHP/
+C#/Dart/Java），语义完全相同、都在语言侧。
+
+新增 ABI 函数 `rci_request_wait(job, timeout_ms)`：在库内用 **条件变量**阻塞
+（`wait_timeout_while` + worker 完成时 `notify_all`，避免 check/wait 之间的丢通知竞态），
+超时返回 NULL（之后 `rci_request_poll` 仍可查），完成返回与 poll 相同 JSON，
+NULL job 返回错误对象。`JobState` 增加 `ready: (Mutex<()>, Condvar)`。
+
+各绑定改用之，删除各自的轮询/睡眠/定时器：
+- Python `Job.wait` 与 `AsyncClient.request`（后者把阻塞 wait 放进 executor，
+  不再有 1ms 轮询）；Node 删掉 `sleepMs`；Ruby 新增 `job_wait`；PHP/C#/Dart/Java
+  的 `wait`/`Wait`/`waitFor` 改为一次阻塞调用；Go 新增 `Job.Wait(timeoutMS)` 且
+  测试改用之。Dart 本机无工具链，仅同步声明与类型（`Uint64`）。
+
+### 版本
+
+ABI 仍为 **10**：append-only 门禁允许「加函数」而不抬版本（`@since ABI 10`），
+只有签名变更才需要抬。`--add` 冻结了 `rci_request_wait`（51 个函数）、重生成
+`abi_guard_generated.rs` 与 `docs/abi-timeline.md`；`rci.h` 顶部注释、
+`docs/native-api.md`（重渲染）、`docs/embedding.md`、`docs/wrapper-guide.md`、
+各 README 的「50 个函数」改为 51，并补了函数表一行。
+
+### 门禁修复（顺带）
+
+`uint64_t` 此前不在类型映射里：`tools/check_abi.py` 的 `rust_type` 加 `u64`、
+`tools/gen_signatures.py` 的 `JAVA_SCALARS` 加 `long`、Python 绑定的 `_CTYPES` 加
+`ctypes.c_uint64`——否则新函数的 guard/Java 声明/Python ctypes 都生成不出来。
+
+### 验证
+
+- `cargo test -p rust-curl-impersonate-ffi`：24 lib + **135 abi**（新增
+  `waiting_blocks_until_the_job_finishes_and_times_out_cleanly`，覆盖正常完成、
+  完成后再 wait、黑hole 目标 50ms 超时返 NULL 且 job 仍在跑）+ 2 http3 + 13 shapes 全绿。
+- 门禁：`check_abi`（ABI 10 / 51）、`gen_signatures --check`、`render_api_reference`、
+  `check_structure`、`check_agent_entry`、`test_check_abi`、clippy `-D warnings`、
+  rustfmt 全过。
+- 八套可跑绑定实测新 `.so`：Python 52+24、smoke v10、Go、Node 25、PHP 45、
+  Ruby 55、C# 53、C++ 47、Java 23 全绿；Dart 无工具链（仅声明）。
+
+## 2026-12-08（第三轮）— 响应 Cookie 解析与 extra_fp 归一化下沉
+
+### 改的
+
+1. **响应 Cookie 解析下沉**：`python/curl_cffi/requests/session.py` 的
+   `Response` 原来自写 `Set-Cookie` 切分（只取 name/value，丢 domain/path/属性），
+   而 ABI 的响应已经带 `cookies` 数组（Rust 用 RFC 6265 解析，含 domain/path/
+   secure/http_only/expires）。改为直接用 `reply["cookies"]`，删除
+   `_response_cookies`；`Cookies.__init__` 增加对 ABI 行对象（dict）的支持。
+   实测副作用是**改进**：响应 jar 现在带上 `domain`/`path`（原来是空）。
+   （`rci_bindings.py` 的 `Response`/`StreamResponse` 早已用 parsed cookies；
+   `StreamResponse` 无 `cookies` 字段，仍从头部解析，属正当，不动。）
+
+2. **`extra_fp` 归一化真正下沉**：Python 绑定与兼容层此前各自把 curl_cffi 的
+   `ExtraFingerprints` 字段名逐个映射成本项目旋钮（`_translate_extra_fp`，
+   两处约 65 行）。ABI（第二轮）已能翻译这些名字，绑定只需把数据类转成 dict。
+   删除两份 `_translate_extra_fp`，以及兼容层里 ABI 同样能处理的
+   `_normalize_http_version` / `_normalize_allow_redirects`（`CurlFollow` 数字
+   由 ABI 用同一张表映射）。
+
+3. **修 ABI 的 `extra_fp` 空值语义**：数据类默认值（`tls_delegated_credential: ""`、
+   `tls_record_size_limit: 0`、`tls_signature_algorithms: null`）是「未设」，
+   而非值。ABI 展开时曾把它们原样写进 `delegated_credentials: ""` /
+   `record_size_limit: 0`，导致 BoringSSL 报 `INVALID_SIGNATURE_ALGORITHM`
+   （实测复现并修复）。`extra_fp_request_options` 现跳过 null/空串/零，
+   与 curl_cffi 自己的 `set_extra_fp`（`if fp.x:` 过滤 falsy）一致。
+
+### 验证
+
+- 新增 Rust 单测断言数据类默认值被丢弃（`delegated_credentials == None` 等）。
+- `cargo test -p rust-curl-impersonate-ffi` 24 lib + 135 abi + 2 http3 + 13 shapes 全绿。
+- 门禁：`check_abi`（ABI 10 / 51）、`gen_signatures`、`render_api_reference`、
+   `check_structure`、`check_agent_entry`、clippy `-D warnings`、rustfmt 全过。
+- 八套绑定实测新 `.so`：Python 52+24、smoke v10、Go、Node 25、PHP 45、Ruby 55、
+   C# 53、C++ 47、Java 23 全绿；Dart 无工具链（仅声明）。
+
+## 2026-12-08（第四轮）— Python 绑定的 curl_cffi 参数翻译整体下沉
+
+### 改的
+
+前三轮把 ABI 的翻译能力补齐后，`bindings/ffi/python/rci_bindings.py` 的
+`_translate_curl_cffi_options` 仍把 `timeout`→`timeout_ms`、`verify`→`insecure`/
+`ca_pem`、`cert` 路径→base64、`http_version` 常量→字符串、`form_boundary` 布尔→
+style 等逐个手写。这些 ABI 在顶层键与 `curl_cffi` 对象里都能做（`fold_request_aliases`
+就是同一张表）。实测确认 ABI 甚至能自己读 `cert` 路径、包装了就不能再拆——于是
+把该函数从 105 行裁到只处理 JSON 边界扛不住的三类 Python 类型：
+
+* `data=`：带 `bytes` 的那档走 hex（mapping/pair-list/str 已能原样交给 ABI）；
+* `files=`：dict 形态里含 Python `bytes` payload 的转 base64 三元组；
+* `extra_fp=`：`ExtraFingerprints` 数据类 → dict（ABI 展开字段名）；
+* `quote`：`""` 之外的取值原样透传。
+其余（`timeout`/`verify`/`cert`/`http_version`/`form_boundary`/`allow_redirects`）
+原样透传，ABI 翻译。删除 `_translate_http_version`、`_CURL_HTTP_VERSION_NAMES`、
+`_read_pem`、`_base64_text` 四个随之失去调用方的 helper。
+
+`rci_bindings.py` 2725→2608 行；`curl_cffi/requests/session.py` 上一轮已删
+`_translate_extra_fp`/`_normalize_*`。
+
+### 顺带修的语义 bug
+
+ABI 的 `curl_cffi_http_version` 把 curl 常量 4（`CURL_HTTP_VERSION_V2TLS`）错当成
+`"2.0"`，正确是 `"2tls"`（https 用 2、http 用 1.1）；30/31（V3/V3ONLY）此前落空。
+原先 Python 绑定自己翻译时是对的，切换成 ABI 翻译才暴露。现按 curl 常量逐一对齐：
+1→`1.0` 2→`1.1` 3→`2.0` 4→`2tls` 5→`2_prior_knowledge` 30→`3` 31→`3only`；
+字符串 `v2tls`→`2tls` 等。实测 V2TLS 对 http 正确报「2tls only applies to https」，
+`v3`/30/31 在 http 上走回退、V2TLS 不回退。
+
+### 验证
+
+- `cargo test -p rust-curl-impersonate-ffi` 24 lib + 135 abi + 2 http3 + 13 shapes 全绿；
+  `curl_cffi object translates` 单测补充了 V2TLS/V3/V3ONLY 的断言。
+- 门禁：`check_abi`(ABI 10/51)、`gen_signatures`、`render_api_reference`、
+  `check_structure`、`check_agent_entry`、clippy `-D warnings`、rustfmt 全过。
+- 八套绑定实测新 `.so`：Python 52+24、smoke v10、Go、Node 25、PHP 45、Ruby 55、
+  C# 53、C++ 47、Java 23 全绿；Dart 无工具链（仅声明）。端到端复验 raw kwargs
+  （timeout / timeout 对 / verify=False / http_version 名与数字 / data dict/bytes /
+  files bytes）均通过。
+
+## 2026-12-08（第四轮续）— RetryStrategy 展开与 _json_path 去重
+
+第四轮后再扫一遍可下沉项，又收掉两处：
+
+1. **`RetryStrategy` 展开下沉**：Python 绑定原把 `count`/`delay`/`jitter`/`backoff`
+   逐字段算成 ABI 的 `retry`/`retry_delay_ms`/`retry_jitter_ms`/`retry_backoff`。
+   ABI 已能接收 `{count, delay, jitter, backoff}` 对象并自行校验（坏 backoff 名、
+   负 count 都在 ABI 报错，实测确认）。绑定现只把数据类转 dict（保留 curl_cffi
+   的 `ValueError` 异常类，属对外策略而非翻译），其余交给 ABI。
+
+2. **`_json_path` 去重**：兼容层 `session.py` 与绑定 `rci_bindings.py` 各有一份
+   JSONPath 子集解析器（实现还不同：一个正则、一个手写）。兼容层本就 `import
+   rci_bindings`，改为委派 `_rci._json_path`，删掉自己那份。实测 `$.path`、`a.b-c`、
+   `arr[1]`、`k[0].v` 均正确。
+
+### 验证
+
+- 八套绑定实测新 `.so`：Python 52+24、smoke v10、Go、Node 25、PHP 45、Ruby 55、
+  C# 53、C++ 47、Java 23 全绿；Dart 无工具链。
+- 门禁 `check_abi`/`gen_signatures`/`render_api_reference`/`check_structure` 全过。
+
+### 剩下的不可下沉项（复核）
+
+- `Response.version`（`"HTTP/2.0"`）→ curl 数字的映射：语言级展示字段，两文件取值
+  还不一致（10/11/20 vs 1/2/3），改会破坏下游、与 ABI 逻辑无关。
+- `headers.json` 解析、`Headers` 多值容器、`charset_encoding` 扫 Content-Type：
+  都是语言对象/策略层语义，非语言无关逻辑。
+
+## 2026-12-08（第五轮）— `_options_json` 的 headers/params 归一化下沉
+
+### 改的
+
+`rci_bindings.py` 的 `_options_json` 见 `headers` 就调 `_header_pairs` 摊成 pair 列表、
+见 `params`/`form`/`cookies` 就调 `_pair_list` 摊成 pair。ABI（第一轮）的选项路径已
+接受三者各自的 dict 形态（实测：`headers: {"x":"1","User-Agent":null}` 删头正确、
+`params`/`form`/`cookies` dict 正常），以及 `"Name: value"` 行列表。故 `_options_json`
+改为对 `headers`/`params`/`form`/`cookies` 原样透传，删掉这处归一化。
+
+`rci_request_with`（无选项的头路径）仍是严格 `[[name, value], ...]`：它的签名里没有
+「删除头」标记，改成读对象/行会把 `null` 误当字面串 "null"（实测），所以保留严格
+pair 列表与绑定的 `_header_pairs` 供该路径用——这是签名约束使然，非可下沉项。
+
+### 验证
+
+- 八套绑定实测新 `.so`：Python 52+24、Go、Node 25、PHP 45、Ruby 55、C# 53、
+  C++ 47、Java 23 全绿；Dart 无工具链。
+- 门禁 `check_abi`(51)/`gen_signatures`/`render_api_reference`/`check_structure`/
+  `check_agent_entry`、clippy `-D warnings`、rustfmt 全过。
+
+## 2026-12-08（第五轮续）— 句柄级 timeout 对下沉到 ABI
+
+兼容层 `_init` 原把 `timeout=(connect, read)` 拆成 `connect_timeout_ms`/`timeout_ms`、
+把 `trust_env` 翻成 `no_system_proxy`。ABI 句柄级本已折叠 `trust_env`，但 `timeout`
+对只取 total、丢了 connect。补上 ABI 的句柄级 `timeout` 对处理（pair 的 connect →
+`connect_timeout_ms`），兼容层 `_init` 改为原样透传 `timeout`/`trust_env`。
+
+- 实测 `Client("chrome150", timeout=(2,5), trust_env=False)` 现记录
+  `{connect_timeout_ms:2000, timeout_ms:5000, no_system_proxy:true}`。
+- 新增 Rust 单测断言句柄 timeout 对（`[2,5]`→connect 2000/total 5000；单值→仅 total）。
+- 八套绑定与全部门禁复测全绿。
+
+## 2026-12-08（第七轮）— FFI 内部重复：重定向计划与 curl_infos 校验收拢
+
+换方向查 Rust FFI 层自身的重复：`rci_request_with_options` /
+`rci_request_upload` / `rci_request_stream_with_options` 三个入口各自复制了同一段
+「解析 `allow_redirects` 成 (follow, limit, block_private, first_only)」的 ~40 行
+match（含 safe/all/obeycode/firstonly 各分支与回退到句柄策略），以及 ~3 行
+`curl_infos` 校验。三处逻辑逐字相同。
+
+提取：
+- `struct RedirectPlan { follow, limit, block_private, first_only }` +
+  `resolve_redirect_plan(options, snapshot, safe_method, handle_limit, handle)`
+  —— 一处承载重定向前缀优先级与 mode 名字，未知 mode 报同一错误；
+- `validate_curl_infos(options)` —— 一处拒绝不支持的 `CURLINFO` 码。
+
+三处改为 `let plan = resolve_redirect_plan(...)?;` + 解构，行为逐字节不变
+（`tests/abi.rs` 的 135 个用例含 `the_per_request_redirect_switch_and_safe_mode`、
+`first_only_uses_the_caller_method_on_the_first_request_only` 等全绿）。
+
+### 验证
+
+- `cargo test -p rust-curl-impersonate-ffi` 24 lib + 135 abi + 2 http3 + 13 shapes 全绿。
+- 门禁 `check_abi`(51)/`gen_signatures`/`render_api_reference`/`check_structure`/
+  `check_agent_entry`、clippy `-D warnings`、rustfmt 全过。
+- 八套绑定实测新 `.so`：Python 52+24、smoke v10、Go、Node 25、PHP 45、Ruby 55、
+  C# 53、C++ 47、Java 23 全绿；Dart 无工具链。
+
+## 2026-12-08（第八轮）— curl_options 重复 helper 合并
+
+用块级重复检测扫 `lib.rs`，另找到几处逐字重复并收拢：
+
+- `push_option_header` 与 `push_request_header` 两个函数体完全相同（只差名字），
+  合并为一个 `push_option_header`，`RequestOptions` 的四处调用改用它。
+- `CURLOPT 84`（HTTP 版本）的 match 在两份 `apply_curl_options` 里逐字重复，
+  抽成 `curl_option_http1_only(value, code) -> Result<bool>`（1/2→true，3/4→false，
+  其余报错）。实测 `curl_options={"84":2}` 仍正确置 `http1_only`。
+
+评估后**未**合并的：两份 `apply_curl_options` 的其余共享臂（13/155/68/10004/
+10005/10006/10016/10018/10022/10023/10025/10062/10083/10087/10102/10175/10176/
+10211/10279/32/41/52/68）。它们逐字相同，但差异臂触及安全敏感字段
+（handle 的 `insecure` vs request 的 `verify`、`10022` 在 handle 是 cookie 集合、
+在 request 是 Cookie 头，`64|81` 语义不同），参数化合并需引入 trait/枚举，
+改了 `curl_options` 全量 passthrough 的路径，风险高于所省约 20 行；保留两份、
+抽出真正零风险的两处（push helper、84 分支）即可。
+
+### 验证
+
+- `cargo test -p rust-curl-impersonate-ffi` 24 lib + 135 abi + 2 http3 + 13 shapes 全绿。
+- 门禁 `check_abi`(51)/`gen_signatures`/`render_api_reference`/`check_structure`/
+  `check_agent_entry`、clippy `-D warnings`、rustfmt 全过。
+- 八套绑定实测新 `.so`：Python 52+24、smoke v10、Go、Node 25、PHP 45、Ruby 55、
+  C# 53、C++ 47、Java 23 全绿；Dart 无工具链。
+
+## 2026-12-08（第九轮）— 响应元数据提取下沉为 `exchange_meta`
+
+块级重复检测发现三个请求入口（`rci_request_with_options` /
+`rci_request_upload` / `rci_request_stream_with_options`）在 `send()` 之后各自
+重复「读 status/version/final_url/headers/remote/local/header_size/sent/bytes」
+的 9 行 + 解构 5 行。提取为 `async fn exchange_meta(response) -> ExchangeMeta`
+（一个带命名字段的 struct，避免 9 元组触发 clippy `type_complexity`）；三处改为
+`let meta = exchange_meta(response).await?;` + `let ExchangeMeta { .. } = meta;`，
+各自的尾巴（`max_filesize`/`max_recv_speed` 限速）保留在入口内。
+
+`rci_request_stream*` 的流式路径不用 `bytes()`（走 `bytes_stream()`），不适用，保留
+它自己的 4 行头提取（`version_name` 直接返回 str，形状也不同）。
+
+### 验证
+
+- `cargo test -p rust-curl-impersonate-ffi` 24 lib + 135 abi + 2 http3 + 13 shapes 全绿。
+- 门禁 `check_abi`(51)/`gen_signatures`/`render_api_reference`/`check_structure`/
+  `check_agent_entry`、clippy `-D warnings`、rustfmt 全过。
+- 八套绑定实测新 `.so`：Python 52+24、smoke v10、Go、Node 25、PHP 45、Ruby 55、
+  C# 53、C++ 47、Java 23 全绿；Dart 无工具链。
+
+## 2026-08-08（第九轮续）— 流式头回调 CString 构造下沉为 `call_head_callback`
+
+两个流式入口（`rci_request_stream` 与 `rci_request_stream_with_options`）各自重复
+10 行「把 status/version/url/headers 包成三个 CString 再调 `head`」的代码。提取为
+`call_head_callback(head, userdata, status, version, url, headers)`，两处改为一调用。
+
+### 验证
+
+- `cargo test -p rust-curl-impersonate-ffi` 全绿；clippy `-D warnings`、rustfmt 干净。
+- 门禁 `check_abi`(51)/`gen_signatures`/`render_api_reference`/`check_structure`/
+  `check_agent_entry` 全过。
+- 八套绑定实测新 `.so` 全绿（含 Python stream/head 用例 11 通过）。Dart 无工具链。
+
+## 2026-12-09（第十轮）— base_url 改为 RFC 3986，流式响应补上解析好的 cookies
+
+方向仍是「还能下沉什么到 Rust native」。查下来真正在语言层各写一遍、且 native 本身
+就填不平的两处：
+
+1. **`base_url` 的解析规则**。native 原来的 `join_base_url` 是字符串拼接：`base?token=1`
+   + `x` 得到 `base?token=1/x`；`base` + `/x` 不替换整段 path；`..`/`.` 不归一化。
+   `any-requests-python` 因此保留自己的 `urljoin`，并把 `base_url` 剥掉尾部斜杠再交给
+   native——而剥斜杠本身是有损的（`/api/` + `x` 被错解成 `/x` 而非 `/api/x`）。
+   把 `join_base_url` 改成 `url::Url::parse(base).join(url)`（RFC 3986 §5.3），与
+   Python `urljoin` 逐例一致，也与真实 curl_cffi 0.15.0 实测的 `Session(base_url=)`
+   行为一致（`/api?token=1`+`x`→`/x`、`/api/`+`x`→`/api/x`、`/api`+`/x`→`/x`、
+   `/api`+`../a/b`→`/a/b`、`/api/`+`./x?y=1`→`/api/x?y=1` 全部对上）。新增
+   `a_base_url_resolves_like_rfc3986_urljoin` 覆盖这 6 个用例。
+
+2. **流式响应的 `Set-Cookie` 解析**。普通响应早就有 native 解析好的 `cookies`
+   数组（RFC 6265，带 domain/path/secure/http_only/expires），但
+   `rci_request_stream` / `rci_request_stream_with_options` 完成时只返回 `{}`。
+   Python 兼容层的 `StreamResponse.cookies` 因此自己重新切 `Set-Cookie` 头（丢
+   domain/path 等属性）。两个流式入口完成时改为返回 `{"cookies":[...]}`（与
+   `rci_request_with_options` 同形），`rci_bindings.py` 的 `StreamResponse` 透传它，
+   兼容层 `stream=True` 的 reply 也带上这组行，`ResponseCookies` 直接用解析结果。
+
+ABI 仍为 **10**（append-only：只新增响应键 `cookies`，不改函数签名；`abi-shapes.json`
+的 `rci_request_stream` / `rci_request_stream_with_options` 两条各加一个 `cookies`
+键，`rci.h` 注释同步）。`docs/native-api.md`、`website/public/rci.h` 与技能镜像重生成。
+
+### 验证
+
+- `cargo test -p rust-curl-impersonate --lib` 325 全绿；
+  `cargo test -p rust-curl-impersonate-ffi --release` 24 lib + **136 abi**（新增 RFC 3986
+  用例与强化后的流式 cookies 断言）+ 2 http3 + 13 shapes 全绿。
+- 真实 curl_cffi 0.15.0 对照：`base_url` 解析逐例一致；`rci_cookie_header`/`cookies=`
+  的线上顺序分析过（libcurl 的 jar 顺序依赖内部状态，非统一 LIFO，故不动）。
+- 门禁 `check_abi`(51)/`gen_signatures`/`render_api_reference`/`check_structure`/
+  `check_agent_entry`/`sync_agent_mirror --check`、clippy `-D warnings`、rustfmt 全过。
+- 绑定实测新 `.so`：Python 75（含兼容层）passed/3 skipped、smoke v10；Go ok；
+  Node 25/1 skip；PHP 45；Ruby 55；C# 53；C++ 47；Java 23/1 skip；Dart 无工具链。
+  Python 绑定 `stream()` 与兼容层 `stream=True` 的 `cookies` 都拿到 native 解析的
+  `{'sid': 'abc'}`，属性（path/domain）齐全。
+
+## 2026-12-09（第十一轮）— 请求前导 `parse_request_call` 收拢；cookie 排序明确不下沉
+
+继续「还能下沉什么」的审计，本轮结论两分：
+
+1. **`rci_request_upload` / `rci_request_stream_with_options` /
+   `rci_request_with_options` 的 4 行前导逐字重复**：解析 method、解析
+   `options_json`、`resolve_request_url_with`、`ensure_http_scheme`。抽成
+   `parse_request_call(handle, method, url, options_json) -> (Method,
+   RequestOptions, String)`；三处改为一行调用，各自的 body-source 规则、
+   `validate_curl_infos`、派生客户端、cookie/redirect 计划仍留在入口里。
+   其余 request 路径（`request_core`、plain `rci_request_stream`、websocket）
+   用的是 `resolve_request_url`（句柄级 base_url）且 scheme 校验不同（
+   `ensure_websocket_scheme`），顺序也不同，不是同一块，未合并。
+
+2. **`Cookie` 头排序不下沉（明确判定）**。语言层（`requests_core._encode`
+   的 `encode_cookie_header`）手写 LIFO 拼装，根因是 native 传输路径的 jar
+   顺序按 RFC 6265（path 长度降序、同 path 先来先出），与 libcurl 的线上
+   顺序不同。我用真实 curl_cffi 0.15.0 做了 13 组探针（同 path 多 cookie、
+   多 path 层级、请求级 cookie 与 jar 混合、secure cookie over http）：
+   libcurl 的顺序是「被接受的 cookie 按加入顺序进链表，输出时从链表尾部
+   （新加入的）往头部（旧的）遍历」，且手动 `COOKIELIST` 注入的 secure
+   cookie 在 http 下照样被发出——这套语义绑在 libcurl 版本的内部链表行为
+   上，用一条近似规则复刻会与某些宿主的 curl_cffi 产生线上字节差异。
+   语言层那份 `encode_cookie_header` 是**合法的 curl_cffi 兼容垫片**（它按
+   `reversed(items)` 复刻 libcurl 的 LIFO），不是可下沉的重复，保留。
+
+### 验证
+
+- `cargo test -p rust-curl-impersonate-ffi --release` 24 lib + 136 abi + 2 http3
+  + 13 shapes 全绿；clippy `-D warnings`、rustfmt 干净。
+- 门禁 `check_abi`(51)/`gen_signatures`/`render_api_reference`/`check_structure`/
+  `check_agent_entry`/`sync_agent_mirror --check` 全过（本轮未改 ABI，只把三处
+  前导改为一调用，行为逐字节不变）。

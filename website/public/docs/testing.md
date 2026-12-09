@@ -128,5 +128,5 @@ UDP ASSOCIATE 中继）由 `src/quic/testserver.rs` 的进程内服务端驱动�
 | 豁免不膨胀 | `python3 -I tools/check_escape_hatches.py` | 上面几处"允许的例外"清单计数变化必须显式 `--update`，防止门禁靠加 skip 偷偷失效 |
 | 门禁自测 | `python3 -I tools/test_check_extensions.py` | 用改坏的数据验证每个新门禁确实会失败（静默通过的门禁比没有更糟） |
 
-`tests/extensions.rs` 用 `tokio` 多线程运行时串行建连接，242 条记录在普通
+`tests/extensions.rs` 用 `tokio` 多线程运行时串行建连接，243 条记录在普通
 CI runner 上约几秒；它不联网（peer 只 accept 后读一帧就关），所以离线可跑。

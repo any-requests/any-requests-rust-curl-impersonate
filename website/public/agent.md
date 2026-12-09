@@ -1,17 +1,17 @@
-# rust-curl-impersonate — for AI agents
+# any-requests-rust-curl-impersonate — for AI agents
 
-You are reading this because you need to **use or integrate** `rust-curl-impersonate`:
+You are reading this because you need to **use or integrate** `any-requests-rust-curl-impersonate`:
 browser TLS / HTTP/2 / HTTP/3 fingerprints in Rust, reachable from every other
 language through one C ABI.
 
 This file is the entry point. It is served at
 
 ```
-https://crawler-requests.github.io/rust-curl-impersonate/agent.md
+https://any-requests.github.io/any-requests-rust-curl-impersonate/agent.md
 ```
 
 with the same links as an OpenAPI document at
-`https://crawler-requests.github.io/rust-curl-impersonate/agent.openapi.yaml`
+`https://any-requests.github.io/any-requests-rust-curl-impersonate/agent.openapi.yaml`
 if you prefer machine-readable. Every URL here resolves without a login. Read it
 top to bottom; do not guess an API, a signature, or an ownership rule — every
 fact you need is behind one of the links below.
@@ -21,12 +21,14 @@ fact you need is behind one of the links below.
 ## What the project is, in three lines
 
 - A Rust crate that reproduces real clients' wire behaviour: 48 curl-impersonate
-  presets plus 242 captured fingerprints (339 selectable names), with TLS cipher
+  presets plus 312 captured fingerprints (360 selectable names), with TLS cipher
   order, extension order, GREASE, ALPS, HTTP/2 SETTINGS and HTTP/3 transport
   parameters taken from actual captures.
 - Every other language reaches it through **one C ABI**: `rci.h` plus a shared
   library (`.so` / `.dylib` / `.dll`) or a static one (`.a` / `.lib`).
-  **ABI version 2, 17 exported functions, all synchronous.**
+  **ABI version 5, 39 exported functions.** One of them — `rci_request_start` /
+  `rci_request_poll` / `rci_request_job_free` — runs a request off the calling
+  thread; `rci_request_upload` streams the body from a callback. The rest block.
 - `char *` results are owned by the library (`rci_string_free`); a handle is owned
   by the caller (`rci_client_free`); `rci_last_error()` is borrowed. Getting this
   backwards compiles and then crashes.
@@ -40,20 +42,20 @@ One URL is enough — this site publishes a plugin marketplace manifest, and
 the plugin archive it points at is a static file next to it:
 
 ```sh
-claude plugin marketplace add https://crawler-requests.github.io/rust-curl-impersonate/.claude-plugin/marketplace.json
-claude plugin install rust-curl-impersonate-native@rust-curl-impersonate
+claude plugin marketplace add https://any-requests.github.io/any-requests-rust-curl-impersonate/.claude-plugin/marketplace.json
+claude plugin install rust-curl-impersonate-native@any-requests-rust-curl-impersonate
 ```
 
 The same plugin is also on the skills repository, if you prefer a git source:
 
 ```sh
-claude plugin marketplace add crawler-requests/rust-curl-impersonate-skills
-claude plugin install rust-curl-impersonate-native@rust-curl-impersonate-skills
+claude plugin marketplace add any-requests/any-requests-rust-curl-impersonate-skills
+claude plugin install rust-curl-impersonate-native@any-requests-rust-curl-impersonate-skills
 ```
 
 The plugin ships the procedure, the C ABI contract, four scripts and two working
 bindings (ctypes and JNA). After it is installed, a request like *"use
-rust-curl-impersonate from Java"* triggers it. The plugin registry is read at
+any-requests-rust-curl-impersonate from Java"* triggers it. The plugin registry is read at
 session start, so the skill appears in the session after the install.
 
 No plugin support (another agent runtime, or git is unreachable)? The same
@@ -62,9 +64,9 @@ the contract directly:
 
 ```sh
 $ mkdir -p rci-skill
-$ curl -fsSL https://crawler-requests.github.io/rust-curl-impersonate/skills/rust-curl-impersonate-native/SKILL.md \
+$ curl -fsSL https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/SKILL.md \
     -o rci-skill/SKILL.md
-$ curl -fsSL https://crawler-requests.github.io/rust-curl-impersonate/skills/rust-curl-impersonate-native/references/api.md \
+$ curl -fsSL https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/references/api.md \
     -o rci-skill/api.md
 ```
 
@@ -79,28 +81,28 @@ network that blocks raw.githubusercontent.com or github.com still works.
 
 | What | URL |
 |---|---|
-| The marketplace manifest (for `plugin marketplace add`) | `https://crawler-requests.github.io/rust-curl-impersonate/.claude-plugin/marketplace.json` |
-| The plugin archive the manifest installs (static file) | `https://crawler-requests.github.io/rust-curl-impersonate/rust-curl-impersonate-native.zip` |
-| The plugin manifest | `https://crawler-requests.github.io/rust-curl-impersonate/skills/rust-curl-impersonate-native/.claude-plugin/plugin.json` |
-| The procedure (5 steps, decisions, hard rules) | `https://crawler-requests.github.io/rust-curl-impersonate/skills/rust-curl-impersonate-native/SKILL.md` |
-| The native API reference: every function, prototype, ownership, options, JSON keys | `https://crawler-requests.github.io/rust-curl-impersonate/docs/native-api.md` |
-| The C ABI contract: 27 functions, JSON shapes, ownership | `https://crawler-requests.github.io/rust-curl-impersonate/skills/rust-curl-impersonate-native/references/api.md` |
-| Symptom → cause | `https://crawler-requests.github.io/rust-curl-impersonate/skills/rust-curl-impersonate-native/references/troubleshooting.md` |
-| Per-language notes (python, java, go, node, php, csharp, swift, android, c, rust) | `https://crawler-requests.github.io/rust-curl-impersonate/skills/rust-curl-impersonate-native/references/languages/<language>.md` |
-| Authoritative C header | `https://crawler-requests.github.io/rust-curl-impersonate/rci.h` |
-| Full per-language walkthrough (C, C++, Python, Node, Go, Java, PHP, C#, Swift) | `https://crawler-requests.github.io/rust-curl-impersonate/docs/embedding.md` |
-| Building a wrapper library on top of this one | `https://crawler-requests.github.io/rust-curl-impersonate/docs/wrapper-guide.md` |
-| Rust API overview | `https://crawler-requests.github.io/rust-curl-impersonate/README.md` |
+| The marketplace manifest (for `plugin marketplace add`) | `https://any-requests.github.io/any-requests-rust-curl-impersonate/.claude-plugin/marketplace.json` |
+| The plugin archive the manifest installs (static file) | `https://any-requests.github.io/any-requests-rust-curl-impersonate/rust-curl-impersonate-native.zip` |
+| The plugin manifest | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/.claude-plugin/plugin.json` |
+| The procedure (5 steps, decisions, hard rules) | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/SKILL.md` |
+| The native API reference: every function, prototype, ownership, options, JSON keys | `https://any-requests.github.io/any-requests-rust-curl-impersonate/docs/native-api.md` |
+| The C ABI contract: 47 functions, JSON shapes, ownership | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/references/api.md` |
+| Symptom → cause | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/references/troubleshooting.md` |
+| Per-language notes (python, java, go, node, php, csharp, swift, android, c, rust) | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/references/languages/<language>.md` |
+| Authoritative C header | `https://any-requests.github.io/any-requests-rust-curl-impersonate/rci.h` |
+| Full per-language walkthrough (C, C++, Python, Node, Go, Java, PHP, C#, Swift) | `https://any-requests.github.io/any-requests-rust-curl-impersonate/docs/embedding.md` |
+| Building a wrapper library on top of this one | `https://any-requests.github.io/any-requests-rust-curl-impersonate/docs/wrapper-guide.md` |
+| Rust API overview | `https://any-requests.github.io/any-requests-rust-curl-impersonate/README.md` |
 
 Ready-made bindings, downloadable as single files:
 
 | What | URL |
 |---|---|
-| ctypes binding (reads `rci.h` at load, applies all 17 signatures) | `https://crawler-requests.github.io/rust-curl-impersonate/skills/rust-curl-impersonate-native/assets/python/rci_bindings.py` |
-| The binding's test suite | `https://crawler-requests.github.io/rust-curl-impersonate/skills/rust-curl-impersonate-native/assets/python/tests/test_rci_bindings.py` |
-| Offline test server | `https://crawler-requests.github.io/rust-curl-impersonate/skills/rust-curl-impersonate-native/assets/python/testserver.py` |
-| JNA binding, entry point (standalone Maven project) | `https://crawler-requests.github.io/rust-curl-impersonate/skills/rust-curl-impersonate-native/assets/java/README.md` |
-| JNA binding, declarations | `https://crawler-requests.github.io/rust-curl-impersonate/skills/rust-curl-impersonate-native/assets/java/src/main/java/io/github/crawlerrequests/impersonate/RciLibrary.java` |
+| ctypes binding (reads `rci.h` at load, applies every declared signature) | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/assets/python/rci_bindings.py` |
+| The binding's test suite | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/assets/python/tests/test_rci_bindings.py` |
+| Offline test server | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/assets/python/testserver.py` |
+| JNA binding, entry point (standalone Maven project) | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/assets/java/README.md` |
+| JNA binding, declarations | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/assets/java/src/main/java/io/github/crawlerrequests/impersonate/RciLibrary.java` |
 
 Nine bindings ship in every release archive — Python, Java, Go, Node, PHP,
 C++, Ruby, C#/.NET and Dart — each with its own tests. If you are writing the first wrapper for a
@@ -124,7 +126,7 @@ Prebuilt for 18 targets, each archive carrying `include/rci.h`, the shared and t
 static library, the Python binding, the Java project and `EMBEDDING.md`:
 
 ```
-https://github.com/crawler-requests/rust-curl-impersonate/releases
+https://github.com/any-requests/any-requests-rust-curl-impersonate/releases
 ```
 
 The skill's `fetch_library.py` resolves the newest release through the GitHub API,
@@ -132,7 +134,7 @@ picks the target from the host (musl vs glibc included), resumes the download,
 checks it against `SHA256SUMS`, and unpacks to `rci/`:
 
 ```sh
-$ curl -fsSLO https://crawler-requests.github.io/rust-curl-impersonate/skills/rust-curl-impersonate-native/scripts/fetch_library.py
+$ curl -fsSLO https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/scripts/fetch_library.py
 $ python3 fetch_library.py                    # this host, newest release
 $ python3 fetch_library.py --target aarch64-linux-android
 $ python3 fetch_library.py --target aarch64-apple-ios
@@ -145,7 +147,7 @@ Rust callers skip the ABI entirely:
 
 ```toml
 [dependencies]
-rust-curl-impersonate = { git = "https://github.com/crawler-requests/rust-curl-impersonate" }
+any-requests-rust-curl-impersonate = { git = "https://github.com/any-requests/any-requests-rust-curl-impersonate" }
 ```
 
 No registry patch is needed: the modified `wreq` / `quinn` sources live inside
@@ -156,9 +158,9 @@ that repository.
 A binding that compiles is not an integration. Offline first:
 
 ```sh
-$ curl -fsSLO https://crawler-requests.github.io/rust-curl-impersonate/skills/rust-curl-impersonate-native/scripts/verify_abi.py
+$ curl -fsSLO https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/scripts/verify_abi.py
 $ python3 rci/python/testserver.py 8765 &
-$ python3 verify_abi.py --lib rci/lib            # 15 checks: 17 exports, ABI >= 2, 48 presets, error paths
+$ python3 verify_abi.py --lib rci/lib            # 18 checks: 31 exports (ABI 5+), 48 presets, error paths
 $ python3 -m pytest rci/python/tests -q          # the shipped binding
 ```
 
@@ -195,7 +197,7 @@ machine. Fix that before writing any wrapper code.
 ## If you are writing an SDK on top of this
 
 Read
-[`docs/wrapper-guide.md`](https://crawler-requests.github.io/rust-curl-impersonate/docs/wrapper-guide.md)
+[`docs/wrapper-guide.md`](https://any-requests.github.io/any-requests-rust-curl-impersonate/docs/wrapper-guide.md)
 before choosing a design: it covers which path to take, what a wrapper has to
 add (handle lifetime, binary-safe bodies, one error model, ownership), where
 cross-request state lives, how to widen the ABI, and an acceptance checklist.

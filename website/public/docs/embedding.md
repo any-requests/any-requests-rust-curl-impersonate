@@ -1,4 +1,4 @@
-# 把 rust-curl-impersonate 内嵌进其它语言
+# 把 any-requests-rust-curl-impersonate 内嵌进其它语言
 
 本库的指纹逻辑只有 Rust 这一份实现。其它语言通过一份 **C ABI 共享库**
 （或静态库）使用它：一个 `.so` / `.dylib` / `.dll`，加一个 `rci.h`。
@@ -9,10 +9,10 @@
 
 本文档回答三件事：**底层到底暴露了哪些函数和签名**、**这些函数返回的 JSON
 长什么样**，以及**每种语言怎么把库接进来**。文中「已实测」的说法，都在本机
-同一份 `v0.3.0` 动态库上实际编译并运行过：C（动态/静态）、C++、Python
+同一份 ABI 6 动态库上实际编译并运行过：C（动态/静态）、C++、Python
 （ctypes 封装）、Java（JNA 封装，含 HTTP/3）、Node（koffi）、Go（cgo）、
-PHP（FFI）。Swift、C#、Android 本机没有对应工具链，那几节按标准写法给出、
-未实测。
+PHP（FFI）、Ruby（Fiddle）、C#（P/Invoke）、Dart（`dart:ffi`，SDK 3.14.2）。
+Swift 与 Android 本机没有对应工具链，那几节按标准写法给出、未实测。
 
 ---
 
@@ -71,7 +71,7 @@ python3 tools/gen_signatures.py --list     # 打印全部函数签名与 ABI 版
 
 ## 1. 拿到库
 
-从 [Releases](https://github.com/crawler-requests/rust-curl-impersonate/releases)
+从 [Releases](https://github.com/any-requests/any-requests-rust-curl-impersonate/releases)
 下载对应平台归档，解压后（`v0.4.0` 起）：
 
 ```
@@ -142,7 +142,7 @@ cc main.c -L lib -l:librust_curl_impersonate_ffi.a -lstdc++ -lpthread -ldl -lm
 
 ## 2. native API 全表
 
-ABI 版本 **4**，`rci_version()` 返回它。共 **27 个函数**，全部 `extern "C"`，
+ABI 版本 **10**，`rci_version()` 返回它。共 **51 个函数**，全部 `extern "C"`，
 逐函数的完整参考（原型、所有权、`options_json` 键、回调 typedef、返回 JSON 键）
 见 [native-api.md](native-api.md)；下表是快速摘要，
 签名以 `rci.h` 为准。v1 的全部签名和 JSON 字段在 v2 里保持不变。
@@ -164,6 +164,10 @@ ABI 版本 **4**，`rci_version()` 返回它。共 **27 个函数**，全部 `ex
 | ABI 1 | 字符串 | `char *rci_request(RciClient *h, const char *method, const char *url, const uint8_t *body, size_t body_len)` | 响应 JSON | 库持有 |
 | ABI 2 | 字符串 | `char *rci_request_with(RciClient *h, const char *method, const char *url, const char *headers_json, const char *body)` | 响应 JSON | 库持有 |
 | ABI 4 | 字符串 | `char *rci_request_with_options(RciClient *h, const char *method, const char *url, const char *options_json)` | 响应 JSON + ok/reason/elapsed_ms/sizes | 库持有 |
+| ABI 5 | 字符串 | `char *rci_request_upload(RciClient *h, const char *method, const char *url, const char *options_json, RciReadCallback read, void *userdata)` | 响应 JSON，body 由回调按块提供 | 库持有 |
+| ABI 5 | 句柄 | `RciRequestJob *rci_request_start(RciClient *h, const char *method, const char *url, const char *options_json)` | job 或 `NULL` | 调用方，`rci_request_job_free` |
+| ABI 5 | 字符串 | `char *rci_request_poll(RciRequestJob *job)` | 运行中返回 `NULL`，完成后返回响应 JSON | 库持有 |
+| ABI 5 | 无 | `void rci_request_job_free(RciRequestJob *job)` | — | 传入 `NULL` 无害；运行中释放只是分离 |
 | ABI 1 | 字符串 | `char *rci_get(const char *profile, const char *url)` | 响应 JSON（一次性建/发/释） | 库持有 |
 | ABI 2 | 字符串 | `char *rci_http3_get(const char *profile, const char *addr, const char *host, const char *path)` | 响应 JSON | 库持有 |
 | ABI 2 | 字符串 | `char *rci_client_last_headers(RciClient *h)` | JSON `[名,值]` 数组 | 库持有 |
@@ -188,6 +192,7 @@ ABI 版本 **4**，`rci_version()` 返回它。共 **27 个函数**，全部 `ex
 {
   "timeout_ms": 30000,
   "proxy": "socks5://127.0.0.1:1080",
+  "proxy_auth": ["user", "pass"],
   "follow_redirects": true,
   "follow_safe": false,
   "pool_max_idle_per_host": 4,
@@ -201,10 +206,20 @@ ABI 版本 **4**，`rci_version()` 返回它。共 **27 个函数**，全部 `ex
 |---|---|---|---|
 | `timeout_ms` | 整数 | `30000` | 整个请求的总超时 |
 | `proxy` | 字符串 | 无 | `http://`、`https://`、`socks5://`、`socks5h://` |
-| `follow_redirects` | 布尔 | `true` | **当前实现里这个键不改变行为**：默认 302 原样返回；只有 `follow_safe` 才会跟随重定向。详见 §6 |
-| `follow_safe` | 布尔 | 无 | **`true` 才跟随重定向**，且解析到环回/私网/链路本地就拒绝；`false` 跟随但不做地址过滤 |
+| `proxies` | 对象 | 无 | 按 scheme/主机选代理（curl_cffi 的 `proxies=`）：`{"http":…,"https":…,"all":…,"https://host":…}`，先取 URL scheme 的条目、再退回 `all`，主机专属条目最高优先；不能与 `proxy` 同用 |
+| `proxy_auth` | `["user","pass"]` | 无 | 所选代理的 Basic 认证（curl_cffi 的 `proxy_auth=`）；代理 URL 里的 userinfo 同样可用 |
+| `follow_redirects` | 布尔 | `true` | 是否跟随重定向；`false` 原样返回第一个 3xx（与 curl_cffi 的 `allow_redirects=True` 一致）。这是 ABI 4 的行为变化：按 ABI 3 写的封装若要旧的"返回 3xx"，必须显式设 `false` |
+| `follow_safe` | 布尔 | `false` | 跟随重定向时，`true` 拒绝解析到环回/私网/链路本地的目标 |
+| `max_redirects` | 整数 | `30` | 跟随链的跳数上限 |
+| `default_encoding` | 字符串 | `utf-8` | 响应没有 Content-Type charset 时 `text`/`encoding` 用的编码 |
+| `cache` | 布尔 / 整数 / 对象 | 关 | 响应缓存：`true` 为 1 秒 TTL，整数为秒数（`0` 永不过期），对象可设 `expires_seconds`/`methods`/`ignored`/`max_entries` |
+| `dns` | 字符串或字符串数组 | 系统解析器 | 自定义 DNS 服务器（`ip` 或 `ip:port`） |
+| `doh_url` | 字符串 | 无 | DNS-over-HTTPS 端点，只接受 `https://`，优先于 `dns` |
+| `debug` | 布尔 | `false` | 在响应 `debug` 数组里记录 `>`/`<`/`*` 轨迹 |
+| `curl_options` | 对象 `{数字码: 值}` | `{}` | 数字 `CURLOPT_*` 码映射到具名选项；不支持的码报错 |
+| `perk` | 字符串 | 无 | curl_cffi 的 `settings\|pseudo_order\|quic_transport_parameters`，展开成 HTTP/3 的三个设置 |
 | `pool_max_idle_per_host` | 整数 | 无 | 连接池空闲上限 |
-| `headers` | `[["名","值"],…]` | `[]` | 加到每个请求；同名替换预设默认头，空值抑制该头 |
+| `headers` | `[["名","值"],…]` 或对象 | `[]` | 加到每个请求；同名替换预设默认头，空值抑制该头；ABI 11 起对象/dict 形态也可 |
 | `split_cookies` | 布尔 | 无 | HTTP/2 里每个 cookie 一条 `Cookie` 头 |
 | `http1_only` | 布尔 | 无 | 强制 HTTP/1.1 |
 
@@ -223,21 +238,56 @@ ABI 版本 **4**，`rci_version()` 返回它。共 **27 个函数**，全部 `ex
 
 | 键 | 类型 | 语义 |
 |---|---|---|
-| `headers` | `[["名","值"],…]` | 本次请求的头 |
+| `headers` | `[["名","值"],…]` 或对象 | 本次请求的头（ABI 11 起对象形态也可） |
 | `body` / `body_hex` | 字符串 / 布尔 | 文本 body；`body_hex:true` 时按十六进制解成字节 |
-| `params` | `[["k","v"],…]` | 追加到 URL 查询串（`+` 表示空格，其余百分号编码） |
+| `params` | `[["k","v"],…]` 或对象 | 追加到 URL 查询串（`+` 表示空格，其余百分号编码）；ABI 11 起对象形态也可 |
 | `json` | 任意 JSON | 序列化成 body，并带 `Content-Type: application/json` |
-| `form` | `[["k","v"],…]` | 表单 body，并带 `Content-Type: application/x-www-form-urlencoded` |
+| `form` | `[["k","v"],…]` 或对象 | 表单 body，并带 `Content-Type: application/x-www-form-urlencoded`；ABI 11 起对象形态也可 |
 | `auth` | `["user","pass"]` | `Authorization: Basic …` |
+| `cookies` | `[["名","值"],…]` 或对象 | 本次请求的 cookie，叠加在句柄 jar 之上（同名覆盖，jar 本身不变）；ABI 11 起对象形态也可 |
+| `discard_cookies` | 布尔 | 本次请求记录 `Set-Cookie` 但不入 jar（派生连接器） |
 | `timeout_ms` | 整数 | 本次请求超时 |
-| `allow_redirects` | 布尔 | 覆盖句柄的策略；`true` 同时拒绝私网目标 |
+| `allow_redirects` | 布尔、`"safe"` 或 `CurlFollow` 数字 | `true`/`false` 覆盖句柄的跟随策略；`"safe"` 仅 GET/HEAD 跟随；ABI 11 起也接受 curl 的 1/2/3/4 数字 |
 | `max_redirects` | 整数 | 本次重定向上限；与 `allow_redirects` 同时给出时以它为准 |
 | `http1_only` | 布尔 | 本次请求强制 HTTP/1.1（按请求的版本字段生效，不重建客户端） |
 | `accept_encoding` | 字符串 | 覆盖本次的 `Accept-Encoding` |
-| `http3` | 对象 `{addr,host,path}` | 用 HTTP/3 发（只支持 GET；带 headers/body/json/form 会报错） |
+| `http3` | 对象 `{addr,host,path}` | 用 HTTP/3 发；支持任意 method、`headers`（`null` 删除预设头）、`body`/`json`/`form`、`cookies`、`auth`；multipart `files` 与逐请求 `ech_config` 报错 |
+| `proxy` / `proxies` | 字符串 / 对象 | 本次请求的代理；`proxies` 按 scheme 选且**替换**句柄的映射，不能与 `proxy` 同用 |
+| `proxy_auth` | `["user","pass"]` | 本次代理的 Basic 认证；不设则沿用句柄的 |
+| `interface` | 字符串 | 本次请求的出口网卡 |
+| `verify` / `default_headers` | 布尔 | 本次请求关闭证书校验（派生连接器）/ `base_headers` 的 curl_cffi 名字 |
+| `impersonate` | 字符串 | 本次请求换成另一条 profile（派生连接器，仍共享 cookie 与重定向日志） |
+| `akamai` / `perk` | 字符串 | 本次请求的 Akamai h2 串 / perk h3 串（`settings\|pseudo_order\|quic_transport_parameters`） |
+| `dns` / `doh_url` | 字符串 / 字符串 | 本次请求的 DNS 服务器 / DoH 端点（派生连接器，仍共享 cookie 与重定向日志） |
+| `cert_pem_base64` + `key_pem_base64` / `pkcs12_base64` + `pkcs12_password` | 字符串 | 本次请求的客户端证书（PEM+PKCS#8，或 PKCS#12） |
+| `default_encoding` | 字符串 | 本次响应的默认编码 |
+| `debug` | 布尔 | 本次响应记录轨迹 |
+| `curl_infos` | 整数数组 | 要放进 `infos` 的 `CURLINFO_*` 码；不支持的码报错 |
+| `curl_options` | 对象 | 本次请求的数字 `CURLOPT_*` 码 |
+
+### 2.1c curl_cffi 参数形状（ABI 10/11）
+
+句柄和逐请求的 `options_json` 都接受 `requests` 形状的 curl_cffi 参数，**不必**在
+每种语言绑定里各自翻译一遍：
+
+- 顶层键直接可用（不必包 `curl_cffi`）：`timeout`（秒，或 `[connect, read]` 对）、
+  `cert`（路径或 `[cert, key]` 路径对）、`verify`（布尔或 CA 路径）、
+  `allow_redirects`/`follow`（布尔、名字或 curl 的 `CurlFollow` 数字）、`extra_fp`
+  （curl_cffi 的 `ExtraFingerprints` 字段名）、`base_url`、`proxy`/`proxies`/`proxy_auth`；
+  句柄上再加 `trust_env`（`false` → `no_system_proxy`）、`retry`（整数或
+  `{count, delay, jitter, backoff}` 对象）、`allow_redirects`。
+- 或把整组塞进 `"curl_cffi": {...}`，展开到同样的键；显式顶层键覆盖展开结果。
+- `files` 接受 curl_cffi 的 `{"name": [file_name, bytes]}` / `(file_name, mime, bytes)`，
+  也接受 ABI 的 `[name, base64value, [file_name, mime]]` 三元组。
+- `http_version` 接受 curl 的 `CURL_HTTP_VERSION_*` 数字；`"v3"`（同 curl 的
+  `CURL_HTTP_VERSION_V3`）在没有 QUIC 对端时回退到句柄的 HTTP/2 或 1.1 路径，
+  `"v3only"` 不回退。
 
 响应对象在 `rci_request` 的形状上多出 `ok`、`reason`、`elapsed_ms`、
-`download_size`、`redirect_count`、`primary_ip`、`primary_port`。
+`download_size`、`upload_size`、`header_size`、`response_size`、
+`redirect_count`、`primary_ip`/`primary_port`、`local_ip`/`local_port`，
+以及 `request`、`request_size`、`redirect_url`、`text`、`encoding`、`cached`、
+`infos`、`debug`（含义见 `docs/native-api.md` 的 `rci_request` 表）。
 
 ### 2.2 `rci_profile_info` 的 JSON 对象
 
@@ -288,6 +338,11 @@ false`、`fidelity: "close"`。
 `rci_http3_get` 的 `addr` 是 `"ip:port"`（也可以是主机名，会先解析），
 `host` 是 SNI 与 `:authority`，`path` 是请求路径。HTTP/3 响应体遵循同一文本/十六进制规则。
 
+HTTP/3 的代理只支持 SOCKS5（QUIC 需要 UDP，走 UDP ASSOCIATE），且代理主机必须是
+IP：句柄的 `proxy`、句柄 `proxies` 的选择结果、逐请求的 `proxy`/`proxies` 都会应用；
+`http://`/`https://` 代理会明确报错而不是被静默忽略，`proxy_auth` 与 SOCKS URL 里的
+userinfo 也会报错（UDP ASSOCIATE 的握手是 no-auth）。
+
 ### 2.4 句柄内省
 
 | 函数 | 返回 |
@@ -296,7 +351,7 @@ false`、`fidelity: "close"`。
 | `char *rci_client_activity(h)` | `{"cookies":["SET\t…"],"redirects":["302\t…"]}` |
 
 实测：新建句柄后 `last_headers` 是 `[]`、`activity` 是 `{"cookies":[],"redirects":[]}`；
-只有 `follow_safe` 打开时重定向才会写进 `redirects`（见 §6）。
+跟随过的每一跳都会写进 `redirects`（默认即跟随；`follow_redirects: false` 时为空）。
 
 ### 2.5 运行时加指纹记录
 
@@ -321,19 +376,19 @@ false`、`fidelity: "close"`。
 
 ## 2.6 现成封装一览（不需要自己写）
 
-归档里除了 Python 和 Java，还带 Go、Node、PHP、C++ 四套封装，每个都有测试与 README：
+归档里除了 Python 和 Java，还带 Go、Node、PHP、C++、Ruby、C#、Dart 七套封装，每个都有测试与 README：
 
 | 语言 | 位置 | 测试 | 读懂它的入口 |
 |---|---|---|---|
-| Python | `python/rci_bindings.py` | 19 项 | `python/tests/test_rci_bindings.py` |
-| Java | `java/`（Maven + JNA） | 16 项 | `java/README.md` |
-| Go | `go/` | 13 项 | `bindings/ffi/go/README.md` |
-| Node | `node/rci.js` + koffi | 13 项 | `bindings/ffi/node/README.md` |
-| PHP | `php/rci.php` | 30 项 | `bindings/ffi/php/README.md` |
-| C++ | `include/rci.hpp`（仓库里是 `bindings/ffi/c/`） | 29 项 | `bindings/ffi/c/README.md` |
-| Ruby | `ruby/rci.rb`（Fiddle，标准库） | 30 项 | `bindings/ffi/ruby/README.md` |
-| C# / .NET | `csharp/Rci.cs`（P/Invoke） | 29 项 | `bindings/ffi/csharp/README.md` |
-| Dart | `dart/lib/rci.dart`（dart:ffi） | 28 项 | `bindings/ffi/dart/README.md` |
+| Python | `python/rci_bindings.py` | 41 项 | `python/tests/test_rci_bindings.py` |
+| Java | `java/`（Maven + JNA） | 22 项 | `java/README.md` |
+| Go | `go/` | 16 项 | `bindings/ffi/go/README.md` |
+| Node | `node/rci.js` + koffi | 17 项 | `bindings/ffi/node/README.md` |
+| PHP | `php/rci.php` | 38 项 | `bindings/ffi/php/README.md` |
+| C++ | `include/rci.hpp`（仓库里是 `bindings/ffi/c/`） | 42 项 | `bindings/ffi/c/README.md` |
+| Ruby | `ruby/rci.rb`（Fiddle，标准库） | 44 项 | `bindings/ffi/ruby/README.md` |
+| C# / .NET | `csharp/Rci.cs`（P/Invoke） | 46 项 | `bindings/ffi/csharp/README.md` |
+| Dart | `dart/lib/rci.dart`（dart:ffi） | 40 项 | `bindings/ffi/dart/README.md` |
 
 每个封装都做同样的四件事：释放所有 `char *`、把 `{"error": ...}` 变成异常、
 非 UTF-8 身体解十六进制、把句柄生命周期绑到语言的作用域；选项名用类型或白名单
@@ -402,8 +457,8 @@ print(reply["status"], reply["version"])
 ## 4. Java / Kotlin
 
 归档里的 `java/` 是一份**可直接 `mvn package` 的 JNA 封装**：`RciLibrary`
-`RciLibrary` 接口声明 27 个函数，`RustCurlImpersonate` 门面类包出
-`Profile` / `Settings` / `Client` / `Response`，并带 16 个 JUnit 测试（对本地
+`RciLibrary` 接口声明 51 个函数，`RustCurlImpersonate` 门面类包出
+`Profile` / `Settings` / `Client` / `Response`，并带 21 个 JUnit 测试（对本地
 测试服务器跑 HTTP/1.x 与 HTTP/2 请求，另有一条真实 HTTP/3 用例）。
 
 ### 4.1 Maven 依赖
@@ -475,7 +530,7 @@ MethodHandle rciGet = linker.downcallHandle(
 - `.so` 放 `src/main/jniLibs/<abi>/librust_curl_impersonate_ffi.so`，
   JNA 在 Android 上同样可用（`Native.load` 会自动从 `jniLibs` 找）。
   Android 共享库运行时需要 NDK 的 `libc++_shared.so`。
-- 更常见的是走 NDK C++ + JNI：include `rci.h`，在 `.cpp` 里调 27 个函数，
+- 更常见的是走 NDK C++ + JNI：include `rci.h`，在 `.cpp` 里调 51 个函数，
   Kotlin 侧只面对你写的 `external fun`。静态库则不必带 `libc++_shared.so`。
 
 ---
@@ -632,13 +687,116 @@ Windows 默认按 ANSI 转换，所以要显式 `LPUTF8Str`——`rci.h` 的字�
 App Store 不收随包动态库。返回的 `UnsafeMutablePointer<CChar>` 用完调
 `rci_string_free`。
 
-### 5.8 Rust 自身
+### 5.8 Python：一行 import 的 curl_cffi 兼容层
+
+已经在用 `curl_cffi` 的项目，不必改代码。把归档的 `python/`（或仓库的
+`bindings/ffi/python/`）放进 `PYTHONPATH`，让里面的 `curl_cffi` 包排在真正的
+curl_cffi 前面即可：
+
+```sh
+export PYTHONPATH=/path/to/archive/python
+```
+
+```python
+from curl_cffi import requests          # 解析到这个项目的兼容层
+
+s = requests.Session(impersonate="chrome150")
+r = s.get("https://tls.peet.ws/api/all", params={"a": "1"}, timeout=20)
+print(r.status_code, r.http_version, r.headers["content-type"], r.json()["tls"]["ja4"])
+```
+
+兼容层重新实现了 curl_cffi 的那一层 API，指数字节仍由本项目的指纹与 HTTP 栈发出：
+
+- `Session` / `AsyncSession`：`impersonate=`、`headers`、`cookies`、`auth`、
+  `params`、`proxies`/`proxy`/`proxy_auth`、`verify`（bool 或 CA 路径）、
+  `cert`（路径或 `(cert, key)`）、`timeout`（秒或 `(连接, 读取)`）、
+  `allow_redirects`（含 `CurlFollow`）、`max_redirects`、`retry`（int 或
+  `RetryStrategy`）、`ja3`/`akamai`/`perk`、`extra_fp`、`default_headers`、
+  `default_encoding`、`curl_options`/`curl_infos`、`http_version`
+  （`CurlHttpVersion` 或 `"v1"`/`"v2"`/`"v3"`）、`interface`、`discard_cookies`、
+  `base_url`、`trust_env`。请求方法另收 `data=`（dict/str/bytes）、`json=`、
+  `files=`（dict）、`stream=`、`content=`。
+- `Response`：`status_code`、`url`、`content`、`text`、`encoding`/`charset`、
+  `json()`、`headers`（大小写不敏感 multi-dict，含 `get_list`）、
+  `cookies`、`reason`、`ok`、`elapsed`（`timedelta`）、`http_version`
+  （libcurl 的 `2`/`3` 数值）、`history`、`redirect_url`、`primary_ip/port`、
+  `local_ip/port`、`download_size`/`upload_size`/`header_size`/`request_size`/
+  `response_size`、`request`、`infos`、`iter_content`、`iter_lines`、
+  `raise_for_status`、`is_redirect`、`bool()`。
+- `Headers`、`Cookies`（含 `get`/`set`/`delete`/`clear`/`get_dict`）、
+  `WebSocket`/`AsyncWebSocket`（`send`/`send_str`/`send_bytes`/`send_json`/
+  `recv`/`recv_str`/`recv_json`/`ping`/`close`/`run_forever`）。
+- 异常体系：`RequestException` 及其子类（`Timeout`、`ConnectTimeout`、
+  `ReadTimeout`、`ConnectionError`、`DNSError`、`ProxyError`、`SSLError`、
+  `CertificateVerifyError`、`HTTPError`、`IncompleteRead`、`TooManyRedirects`、
+  `InvalidURL`、`InvalidSchema`、`CookieConflict`、`SessionClosed` …），
+  `curl_cffi.exceptions`、`curl_cffi.requests.exceptions`、
+  `curl_cffi.requests.errors` 三个路径是同一个类。
+- `CurlHttpVersion`、`CurlFollow`、`BrowserType`、`is_pro()`、
+  `config_warnings()`、模块级 `get`/`post`/`put`/`patch`/`delete`/`head`/
+  `options`/`request`。
+
+异常类型不是猜的：ABI 的每个错误对象现在带 `kind`
+（`timeout`/`connection`/`dns`/`proxy`/`ssl`/`too_many_redirects`/
+`incomplete_read`/`content_decoding`/`invalid_url`/`invalid_schema`/
+`invalid`/`request`/`other`，见 `rci.h`），兼容层把 `kind` 映射到上面的类；
+其他语言绑定也能用同一个字段做同样的事。
+
+已知的不同（不影响迁移，写清楚以免误解）：
+
+- `response.history` 本项目的 ABI 有逐响应数据，curl_cffi 0.15.0 本身返回 `[]`；
+  这里**多**给了。
+- 低层 `Curl`/`CurlM`/`CurlMime`/`CurlShare` 与全量 `CurlOpt` 枚举没有（本项目
+  不链接 libcurl）；`curl_options`/`curl_infos` 接受文档化的数字子集。
+- `params=` 里 dict/bool 值按 `str()` 编码，curl_cffi 会 `json.dumps`；`files=`
+  的 dict 形态已翻译成 ABI 需要的 base64 三态。
+- 低层 `Curl`/`AsyncCurl` 构造会抛出 `NotImplementedError`（本项目不链接
+  libcurl），不是静默假对象；`CurlOpt`/`CurlInfo`/`CurlECode`/`CurlWsFlag`
+  提供枚举名，`CurlSslVersion` 同 curl_cffi 的位值。
+
+覆盖到什么程度：用 ``dir()`` 逐类比对 curl_cffi 0.15.0，`curl_cffi` 顶层、
+`Session`、`Response`、`WebSocket`、`Headers`、`Cookies` 的公开成员**一个不差**
+（0 缺项）。具体新增的：
+
+- 会话属性可写：``s.headers.update({...})``（就地生效）、``s.params = {...}``、
+  ``s.auth = ("u","p")``、``s.verify = False``；会话与逐请求的 headers/params
+  按 curl_cffi 的规则合并（请求侧覆盖同名键）。
+- ``Response.json(path="$.a.b")``、``markdown()``、可链式的 ``raise_for_status()``、
+  ``aiter_content``/``aiter_lines``/``acontent``/``atext``/``aclose``、
+  ``__aiter__``。
+- ``CurlMime``（``addpart(name, data=, filename=, content_type=, local_path=)``、
+  ``from_list``、``close``），``multipart=`` 直接接受；``content=`` 接受
+  bytes/str/文件对象/可迭代。
+- ``Headers``/``Cookies`` 补齐 ``clear``/``pop``/``popitem``/``setdefault`` 与
+  curl 形态的 ``get_cookies_for_curl``/``update_cookies_from_curl``。
+- ``WebSocket`` 补齐 ``closed``/``keep_running``/``autoclose``/``terminate``/
+  ``recv_fragment``。
+- ``ExtraFingerprints`` 数据类、``RetryStrategy``、``WsCloseCode``、
+  ``BrowserTypeLiteral``/``CookieTypes``/``HeaderTypes``/``ProxySpec`` 可从
+  ``curl_cffi`` 导入；``extra_fp=`` 读数据类的字段并翻译成 ABI 的逐键。
+- ``AsyncSession.stream`` 与 ``Response.aiter_*``。
+
+native 侧同时补了两项（文档同步在 ``rci.h`` 与 ``docs/native-api.md``）：
+
+- 逐请求 ``connect_timeout_ms``：只限定连接建立阶段（``tokio::time::timeout``
+  包住 `send()`），**不重建客户端**、不丢连接池（单测：三连请求仍复用一条 TCP），
+  慢响应也不会被它误杀（单测：6 s 响应在 1 s 连接时限下仍返回 200）。
+- 逐请求 ``http_version="v3"``/``"v3only"``/``"3"``：从 URL 推导 QUIC peer
+  （无端口用 443），走 HTTP/3；``"v3"`` 在 QUIC 失败时回落，``"v3only"`` 不回落。
+  与显式 ``http3`` 对象同用报错；非 https URL 报错。实测 ``quic.nginx.org``
+  用 ``http_version="v3"`` 返回 ``200 HTTP/3.0``。
+
+验证：`python3 -m pytest bindings/ffi/python/tests_cffi -q`（18 项，其中
+`test_dual_run` 会在装了真实 curl_cffi 的机器上把同一段用户代码在两套实现上
+各跑一遍逐字段比对）。
+
+### 5.9 Rust 自身
 
 不想要 C ABI 时直接依赖 crate：
 
 ```toml
 [dependencies]
-rust-curl-impersonate = { git = "https://github.com/crawler-requests/rust-curl-impersonate" }
+any-requests-rust-curl-impersonate = { git = "https://github.com/any-requests/any-requests-rust-curl-impersonate" }
 ```
 
 ---
@@ -647,17 +805,73 @@ rust-curl-impersonate = { git = "https://github.com/crawler-requests/rust-curl-i
 
 这三条在任何语言封装里都会遇到，且与直觉不一致，值得先看：
 
-1. **重定向默认不跟随。** 建句柄时不给调解选项，访问 302 会**原样返回 302**
-   （`follow_redirects` 当前不改变行为）。要跟随重定向，传
-   `{"follow_safe": true}`（会拒绝重定向到私网/环回）或 `{"follow_safe": false}`
-   （跟随但不过滤地址）。这两种情况都会把重定向写进 `rci_client_activity` 的
-   `redirects`；不跟随时不写。
+1. **重定向默认跟随。** 建句柄后访问 302 会跟随到最终响应，最终 URL 在 `url`；
+   `{"follow_redirects": false}` 让它**原样返回 302**。`{"follow_safe": true}`
+   在跟随的同时拒绝重定向到私网/回环，`{"follow_safe": false}` 跟随且不过滤
+   地址；`max_redirects` 限制跳数（默认 30）。跟随过的每一跳都会写进
+   `rci_client_activity` 的 `redirects`（逐请求响应的 `redirect_count` 同样准确）。
 2. **`headers` 里的同名值后者胜。** 想设多值头（例如两条 `Cookie`）用
    `split_cookies: true` 或 `rci_request_with` 的逐请求头数组，不要靠重复键。
 3. **`rci_last_error` 只记建句柄失败。** 请求失败看返回 JSON 的 `error`，
    不要读 `rci_last_error`（那里还是上一次建句柄的旧字）。
+4. **只支持 HTTP(S) 与 WebSocket。** libcurl 的 `ftp://`、`smtp://`、`telnet://`
+   等协议不在范围内，传给请求函数会返回 `{"error":"unsupported scheme …"}`，
+   不会尝试连接。
+5. **逐请求 cookie 的拆分跟随协商结果。** `cookies` 叠加进句柄 jar 后由传输层
+   在版本协商完成后写头：HTTP/1.1 合成一条 `Cookie`，HTTP/2 按预设拆分。
+   `https://` 最终协商到 HTTP/1.1 也不会多出重复的头。
 
 ---
+
+### 2.7 非 HTTP 协议：FTP、SMTP STARTTLS 与自定义协议（ABI 6）
+
+指纹是 **TLS 记录层**的属性，不是 HTTP 的：cipher 顺序、曲线、扩展顺序、GREASE、
+ALPS、ECH、padding、签名算法都不依赖 HTTP。所以同一个预置的 ClientHello 可以架在
+FTP 控制通道、SMTP/IMAP/POP3 STARTTLS，或你自己的协议上。
+
+ABI 6 用五个函数把这条路径暴露出来（Rust 侧是 `rust_curl_impersonate::raw_tls::TlsProfile`）：
+
+```c
+/* 连 TCP，再用手指定预置的握手。alpn_json 传 NULL 用预置自己的 ALPN，
+ * "[]" 表示不带 ALPN，或 ["smtp"] / ["ftp"] 这样的 JSON 数组。 */
+RciTlsStream *s = rci_tls_connect("chrome150", "host", 465, "smtp.host", "[]");
+if (!s) { fprintf(stderr, "%s\n", rci_last_error()); return 1; }
+char buf[4096];
+/* 之后就是被加密的普通协议字节：读问候语、写命令、读回复 */
+long n = rci_tls_read(s, (unsigned char *)buf, sizeof buf);
+rci_tls_write(s, (const unsigned char *)"NOOP\r\n", 6);
+rci_tls_shutdown(s);   /* close_notify */
+rci_tls_free(s);
+```
+
+一个流从创建它的线程使用（与 ABI 其他部分一致的"一线程一个对象"）。STARTTLS 的
+形态一样：先用明文说话，服务器回 `220 Ready to start TLS` 后，把 socket 交给
+`rci_tls_connect` 之后的同一路径（Rust 侧是 `TlsProfile::connect`，直接接管已有
+的 `TcpStream`）。
+
+
+### 2.8 FTP / FTPS（ABI 6）
+
+FTP 也不是 HTTP，但它一样有 TLS 控制通道与数据通道（RFC 4217），而 ClientHello
+就是访问 `https://` 时那一份。`rci_ftp_get` 用预置的指纹跑完整的下载流程
+（`USER`/`PASS`/`TYPE I`/`CWD`/`EPSV`(或 `PASV`)/`RETR`/`QUIT`）：
+
+```c
+/* ftps:// 隐式 TLS；ftpes:// 显式（先明文问候，再 AUTH TLS） */
+char *reply = rci_ftp_get("chrome150", "ftps://files.example.com/readme.txt",
+                          NULL, NULL, NULL);
+/* {"status":226,"version":"FTP","url":"...","body":"...","download_size":N,...} */
+```
+
+`URL` 自带 `user:pass@` 时省略后两个参数；`ca_pem` 传额外信任根（自签测试服务端）。
+明文 `ftp://` 不涉及 TLS，也能用（做协议对比时有用）。Rust 侧是
+`rust_curl_impersonate::ftp::FtpClient`（`from_url` / `credentials` / `sni` /
+`with_cert_store` / `get`）。
+
+映射到"能带 TLS 指纹的协议"这一条：FTP/FTPS 已内置；SMTP/IMAP/POP3/LDAP 等用
+`rci_tls_connect`（或在 Rust 里 `TlsProfile::connect`）握手后由调用方实现各自的
+命令行，指纹与 FTP 完全一致。
+
 
 ## 7. 通用注意事项
 
@@ -707,28 +921,37 @@ RCI_LIB=/path/to/lib/librust_curl_impersonate_ffi.so RCI_BASE=http://127.0.0.1:8
 
 两套测试覆盖的内容一致（Python 20 条、Java 16 条）：ABI 版本、48 个预置、profile 元数据、一次性 GET、
 二进制 body 十六进制解码、POST + 逐请求头、默认头覆盖/抑制、未知选项被拒、
-未知 profile 被拒、连接失败转异常、默认不跟随重定向、`follow_safe` 拒绝环回
+未知 profile 被拒、连接失败转异常、默认跟随重定向（可显式关闭）、`follow_safe` 拒绝环回
 并记录 redirect、last_headers / wire_profile / activity、运行时注册指纹、
 HTTP/3 不可用的报错，以及可选的 HTTP/3 真实请求。
 
 再对真实回显做一次指纹校验：拿 `chrome150` 请求 `https://tls.peet.ws/api/all`，
 回显里的 JA4 应为 `t13d1516h2_8daaf6152771_d8a2da3f94cd`，Akamai h2 指纹应为
-`1:65536;2:0;4:6291456;6:262144|15597570|0|m,s,a,p`。对不上说明 profile 没生效。
+`1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p`。对不上说明 profile 没生效。
 
-实测输出（2026-11-26，本机构建）：
+实测输出（2026-12-03，本机构建）：
 
 ```text
-abi version: 2                  48 presets, 339 selectable profiles
+abi version: 4                  48 presets, 360 selectable profiles
 ja4: t13d1516h2_8daaf6152771_d8a2da3f94cd
-akamai: 1:65536;2:0;4:6291456;6:262144|15597570|0|m,s,a,p
+akamai: 1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p
 ```
 
 ---
 
 ## 9. 版本与兼容
 
-- `rci_version()` 是运行时 ABI 版本。两套现成封装（Python、Java）加载后都断言
-  它 >= 2；将来 ABI 3 新增了 5 个函数（流式 `rci_request_stream`、WebSocket 四个、`insecure` 选项键）并保持 2 的语义，所以 `>= 2` 的封装不需要改。
+- `rci_version()` 是运行时 ABI 版本。全部现成封装加载后都断言它 >= 自己的最低
+  版本（ABI 5 的封装断言 >= 5）。ABI 3 新增了 5 个函数（流式 `rci_request_stream`、WebSocket 四个），
+  ABI 4 又新增了 5 个（`rci_client_terminate` / `rci_client_reset_terminate`、
+  `rci_request_with_options`、`rci_client_options`、`rci_client_cookies`）；ABI 5
+  新增了 4 个（`rci_request_upload` 流式上传，`rci_request_start` / `rci_request_poll` /
+  `rci_request_job_free` 后台任务），后来又补了 8 个（H3 流式、WebSocket 回调与
+  ping/pong、cookie 写入口）；ABI 6 新增 5 个 raw TLS 函数（`rci_tls_connect` /
+  `rci_tls_read` / `rci_tls_write` / `rci_tls_shutdown` / `rci_tls_free`），让 FTP、
+  SMTP STARTTLS 等**非 HTTP 协议**也能带同一个预置的 ClientHello。ABI 4 还
+  带一个**可观察的语义变化**：重定向默认改为跟随（与 curl_cffi 一致）；依赖 ABI 3
+  「返回首个 3xx」行为的封装必须显式传 `follow_redirects: false`。
 - **ABI 是只增不改的。** 一个函数一旦随某个 `v*` 发布，它的签名和它返回的 JSON
   形状就冻结：新能力只能作为新函数加入，不能改签名、不能改所有权规则、不能给
   已返回的对象改名或删字段。JSON 对象**只允许加键**，不允许重命名、改类型或
@@ -748,7 +971,7 @@ akamai: 1:65536;2:0;4:6291456;6:262144|15597570|0|m,s,a,p
      （用相对路径 include 而非 build script：build script 会让 llvm-cov 把本包
      自身的测试归到 cdylib 那份代码上，报出一大片假未覆盖，搞挂覆盖率门禁。）
   2. **测试期兜底。** `bindings/ffi/tests/shapes.rs`：一个测试核对生成的守卫
-     正好钉住全部 27 个导出（防止守卫被裁或锁文件被抽空），另外几个测试调用真实
+     正好钉住全部 51 个导出（防止守卫被裁或锁文件被抽空），另外几个测试调用真实
      实现产出 JSON 样本，与 `abi-shapes.json` 冻结的键比对（返回体改名/删键会
      失败）。这些都在 `cargo test --workspace` 里跑。
   3. **CI 门禁。** `tools/check_abi.py` 每次提交核对多处一致：锁文件、头文件、
@@ -771,19 +994,19 @@ akamai: 1:65536;2:0;4:6291456;6:262144|15597570|0|m,s,a,p
   6. 提交。CI 会再核对六处一致。
 
 当前的完整时间线见 [`abi-timeline.md`](abi-timeline.md)（ABI 1 的 7 个函数、
-ABI 2 的 10 个函数、ABI 3 的 5 个函数、ABI 4 的 5 个函数，共 27 个）。
+ABI 2 的 10 个函数、ABI 3 的 5 个函数、ABI 4 的 5 个函数、ABI 5 的 12 个函数、ABI 6 的 6 个 raw TLS 函数 + FTP、`rci_protocol_run`，ABI 7 的 1 个流式带选项请求（`rci_request_stream_with_options`）、ABI 8 的 `rci_cookie_header`、ABI 9 的 `rci_form_boundary`、ABI 10 的 `rci_request_wait`，共 51 个）。
 
 ---
 
 ## 10. 给 AI agent：可安装的 skill
 
 上面的步骤对人可读，但 agent 容易在「哪个目标」「签名长什么样」「谁负责释放」
-这三处靠猜。仓库 [rust-curl-impersonate-skills](https://github.com/crawler-requests/rust-curl-impersonate-skills)
+这三处靠猜。仓库 [any-requests-rust-curl-impersonate-skills](https://github.com/any-requests/any-requests-rust-curl-impersonate-skills)
 把这三处变成可执行的东西：一个 `SKILL.md` 流程 + 四个脚本。
 
 ```sh
-claude plugin marketplace add crawler-requests/rust-curl-impersonate-skills
-claude plugin install rust-curl-impersonate-native@rust-curl-impersonate-skills
+claude plugin marketplace add any-requests/any-requests-rust-curl-impersonate-skills
+claude plugin install rust-curl-impersonate-native@any-requests-rust-curl-impersonate-skills
 ```
 
 装上后 agent 能自己做这些事，且每一步都能被验证：
@@ -791,7 +1014,7 @@ claude plugin install rust-curl-impersonate-native@rust-curl-impersonate-skills
 | 脚本 | 作用 |
 |---|---|
 | `fetch_library.py` | 按本机（含 musl/glibc 区分）或 `--target` 选 18 个目标之一，从 GitHub 下载（断点续传）、对 `SHA256SUMS` 校验、解包到 `rci/` |
-| `verify_abi.py` | 15 项离线检查（每个导出函数、ABI>=2、48 预置、`NULL` 句柄/字符串、错误路径）；加 `--echo` 再断言 JA4 与 Akamai h2 与抓包一致 |
+| `verify_abi.py` | 18 项离线检查（ABI >= 3 且声明的导出一个不少——ABI 5 要求 35 个，ABI 4 按 27 个、v0.4.0 的 ABI 3 按 22 个放行、48 预置、`NULL` 句柄/字符串、错误路径）；加 `--echo` 再断言 JA4 与 Akamai h2 与抓包一致 |
 | `gen_declarations.py` | 从 `rci.h` 生成 Java 接口、可编译的 cgo 声明块、ctypes `argtypes/restype`，不靠手抄 |
 | `local_echo_server.py` | 离线回显服务，验证请求路径、头合并、重定向策略、二进制 body 解码 |
 
@@ -799,7 +1022,10 @@ claude plugin install rust-curl-impersonate-native@rust-curl-impersonate-skills
 它们与本章源码同源。skill 的 `references/api.md` 就是 §2 的机器可读化版本，
 `references/troubleshooting.md` 把常见故障映射到原因。
 
-这个 skill 在 2026-11-27 用 `v0.3.0` 发布归档实测：下载在两次断连后续传成功、
-校验通过、`verify_abi.py --echo` 取到 JA4 `t13d1516h2_8daaf6152771_d8a2da3f94cd`，
-自带 Python 封装 19 项、Java 封装 16 项测试全绿；并从 GitHub 远程 `plugin
+这个 skill 在 2026-12-03 面向 ABI 4 重写（skill 自带的绑定已更新到 ABI 5）：35 个导出、`rci_client_options`/
+`rci_client_cookies`/terminate 的检查都进了 `verify_abi.py`，同时对 `v0.4.0`
+的 ABI 3 库按 22 个导出放行。本机构建的 ABI 5 库上 18 项离线检查全过，自带
+Python 封装 41 项、Java 封装 22 项测试全绿；`v0.3.0` 发布归档在 2026-11-27
+实测过下载续传、`SHA256SUMS` 校验与 `--echo`（JA4
+`t13d1516h2_8daaf6152771_d8a2da3f94cd`），并从 GitHub 远程 `plugin
 marketplace add` + `plugin install` 走通。

@@ -1,7 +1,7 @@
 fresh clone — builds, tests and handshakes from the public repository
 date: 2026-11-17
 
-command: git clone --depth 1 git@github.com:crawler-requests/rust-curl-impersonate.git
+command: git clone --depth 1 git@github.com:any-requests/any-requests-rust-curl-impersonate.git
 result:  9.8 MB working tree, no build artifacts (vendor/*/target is ignored)
 
 1. cargo test --workspace (clean target, no prior build in the clone)

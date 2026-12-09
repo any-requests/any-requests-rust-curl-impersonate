@@ -73,6 +73,8 @@ cargo doc`（intra-doc 链接断掉会让发布站点出现死链）。
 |---|---|---|
 | 格式 | `rustfmt --check`（限定本仓库路径） | 生成文件与手写文件用同一套格式；`vendor/` 有独立 workspace 根，所以用路径限定而不是 `cargo fmt --all` |
 | 结构 | `python3 -I scripts/check_structure.py` | 文件超预算、新增模块环、叶子模块反向依赖、同名转发薄包装 |
+| C ABI 契约（编译期） | `cargo build`（`src/lib.rs` include `abi_guard_generated.rs` 的类型断言） | 已发布 `rci_*` 的返回/参数类型变更 → E0308；删 `include!` → 编译失败 |
+| C ABI 契约（CI） | `python3 -I tools/check_abi.py` | 改签名/删函数/改 `@since`、新函数未冻结、锁与 `v*` 标签不一致、守卫文件过期/缺失、`include!` 或重导出被删、时间线过期 |
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` | 见 `.cargo/config.toml`：`missing_debug_implementations`、`unused_qualifications` 等 |
 | 文档 | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace` | 发布站点是文档生成的，断链即死链 |
 | 覆盖率 | `bash scripts/coverage.sh` | 每条可达行都被执行，见 [testing.md](testing.md) |
@@ -102,6 +104,11 @@ cargo doc`（intra-doc 链接断掉会让发布站点出现死链）。
 6. **新公开 API 走文档页。** `docs/embedding.md`、`docs/wrapper-guide.md`、
    `bindings/ffi/rci.h` 和 `tools/gen_signatures.py --check` 是一组契约，改名
    或加函数时一起改，CI 会核对头文件与各语言声明是否一致。
+7. **C ABI 只增不改。** 已发布的 `rci_*` 函数签名与 JSON 形状冻结；新能力只能
+   作为新函数加入，并在 `rci.h` 里标 `@since ABI n (date)`、在
+   `bindings/ffi/abi-lock.json` 里冻结，JSON 键变化还要改
+   `bindings/ffi/abi-shapes.json`。完整流程见 `docs/embedding.md` 第 9 节，
+   规则由 `tools/check_abi.py` 强制。
 
 ## 为什么是脚本而不是评审
 

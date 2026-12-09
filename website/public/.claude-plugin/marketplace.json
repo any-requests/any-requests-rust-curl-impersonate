@@ -1,27 +1,27 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
-  "name": "rust-curl-impersonate",
-  "description": "Installable skills for rust-curl-impersonate, published as a catalog so an agent can install them from one URL: https://crawler-requests.github.io/rust-curl-impersonate/",
+  "name": "any-requests-rust-curl-impersonate",
+  "description": "Installable skills for any-requests-rust-curl-impersonate, published as a catalog so an agent can install them from one URL: https://any-requests.github.io/any-requests-rust-curl-impersonate/",
   "owner": {
-    "name": "crawler-requests",
-    "url": "https://github.com/crawler-requests"
+    "name": "any-requests",
+    "url": "https://github.com/any-requests"
   },
   "plugins": [
     {
       "name": "rust-curl-impersonate-native",
       "source": {
         "source": "archive",
-        "url": "https://crawler-requests.github.io/rust-curl-impersonate/rust-curl-impersonate-native.zip"
+        "url": "https://any-requests.github.io/any-requests-rust-curl-impersonate/rust-curl-impersonate-native.zip"
       },
-      "description": "Embed rust-curl-impersonate's C ABI (17 functions, ABI v2) from Python, Java/Kotlin, Go, Node, PHP, C#, Swift, C/C++ or Android. Ships the downloader, the ABI verifier, a declaration generator, and ready-made ctypes and JNA bindings.",
-      "version": "0.1.0",
+      "description": "Embed any-requests-rust-curl-impersonate's C ABI (51 functions, ABI v10) from Python, Java/Kotlin, Go, Node, PHP, C#, Swift, C/C++ or Android. Ships the downloader, the ABI verifier, a declaration generator, and ready-made ctypes and JNA bindings.",
+      "version": "0.3.0",
       "author": {
-        "name": "crawler-requests",
-        "url": "https://github.com/crawler-requests"
+        "name": "any-requests",
+        "url": "https://github.com/any-requests"
       },
       "category": "development",
       "license": "MIT",
-      "homepage": "https://crawler-requests.github.io/rust-curl-impersonate/agent.md",
+      "homepage": "https://any-requests.github.io/any-requests-rust-curl-impersonate/agent.md",
       "keywords": [
         "native",
         "ffi",

@@ -4,7 +4,7 @@ If the caller is Rust, skip the C ABI and depend on the crate itself.
 
 ```toml
 [dependencies]
-rust-curl-impersonate = { git = "https://github.com/crawler-requests/rust-curl-impersonate" }
+any-requests-rust-curl-impersonate = { git = "https://github.com/any-requests/any-requests-rust-curl-impersonate" }
 ```
 
 ```rust

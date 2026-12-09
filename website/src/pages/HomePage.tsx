@@ -11,7 +11,7 @@ import { fmt, useMessages } from "../i18n";
 // The landing page: what this is, the problem it removes, and where to read
 // next. Details live on their own pages.
 
-const REPO = "https://github.com/crawler-requests/rust-curl-impersonate";
+const REPO = "https://github.com/any-requests/any-requests-rust-curl-impersonate";
 const RELEASES = `${REPO}/releases`;
 const LATEST_VERSION = "v0.2.0";
 
@@ -78,7 +78,7 @@ export function HomePage() {
         <p className="hero__install">{fmt(h.install, { version: LATEST_VERSION })}</p>
         <CodeBlock>
           <Comment>{h.installCode.git}</Comment>
-          {"rust-curl-impersonate = { git = "}
+          {"any-requests-rust-curl-impersonate = { git = "}
           <Str>{`"${REPO}"`}</Str>
           {" }\n\n"}
           <Comment>{h.installCode.abi}</Comment>

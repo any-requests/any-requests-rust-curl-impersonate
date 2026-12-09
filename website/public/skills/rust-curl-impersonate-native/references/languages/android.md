@@ -38,7 +38,7 @@ target_link_libraries(your-jni-lib rci log)
 #   extern "C" JNIEXPORT ... (in a .cpp file)
 ```
 
-Include `rci.h` and call the 17 functions from the `.cpp`; expose a small
+Include `rci.h` and call the 33 functions from the `.cpp`; expose a small
 `external fun` surface to Kotlin.
 
 ## Loading the dynamic form

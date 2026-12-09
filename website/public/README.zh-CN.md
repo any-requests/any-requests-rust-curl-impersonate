@@ -1,6 +1,6 @@
-# rust-curl-impersonate
+# any-requests-rust-curl-impersonate
 
-[English](README.md) · [Documentation site](https://crawler-requests.github.io/rust-curl-impersonate/)
+[English](README.md) · [Documentation site](https://any-requests.github.io/any-requests-rust-curl-impersonate/)
 
 用 Rust 重写 [lexiforest/curl-impersonate](https://github.com/lexiforest/curl-impersonate)：
 发出的是**真实客户端的握手**——TLS ClientHello、HTTP/2 设置、QUIC 传输参数，
@@ -26,9 +26,9 @@ BoringSSL），并在上面重写 curl 那一层：选一个预设或一条抓�
 | 数字 | 含义 |
 |---|---|
 | **48** | curl-impersonate 的浏览器预设，全部可用——包括 Chrome 150–152、Firefox 153–155、Safari 260/270、OkHttp 与 Tor |
-| **242** | 条抓包记录 + 49 个别名，覆盖 28 个客户端家族（Chrome 58–160、Firefox 121–162，以及 Safari、iOS、Android 与各语言运行时） |
-| **185** | 条记录与抓包逐字节一致（`exact`）；其余每条都写明它发不出哪个字段 |
-| **17** | 个 C ABI 函数，预编译归档覆盖 18 个平台 |
+| **243** | 条抓包记录 + 69 个别名，覆盖 28 个客户端家族（Chrome 58–161、Firefox 55–162，以及 Safari、iOS、Android 与各语言运行时） |
+| **186** | 条记录与抓包逐字节一致（`exact`）；其余每条都写明它发不出哪个字段 |
+| **51** | 个 C ABI 函数，预编译归档覆盖 18 个平台 |
 | **9** | 套现成语言封装，随每个 release 归档发布：Python、Java、Go、Node、PHP、C++、Ruby、C#/.NET、Dart |
 
 ## 目录
@@ -57,10 +57,10 @@ Rust：
 
 ```toml
 [dependencies]
-rust-curl-impersonate = { git = "https://github.com/crawler-requests/rust-curl-impersonate" }
+any-requests-rust-curl-impersonate = { git = "https://github.com/any-requests/any-requests-rust-curl-impersonate" }
 ```
 
-其它语言从 [Releases](https://github.com/crawler-requests/rust-curl-impersonate/releases)
+其它语言从 [Releases](https://github.com/any-requests/any-requests-rust-curl-impersonate/releases)
 下载归档——18 个平台，每个都同时含动态库与静态库、`include/rci.h`、
 `python/demo.py` 和 `USING_THIS_ARCHIVE.md`：
 
@@ -70,7 +70,7 @@ python3 bindings/ffi/python/demo.py chrome150 https://tls.peet.ws/api/all
 ```
 
 Python `ctypes` demo 返回 HTTP 200、`h2`、`Chrome/150.0.0.0` 的 UA 与 JA4。
-`rci.h` 是契约；C ABI 版本为 2，所有 v1 调用方保持可用。
+`rci.h` 是契约；C ABI 版本为 10，所有 v1 调用方保持可用。
 
 ## 用法
 
@@ -85,6 +85,7 @@ println!("{}", response.status());
 
 `Profile::find` 接受 `profile::TARGETS`（48 个预设）里的任何名字，也接受指纹库里
 的记录名。`Client::get` 走 HTTP/2。带 QUIC 配置的预设用 `Client::http3_get`
+（或任意 method 的 `Client::http3_request`，可带 headers、cookies 与 body）
 发 HTTP/3，`Client::http3_endpoint` 是那条路径绑定的端点：HTTP/3 SETTINGS、
 传输参数、HTTP/3 请求头、连接 ID 长度，以及初始包号策略（Chrome 145/146/150
 为 1；Firefox 147 为 Neqo 的 1..=1024 分布）。协商到 HTTP/3 之后，
@@ -124,14 +125,14 @@ HTTP/3 时会直接报错，而不是悄悄退回。
 
 ## 指纹库
 
-`fingerprint` 模块把真实客户端的抓包做成数据记录。内置库有 **242 条基础记录
-与 49 个别名**，覆盖 28 个家族：Go、Python
+`fingerprint` 模块把真实客户端的抓包做成数据记录。内置库有 **243 条基础记录
+与 69 个别名**，覆盖 28 个家族：Go、Python
 （`requests`/`urllib`/`aiohttp`/`httpx`/`http.client`）、libcurl + OpenSSL、
 JDK `HttpClient`/`HttpsURLConnection`、Node.js（`https`/`http2`/`fetch`）、
 Bun、Deno、PHP（curl/streams）、Ruby `Net::HTTP`、GNU Wget（GnuTLS）、
 Perl LWP、OpenSSL `s_client`、Erlang/OTP `ssl`、Dart `dart:io`、.NET
 `HttpClient`、Rust reqwest + rustls；本机真实浏览器进程实测的 Chromium 156/157、
-Chrome 158–160（含 Canary）与 Firefox 158–162；来自 `bogdanfinn/tls-client`
+Chrome 158–161（含 Canary）与 Firefox 158–162；来自 `bogdanfinn/tls-client`
 ClientHello 定义并真实抓包的 Chrome 103–152、Firefox 102–148、Safari 15–26
 （macOS/iOS/iPad）、Cloudflare 自定义 profile、Brave、Opera、Android
 应用/OkHttp（Android 7–13、Mesh、ConfirmedAndroid、Nike、Zalando）和 iOS
@@ -249,7 +250,7 @@ crate 自己的 `Client`（同步上下文里的私有 tokio runtime），Bearer
 
 保真度描述记录与抓包有多接近：**exact** 表示每个 cipher、扩展、签名算法、
 HTTP/2 或 QUIC 参数都一致；**close** 表示这个构建发不出某项、记录里已写明；
-**partial** 表示缺得较多，形状已明显不同。全库 185 条基础记录为 exact，
+**partial** 表示缺得较多，形状已明显不同。全库 186 条基础记录为 exact，
 17 条 close，40 条 partial。
 
 | 记录 | 客户端 | fidelity |
@@ -328,8 +329,8 @@ key share 都会报错。别名只改元数据，线路设置始终来自被指�
 每条记录的 `source` 都指向产生它的那份原始回显（如
 `tls.peet.ws capture, tools/capture/raw/chromium157.json`）。
 `tools/gen_fingerprints.py` 只读 `tools/capture/raw/` 下的抓包，重跑即可得到
-同一份库。`python3 -I tools/audit_provenance.py` 报告 **242 条基础记录、
-0 个问题**，242 条全部与各自抓包核对，所有别名都解析到抓包记录或预置。
+同一份库。`python3 -I tools/audit_provenance.py` 报告 **243 条基础记录、
+0 个问题**，243 条全部与各自抓包核对，所有别名都解析到抓包记录或预置。
 31 条记录来自本地 socket 而非服务端，记录里已注明。逐条审计见
 `goal-evidence/real-provenance.txt`。
 
@@ -479,7 +480,7 @@ btls-sys 会读取，本 crate 的 `build.rs` 再从生成的 bindings 里探测
 - **padding (21)**：vendored 补丁按抓包的实测长度固定它（含 `omit`），记录保持
   抓包形状。只有换成原版 BoringSSL 的构建才退回 256–511 字节法则，记录的
   `deviations` 会写明这一项。
-- **HTTP/3** 只由 `Client::http3_get` 发送。第一个 Initial 的包号由预设策略决定：
+- **HTTP/3** 由 `Client::http3_get` / `Client::http3_request` 发送。第一个 Initial 的包号由预设策略决定：
   Chrome 145/146/150 为 1，Firefox 147 的 `-1` 落在 1..=1024。`15:AUTO` 的源
   连接 ID 与头部 Source Connection ID 是同一串字节。`active_connection_id_limit`
   （0x0e）按预设值通告，quinn 的连接 ID 队列同步扩容（Firefox 147 通告 8，
@@ -492,7 +493,7 @@ btls-sys 会读取，本 crate 的 `build.rs` 再从生成的 bindings 里探测
 
 | 预设 | 回显检查 |
 |---|---|
-| `chrome150` | JA4 `t13d1515h2`，首个 cipher 为 GREASE，曲线 `X25519MLKEM768:X25519:P-256:P-384`，扩展 65037（ECH）与 17613（ALPS 新 codepoint），HTTP/2 SETTINGS `1:65536;2:0;4:6291456;6:262144`。该预设没有设置 HTTP/2 伪头顺序。UA `Chrome/150.0.0.0` |
+| `chrome150` | JA4 `t13d1516h2`，首个 cipher 为 GREASE，曲线 `X25519MLKEM768:X25519:P-256:P-384`，扩展 65037（ECH）、17613（ALPS 新 codepoint）与 Chrome 的 `m,a,s,p` 伪头顺序，HTTP/2 SETTINGS `1:65536;2:0;4:6291456;6:262144`。UA `Chrome/150.0.0.0` |
 | `firefox133` | 扩展顺序 `0-23-65281-10-11-35-16-5-34-51-43-13-45-28-27-65037` 逐项一致，包括 delegated credentials (34)、record_size_limit (28) 与 compress_certificate (27)；曲线含 `X25519MLKEM768`、`P-521`、`ffdhe2048`、`ffdhe3072`；HTTP/2 SETTINGS `1:65536;2:0;4:131072;5:16384`，伪头 `m,p,a,s` |
 | `safari180` | HTTP/2 SETTINGS `2:0;3:100;4:2097152;8:1;9:1`，含 `ENABLE_CONNECT_PROTOCOL` 与 `NO_RFC7540_PRIORITIES`，伪头 `m,s,a,p`，曲线 `X25519:P-256:P-384:P-521` |
 
@@ -518,7 +519,7 @@ btls-sys 会读取，本 crate 的 `build.rs` 再从生成的 bindings 里探测
 ## 其他语言
 
 仓库内的 `bindings/ffi` 把本 crate 暴露成 C ABI 共享库（`cdylib` + `rci.h`），
-Python/Node/Go/Java/C++ 等都可以直接链接。ABI 版本为 **4**，共 **27 个函数**——
+Python/Node/Go/Java/C++ 等都可以直接链接。ABI 版本为 **10**，共 **51 个函数**——
 封装作者按图索骥的逐函数完整参考是 [docs/native-api.md](docs/native-api.md)，
 它由 `rci.h`、`abi-lock.json`、`abi-shapes.json` 与 Rust 文档注释生成，CI 保证不落后。
 
@@ -527,8 +528,13 @@ Python/Node/Go/Java/C++ 等都可以直接链接。ABI 版本为 **4**，共 **2
 | 库信息 | `rci_version()`、`rci_targets()`、`rci_profiles()`、`rci_profile_info(profile)` |
 | 句柄 | `rci_client_new(profile)`、`rci_client_new_with_options(profile, json)`、`rci_client_free(handle)`、`rci_client_profile(handle)`、`rci_last_error()` |
 | 请求 | `rci_request(handle, method, url, body, len)`、`rci_request_with(...)`、`rci_request_with_options(...)`、`rci_request_stream(...)`、`rci_get(profile, url)`、`rci_http3_get(profile, addr, host, path)` |
+| 流式上传、后台任务 | `rci_request_upload(handle, method, url, options_json, read, userdata)`、`rci_request_start(...)`、`rci_request_poll(job)`、`rci_request_job_free(job)` |
+| 写 cookie jar | `rci_client_set_cookie(handle, cookie_json)`、`rci_client_delete_cookies(handle, selector_json)`、`rci_cookie_header(handle, url, options_json)` |
+| WebSocket 帧 | `rci_websocket_send_kind(handle, payload, len, kind_json)`、`rci_websocket_close_with(handle, code, reason)`；`rci_websocket_recv` 现在带回 close code/reason |
 | WebSocket | `rci_websocket_open(handle, url, headers_json)`、`rci_websocket_send(handle, payload, len, binary)`、`rci_websocket_recv(handle)`、`rci_websocket_close(handle)` |
 | 内省 | `rci_client_last_headers(handle)`、`rci_client_activity(handle)`、`rci_client_cookies(handle)`、`rci_client_options(handle)` |
+| FTP / FTPS | `rci_ftp_get(profile, url, user, password, ca_pem)`——用该预置的 ClientHello 在控制通道与数据通道上下载文件（`ftp://` 明文、`ftps://` 隐式 TLS、`ftpes://` 显式 TLS） |
+| 非 HTTP 协议 | `rci_protocol_run(profile, url, action_json, ca_pem)`——`smtp(s)://`、`imap(s)://`、`pop3(s)://`、`ldap(s)://`、`mqtt(s)://`、`rtsp(s)://`（STARTTLS 或隐式 TLS）；以及 `rci_tls_connect`/`_read`/`_write`/`_shutdown`/`_free` 供自定义协议 |
 | 注册与内存 | `rci_load_fingerprints(json)`、`rci_string_free(text)` |
 
 响应是 JSON 对象（`status`、`version`、`url`、`headers`、`body`、`body_is_text`）。
@@ -537,12 +543,12 @@ Python/Node/Go/Java/C++ 等都可以直接链接。ABI 版本为 **4**，共 **2
 `rci_get`。返回的字符串归库所有，必须 `rci_string_free`；句柄用 `rci_client_free`。
 
 每个 release 归档都带 9 套现成封装，各自带测试：`python/rci_bindings.py`
-（ctypes，加载时读 `rci.h` 套用 27 条签名）、`java/`（独立 Maven 工程，JNA，
-16 个 JUnit 测试）、`go/`（cgo，13 个测试）、`node/rci.js`（koffi，13 项检查）、
-`php/rci.php`（PHP 7.4+ FFI，30 项检查）、`include/rci.hpp`（header-only
-C++17，29 项检查）、`ruby/rci.rb`（Fiddle，30 项检查）、`csharp/Rci.cs`
-（P/Invoke，29 项检查）、`dart/lib/rci.dart`（`dart:ffi` + `package:ffi`，
-28 项检查）。全部在 CI 里对离线测试服务器跑通。函数级细节见
+（ctypes，加载时读 `rci.h` 套用头文件里的全部签名；另带 `Job`、`AsyncClient`、`WebSocket` 与 `stream()`）、`java/`（独立 Maven 工程，JNA，
+22 个 JUnit 测试）、`go/`（cgo，19 个测试）、`node/rci.js`（koffi，23 项检查）、
+`php/rci.php`（PHP 7.4+ FFI，42 项检查）、`include/rci.hpp`（header-only
+C++17，46 项检查）、`ruby/rci.rb`（Fiddle，52 项检查）、`csharp/Rci.cs`
+（P/Invoke，50 项检查）、`dart/lib/rci.dart`（`dart:ffi` + `package:ffi`，
+40 项检查）。全部在 CI 里对离线测试服务器跑通。函数级细节见
 [bindings/ffi/README.md](bindings/ffi/README.md)；逐语言接法见
 [docs/embedding.md](docs/embedding.md)；在本库之上写封装见
 [docs/wrapper-guide.md](docs/wrapper-guide.md)。
@@ -550,22 +556,22 @@ C++17，29 项检查）、`ruby/rci.rb`（Fiddle，30 项检查）、`csharp/Rci
 ## 给 AI agent
 
 入口是一个 URL：
-**<https://crawler-requests.github.io/rust-curl-impersonate/agent.md>**
-（机器可读版：<https://crawler-requests.github.io/rust-curl-impersonate/agent.openapi.yaml>）。
+**<https://any-requests.github.io/any-requests-rust-curl-impersonate/agent.md>**
+（机器可读版：<https://any-requests.github.io/any-requests-rust-curl-impersonate/agent.openapi.yaml>）。
 它把 C ABI 契约、每种语言的操作步骤、可下载的封装文件和验证方法收在一处，
 所有链接都不需要登录。同一份 skill 也发布成站点上的插件市场，一条命令就能装：
 
 ```sh
-claude plugin marketplace add https://crawler-requests.github.io/rust-curl-impersonate/.claude-plugin/marketplace.json
-claude plugin install rust-curl-impersonate-native@rust-curl-impersonate
+claude plugin marketplace add https://any-requests.github.io/any-requests-rust-curl-impersonate/.claude-plugin/marketplace.json
+claude plugin install rust-curl-impersonate-native@any-requests-rust-curl-impersonate
 ```
 
 装好后 agent 会自己按目标平台下载归档、校验 ABI、从头文件生成声明、复用现成
 封装，并用真实指纹证明接入成功。也可以改用 skill 仓库的 git 源：
 
 ```sh
-claude plugin marketplace add crawler-requests/rust-curl-impersonate-skills
-claude plugin install rust-curl-impersonate-native@rust-curl-impersonate-skills
+claude plugin marketplace add any-requests/any-requests-rust-curl-impersonate-skills
+claude plugin install rust-curl-impersonate-native@any-requests-rust-curl-impersonate-skills
 ```
 
 ## 与参考项目的覆盖对比
@@ -608,15 +614,15 @@ C 编译器与 cmake，耗时几分钟。
   armeabi-v7a、x86_64、x86）与 iOS（arm64、模拟器 arm64/x86_64）——打成
   `rust-curl-impersonate-ffi-<version>-<target>.tar.gz`（Windows 为 `.zip`，
   内含 `lib/`、`include/rci.h`、`bin/echo`、LICENSE 与绑定 README），汇总
-  `SHA256SUMS` 后发布；所有目标都构建成功才发布。最新为 `v0.3.0`：
-  <https://github.com/crawler-requests/rust-curl-impersonate/releases>。
+  `SHA256SUMS` 后发布；所有目标都构建成功才发布。最新为 `v0.4.0`：
+  <https://github.com/any-requests/any-requests-rust-curl-impersonate/releases>。
 
 本地复现某个平台的产物：
 
 ```bash
-cargo build --release -p rust-curl-impersonate --example echo --target <triple>
+cargo build --release -p any-requests-rust-curl-impersonate --example echo --target <triple>
 cargo build --release -p rust-curl-impersonate-ffi --target <triple>
-python3 scripts/package_artifact.py --target <triple> --version 0.3.0 --out dist
+python3 scripts/package_artifact.py --target <triple> --version 0.4.0 --out dist
 ```
 
 BoringSSL 由 `btls-sys` 在编译期用 CMake 构建，因此每个目标都需要对应的
@@ -624,8 +630,8 @@ C/C++ 工具链：Linux aarch64 用 `gcc/g++-aarch64-linux-gnu`，Linux musl 用
 （`zig cc`/`zig c++`，关闭 `crt-static`），Android 用 NDK，macOS/Windows 用
 各自的原生工具链。
 
-**下游怎么用**：Rust 项目直接 `rust-curl-impersonate = { path = "..." }` 或
-`{ git = "https://github.com/crawler-requests/rust-curl-impersonate" }`，不需要
+**下游怎么用**：Rust 项目直接 `any-requests-rust-curl-impersonate = { path = "..." }` 或
+`{ git = "https://github.com/any-requests/any-requests-rust-curl-impersonate" }`，不需要
 任何 patch 或额外 vendor 配置；其他语言直接下载对应平台的 release 压缩包，链接
 `lib/` 里的库并 `#include "rci.h"`。crates.io 发布是另一回事：registry 不接受
 path 依赖，届时需要把 `vendor/` 下的修改上游化；GitHub Releases 的二进制分发

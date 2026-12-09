@@ -7,18 +7,18 @@
 // both read from them so a change lands everywhere.
 
 export const palette = {
-  paper: "#faf9f5",
-  paperRaised: "#f2f0e8",
-  ink: "#191917",
-  inkSoft: "#3d3b36",
-  inkMuted: "#6b6862",
-  line: "#e2ded2",
+  paper: "#f7f3ea",
+  paperRaised: "#efe8d9",
+  ink: "#221f1a",
+  inkSoft: "#413d35",
+  inkMuted: "#6f685d",
+  line: "#ddd3c1",
   accent: "#d97757",
   accentSoft: "#f3e4dc",
   accentInk: "#8f4a30",
-  code: "#1d1c1a",
+  code: "#231f1a",
   codeInk: "#ece8dd",
-  ok: "#3f7d5a",
+  ok: "#6b8a52",
 } as const;
 
 export const fonts = {

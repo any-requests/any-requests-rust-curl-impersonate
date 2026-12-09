@@ -15,7 +15,7 @@ import { fmt, useMessages } from "../i18n";
 // A failed fetch (offline, rate limited, blocked) leaves the last known count
 // in place, or no count at all if there never was one; the badge stays.
 
-const REPO = "crawler-requests/rust-curl-impersonate";
+const REPO = "any-requests/any-requests-rust-curl-impersonate";
 const URL = `https://github.com/${REPO}`;
 
 // One decimal below ten thousand reads precisely ("4.3k"); above that the

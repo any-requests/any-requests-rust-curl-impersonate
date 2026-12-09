@@ -4,18 +4,18 @@
  * small print. */
 
 :root {
-  --paper: #faf9f5;
-  --paper-raised: #f2f0e8;
-  --ink: #191917;
-  --ink-soft: #3d3b36;
-  --ink-muted: #6b6862;
-  --line: #e2ded2;
+  --paper: #f7f3ea;
+  --paper-raised: #efe8d9;
+  --ink: #221f1a;
+  --ink-soft: #413d35;
+  --ink-muted: #6f685d;
+  --line: #ddd3c1;
   --accent: #d97757;
   --accent-soft: #f3e4dc;
   --accent-ink: #8f4a30;
-  --code: #1d1c1a;
+  --code: #231f1a;
   --code-ink: #ece8dd;
-  --ok: #3f7d5a;
+  --ok: #6b8a52;
 
   --font-display: "Tiempos Headline", "Iowan Old Style", "Palatino Linotype",
     Georgia, serif;
@@ -1513,7 +1513,7 @@ body {
 }
 
 .anatomy__cell--gcm {
-  background: #8c9a7a;
+  background: #9aa46f;
 }
 
 .anatomy__cell--cbc {
@@ -1521,7 +1521,7 @@ body {
 }
 
 .anatomy__cell--dhe {
-  background: #7d8f9a;
+  background: #a08f8a;
 }
 
 .anatomy__cell--rsa {
@@ -2347,7 +2347,7 @@ body {
 }
 
 .limits__state--ok {
-  background: #e8efe9;
+  background: #eef1e2;
   color: var(--ok);
 }
 
@@ -2783,7 +2783,7 @@ body {
 
 .suite__kind--gcm,
 .suite__fill--gcm {
-  background: #8c9a7a;
+  background: #9aa46f;
 }
 
 .suite__kind--cbc,
@@ -2793,7 +2793,7 @@ body {
 
 .suite__kind--dhe,
 .suite__fill--dhe {
-  background: #7d8f9a;
+  background: #a08f8a;
 }
 
 .suite__kind--rsa,
@@ -2929,7 +2929,7 @@ body {
 }
 
 .verify__badge--ok {
-  background: #e8efe9;
+  background: #eef1e2;
   color: var(--ok);
 }
 
@@ -3081,7 +3081,7 @@ body {
 }
 
 .split__fill--alt {
-  background: #8c9a7a;
+  background: #9aa46f;
 }
 
 .split__count {

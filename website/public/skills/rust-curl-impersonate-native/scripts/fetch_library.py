@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download and verify the rust-curl-impersonate C ABI archive for this host.
+"""Download and verify the any-requests-rust-curl-impersonate C ABI archive for this host.
 
     python3 fetch_library.py                     # newest release, this host
     python3 fetch_library.py --version 0.3.0     # a specific release
@@ -40,7 +40,7 @@ import urllib.error
 import urllib.request
 import zipfile
 
-REPO = "crawler-requests/rust-curl-impersonate"
+REPO = "any-requests/any-requests-rust-curl-impersonate"
 API = "https://api.github.com/repos/%s/releases" % REPO
 DOWNLOAD = "https://github.com/%s/releases/download" % REPO
 # A slow link is not an error. Five minutes covers 19 MB at ~65 KB/s.

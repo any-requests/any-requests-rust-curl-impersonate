@@ -1,6 +1,6 @@
-# rust-curl-impersonate
+# any-requests-rust-curl-impersonate
 
-[简体中文](README.zh-CN.md) · [Docs site](https://crawler-requests.github.io/rust-curl-impersonate/)
+[简体中文](README.zh-CN.md) · [Docs site](https://any-requests.github.io/any-requests-rust-curl-impersonate/)
 
 A Rust rewrite of [lexiforest/curl-impersonate](https://github.com/lexiforest/curl-impersonate):
 send a **real client's handshake** — the TLS ClientHello, the HTTP/2 settings,
@@ -30,9 +30,9 @@ repository's `vendor/`, and a path or git dependency carries them along.
 | Number | What it is |
 |---|---|
 | **48** | curl-impersonate browser presets, all usable — including Chrome 150–152, Firefox 153–155, Safari 260/270, OkHttp and Tor |
-| **242** | captured client records + 49 aliases across 28 client families (Chrome 58–160, Firefox 121–162, Safari, iOS, Android and language runtimes) |
-| **185** | of those records reproduce their capture byte for byte (`exact`); every other one names the field it cannot send |
-| **17** | functions in the C ABI shared library, prebuilt for 18 platforms |
+| **243** | captured client records + 69 aliases across 28 client families (Chrome 58–161, Firefox 55–162, Safari, iOS, Android and language runtimes) |
+| **186** | of those records reproduce their capture byte for byte (`exact`); every other one names the field it cannot send |
+| **51** | functions in the C ABI shared library, prebuilt for 18 platforms |
 | **9** | ready-made language bindings shipped in every release archive: Python, Java, Go, Node, PHP, C++, Ruby, C#/.NET, Dart |
 
 ## Contents
@@ -61,11 +61,11 @@ Rust:
 
 ```toml
 [dependencies]
-rust-curl-impersonate = { git = "https://github.com/crawler-requests/rust-curl-impersonate" }
+any-requests-rust-curl-impersonate = { git = "https://github.com/any-requests/any-requests-rust-curl-impersonate" }
 ```
 
 Other languages download an archive from
-[Releases](https://github.com/crawler-requests/rust-curl-impersonate/releases)
+[Releases](https://github.com/any-requests/any-requests-rust-curl-impersonate/releases)
 — 18 platforms, each with both the shared and the static library,
 `include/rci.h`, `python/demo.py` and `USING_THIS_ARCHIVE.md`:
 
@@ -75,8 +75,8 @@ python3 bindings/ffi/python/demo.py chrome150 https://tls.peet.ws/api/all
 ```
 
 The Python `ctypes` demo returns HTTP 200, `h2`, the `Chrome/150.0.0.0` UA and
-the JA4. `rci.h` is the contract; the C ABI is at version 2 and every
-version-1 caller keeps working.
+the JA4. `rci.h` is the contract; the C ABI is at version 10 and every
+caller from versions 1 through 9 keeps working.
 
 ## Usage
 
@@ -91,7 +91,8 @@ println!("{}", response.status());
 
 `Profile::find` accepts any name in `profile::TARGETS` (the 48 presets) and any
 record name from the fingerprint library. `Client::get` uses HTTP/2. Presets
-with a QUIC profile send over HTTP/3 with `Client::http3_get`, and
+with a QUIC profile send over HTTP/3 with `Client::http3_get` (or
+`Client::http3_request` for any method, with headers, cookies and a body), and
 `Client::http3_endpoint` is the endpoint that path binds: HTTP/3 SETTINGS,
 transport parameters, HTTP/3 headers, connection-id length, and the initial
 packet number policy (Chrome 145/146/150 use 1; Firefox 147 uses Neqo's
@@ -143,13 +144,13 @@ filtered.
 ## The fingerprint library
 
 The `fingerprint` module turns captures of real clients into data records. The
-embedded library holds **242 base records and 49 aliases** across 28 families:
+embedded library holds **243 base records and 69 aliases** across 28 families:
 Go, Python (`requests`/`urllib`/`aiohttp`/`httpx`/`http.client`), libcurl +
 OpenSSL, the JDK `HttpClient`/`HttpsURLConnection`, Node.js
 (`https`/`http2`/`fetch`), Bun, Deno, PHP (curl/streams), Ruby `Net::HTTP`,
 GNU Wget (GnuTLS), Perl LWP, OpenSSL `s_client`, Erlang/OTP `ssl`, Dart
 `dart:io`, .NET `HttpClient`, Rust reqwest + rustls; Chromium 156/157,
-Chrome 158–160 (Canary included) and Firefox 158–162 from real browser
+Chrome 158–161 (Canary included) and Firefox 158–162 from real browser
 processes on this machine; Chrome 103–152, Firefox 102–148, Safari 15–26
 (macOS/iOS/iPad), the Cloudflare profile, Brave, Opera, Android apps/OkHttp
 (Android 7–13, Mesh, ConfirmedAndroid, Nike, Zalando) and iOS apps (Confirmed,
@@ -283,7 +284,7 @@ Fidelity says how closely a record reproduces its capture: **exact** means
 every cipher, extension, signature algorithm and HTTP/2 or QUIC parameter
 matches; **close** means something this build cannot send was dropped and the
 record names it; **partial** means enough is missing that the shape is visibly
-different. Across the library 185 base records are exact, 17 close and 40
+different. Across the library 186 base records are exact, 17 close and 40
 partial.
 
 | Record | Client | fidelity |
@@ -365,7 +366,7 @@ Every record's `source` points at the raw echo that produced it
 (`tls.peet.ws capture, tools/capture/raw/chromium157.json`, for instance).
 `tools/gen_fingerprints.py` reads only captures under `tools/capture/raw/`, and
 re-running reproduces the same library. `python3 -I tools/audit_provenance.py`
-reports **242 base records, 0 problems**, all 242 records checked against their
+reports **243 base records, 0 problems**, all 243 records checked against their
 capture, and every alias resolving to a capture or a preset. 31 records were
 measured from a local socket rather than a server and say so. The per-record
 audit is `goal-evidence/real-provenance.txt`.
@@ -541,7 +542,7 @@ of the record claiming `exact`. The evidence is
   (`omit` included), so a record keeps its captured shape. Only a build that
   swaps in a stock BoringSSL falls back to BoringSSL's 256–511 byte rule, and
   the deviation says so.
-- **HTTP/3** is sent only by `Client::http3_get`. The first Initial's packet
+- **HTTP/3** is sent by `Client::http3_get` / `Client::http3_request`. The first Initial's packet
   number is the preset's policy: Chrome 145/146/150 use 1, Firefox 147's `-1`
   lands in 1..=1024. `15:AUTO`'s source connection ID is the same bytes as the
   header's. `active_connection_id_limit` (0x0e) is sent at the preset value and
@@ -555,7 +556,7 @@ of the record claiming `exact`. The evidence is
 
 | Preset | Echo check |
 |---|---|
-| `chrome150` | JA4 `t13d1515h2`, first cipher is GREASE, curves `X25519MLKEM768:X25519:P-256:P-384`, extensions 65037 (ECH) and 17613 (new ALPS codepoint), HTTP/2 SETTINGS `1:65536;2:0;4:6291456;6:262144`. The preset sets no HTTP/2 pseudo-header order. UA `Chrome/150.0.0.0` |
+| `chrome150` | JA4 `t13d1516h2`, first cipher is GREASE, curves `X25519MLKEM768:X25519:P-256:P-384`, extensions 65037 (ECH), 17613 (new ALPS codepoint) and Chrome's `m,a,s,p` pseudo-header order, HTTP/2 SETTINGS `1:65536;2:0;4:6291456;6:262144`. UA `Chrome/150.0.0.0` |
 | `firefox133` | Extension order `0-23-65281-10-11-35-16-5-34-51-43-13-45-28-27-65037` matches item by item, including delegated credentials (34), record_size_limit (28) and compress_certificate (27); curves include `X25519MLKEM768`, `P-521`, `ffdhe2048`, `ffdhe3072`; HTTP/2 SETTINGS `1:65536;2:0;4:131072;5:16384`, pseudo-headers `m,p,a,s` |
 | `safari180` | HTTP/2 SETTINGS `2:0;3:100;4:2097152;8:1;9:1`, including `ENABLE_CONNECT_PROTOCOL` and `NO_RFC7540_PRIORITIES`, pseudo-headers `m,s,a,p`, curves `X25519:P-256:P-384:P-521` |
 
@@ -582,8 +583,8 @@ JA4 and nothing else, so the gates now sweep the whole library:
 ## Other languages
 
 `bindings/ffi` exposes the crate as a C ABI shared library (`cdylib` + `rci.h`),
-which Python/Node/Go/Java/C++ and others link directly. The ABI is version 4,
-**27 functions** — the complete, per-function reference a wrapper implements
+which Python/Node/Go/Java/C++ and others link directly. The ABI is version 10,
+**51 functions** — the complete, per-function reference a wrapper implements
 against is [docs/native-api.md](docs/native-api.md), generated from `rci.h`,
 `abi-lock.json`, `abi-shapes.json` and the Rust docs and kept current by CI.
 
@@ -592,8 +593,13 @@ against is [docs/native-api.md](docs/native-api.md), generated from `rci.h`,
 | library | `rci_version()`, `rci_targets()`, `rci_profiles()`, `rci_profile_info(profile)` |
 | handle | `rci_client_new(profile)`, `rci_client_new_with_options(profile, json)`, `rci_client_free(handle)`, `rci_client_profile(handle)`, `rci_last_error()` |
 | requests | `rci_request(handle, method, url, body, len)`, `rci_request_with(...)`, `rci_request_with_options(...)`, `rci_request_stream(...)`, `rci_get(profile, url)`, `rci_http3_get(profile, addr, host, path)` |
+| upload, background jobs | `rci_request_upload(handle, method, url, options_json, read, userdata)`, `rci_request_start(...)`, `rci_request_poll(job)`, `rci_request_job_free(job)` |
+| cookie jar writes | `rci_client_set_cookie(handle, cookie_json)`, `rci_client_delete_cookies(handle, selector_json)`, `rci_cookie_header(handle, url, options_json)` |
+| WebSocket frames | `rci_websocket_send_kind(handle, payload, len, kind_json)`, `rci_websocket_close_with(handle, code, reason)`; `rci_websocket_recv` now reports the close code and reason |
 | WebSocket | `rci_websocket_open(handle, url, headers_json)`, `rci_websocket_send(handle, payload, len, binary)`, `rci_websocket_recv(handle)`, `rci_websocket_close(handle)` |
 | introspection | `rci_client_last_headers(handle)`, `rci_client_activity(handle)`, `rci_client_cookies(handle)`, `rci_client_options(handle)` |
+| FTP / FTPS | `rci_ftp_get(profile, url, user, password, ca_pem)` — download over FTP (`ftp://`), implicit TLS (`ftps://`) or explicit TLS (`ftpes://`), with the profile's ClientHello on both channels |
+| non-HTTP protocols | `rci_protocol_run(profile, url, action_json, ca_pem)` — `smtp(s)://`, `imap(s)://`, `pop3(s)://`, `ldap(s)://`, `mqtt(s)://`, `rtsp(s)://` (STARTTLS or implicit TLS), plus `rci_tls_connect`/`_read`/`_write`/`_shutdown`/`_free` for a protocol of your own |
 | registration, memory | `rci_load_fingerprints(json)`, `rci_string_free(text)` |
 
 Responses are JSON objects (`status`, `version`, `url`, `headers`, `body`,
@@ -604,12 +610,12 @@ call `rci_get` in a hot loop. All returned strings are owned by the library and
 must be freed with `rci_string_free`; a handle with `rci_client_free`.
 
 Nine ready-made bindings ship in every release archive, each with its own tests:
-`python/rci_bindings.py` (ctypes, reads `rci.h` at load time and applies all 27
-signatures), `java/` (standalone Maven project, JNA, 16 JUnit tests), `go/` (cgo,
-13 tests), `node/rci.js` (koffi, 13 checks), `php/rci.php` (PHP 7.4+ FFI, 30
-checks), `include/rci.hpp` (header-only C++17, 29 checks), `ruby/rci.rb` (Fiddle,
-30 checks), `csharp/Rci.cs` (P/Invoke, 29 checks) and `dart/lib/rci.dart`
-(`dart:ffi` + `package:ffi`, 28 checks). All run against the offline test server
+`python/rci_bindings.py` (ctypes, reads `rci.h` at load time and applies every
+signature it declares; also ships `Job`, `AsyncClient`, `WebSocket` and `stream()`), `java/` (standalone Maven project, JNA, 22 JUnit tests), `go/` (cgo,
+19 tests), `node/rci.js` (koffi, 23 checks), `php/rci.php` (PHP 7.4+ FFI, 42
+checks), `include/rci.hpp` (header-only C++17, 46 checks), `ruby/rci.rb` (Fiddle,
+52 checks), `csharp/Rci.cs` (P/Invoke, 50 checks) and `dart/lib/rci.dart`
+(`dart:ffi` + `package:ffi`, 40 checks). All run against the offline test server
 in CI. Function-level detail: [bindings/ffi/README.md](bindings/ffi/README.md), the full
 reference: [docs/native-api.md](docs/native-api.md);
 per-language walkthrough: [docs/embedding.md](docs/embedding.md); writing a
@@ -618,16 +624,16 @@ wrapper on top of this library: [docs/wrapper-guide.md](docs/wrapper-guide.md).
 ## For AI agents
 
 The entry point is a URL:
-**<https://crawler-requests.github.io/rust-curl-impersonate/agent.md>**
+**<https://any-requests.github.io/any-requests-rust-curl-impersonate/agent.md>**
 (machine-readable index:
-<https://crawler-requests.github.io/rust-curl-impersonate/agent.openapi.yaml>).
+<https://any-requests.github.io/any-requests-rust-curl-impersonate/agent.openapi.yaml>).
 It collects the C ABI contract, per-language steps, downloadable binding files
 and verification methods in one place, with no login required. The same skill is
 also published as a plugin marketplace on the site:
 
 ```sh
-claude plugin marketplace add https://crawler-requests.github.io/rust-curl-impersonate/.claude-plugin/marketplace.json
-claude plugin install rust-curl-impersonate-native@rust-curl-impersonate
+claude plugin marketplace add https://any-requests.github.io/any-requests-rust-curl-impersonate/.claude-plugin/marketplace.json
+claude plugin install rust-curl-impersonate-native@any-requests-rust-curl-impersonate
 ```
 
 Once installed the agent downloads the archive for its platform, checks the ABI,
@@ -636,8 +642,8 @@ the integration with a real fingerprint. The git source of the skills repository
 works too:
 
 ```sh
-claude plugin marketplace add crawler-requests/rust-curl-impersonate-skills
-claude plugin install rust-curl-impersonate-native@rust-curl-impersonate-skills
+claude plugin marketplace add any-requests/any-requests-rust-curl-impersonate-skills
+claude plugin install rust-curl-impersonate-native@any-requests-rust-curl-impersonate-skills
 ```
 
 ## Coverage against the reference project
@@ -647,7 +653,9 @@ The reference project [lexiforest/curl-impersonate](https://github.com/lexifores
 one more: `okhttp4_android`), its 10 HTTP/3-only fingerprints map one to one,
 and every controllable TLS/HTTP2/HTTP3 field has a matching method. The real
 gaps are only true ECH (this repository can send ECH grease only) and curl's
-non-HTTP protocol families. The reference project's curl command line, libcurl
+non-HTTP protocol families — though ABI 6's raw TLS calls let a fingerprint
+carry an FTP or SMTP STARTTLS connection too, so what is missing is curl's
+protocol *implementations*, not the fingerprint. The reference project's curl command line, libcurl
 C ABI, prebuilt binaries and official Python/Node bindings are delivery forms
 that this repository does not ship — the C ABI shared library here covers that
 role. The item-by-item matrix is in
@@ -689,15 +697,15 @@ The repository has two GitHub Actions workflows:
   `rust-curl-impersonate-ffi-<version>-<target>.tar.gz` (`.zip` for Windows,
   containing `lib/`, `include/rci.h`, `bin/echo`, LICENSE and the binding
   README), and publishes with `SHA256SUMS` only when every target builds. The
-  latest is `v0.3.0`:
-  <https://github.com/crawler-requests/rust-curl-impersonate/releases>.
+  latest is `v0.4.0`:
+  <https://github.com/any-requests/any-requests-rust-curl-impersonate/releases>.
 
 Reproduce one platform's artefact locally:
 
 ```bash
-cargo build --release -p rust-curl-impersonate --example echo --target <triple>
+cargo build --release -p any-requests-rust-curl-impersonate --example echo --target <triple>
 cargo build --release -p rust-curl-impersonate-ffi --target <triple>
-python3 scripts/package_artifact.py --target <triple> --version 0.3.0 --out dist
+python3 scripts/package_artifact.py --target <triple> --version 0.4.0 --out dist
 ```
 
 `btls-sys` builds BoringSSL with CMake at compile time, so every target needs a
@@ -706,8 +714,8 @@ matching C/C++ toolchain: `gcc/g++-aarch64-linux-gnu` for Linux aarch64, Zig
 and each platform's native toolchain for macOS/Windows.
 
 **For downstream users**: a Rust project depends with
-`rust-curl-impersonate = { path = "..." }` or
-`{ git = "https://github.com/crawler-requests/rust-curl-impersonate" }`, with no
+`any-requests-rust-curl-impersonate = { path = "..." }` or
+`{ git = "https://github.com/any-requests/any-requests-rust-curl-impersonate" }`, with no
 patch or extra vendor configuration; other languages download the release
 archive for their platform, link the library in `lib/` and `#include "rci.h"`.
 crates.io is a separate matter: the registry does not accept path dependencies,

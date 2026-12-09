@@ -4,7 +4,7 @@ import { PresetPicker } from "../components/PresetPicker";
 import { fillLink, useMessages } from "../i18n";
 import { WithCode, WithSlots } from "../components/WithCode";
 
-const REPO = "https://github.com/crawler-requests/rust-curl-impersonate";
+const REPO = "https://github.com/any-requests/any-requests-rust-curl-impersonate";
 
 // Interfaces a bundle sentence names. The values are what the page renders
 // for each `{slot}` the bundle leaves; a translator only moves the slots.

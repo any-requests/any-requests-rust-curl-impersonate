@@ -14,7 +14,7 @@ export interface FaqItem {
 
 export const zh = {
   meta: {
-    title: "rust-curl-impersonate · 真实客户端握手的 Rust 实现",
+    title: "any-requests-rust-curl-impersonate · 真实客户端握手的 Rust 实现",
     description:
       "curl-impersonate 的 Rust 实现。内置 {records} 条抓包记录，覆盖 Chrome、Firefox、Safari、Android、OkHttp、Cronet、WebView 与各语言运行时。",
   },
@@ -409,7 +409,7 @@ export const zh = {
         git: "# 方式一：作为 git 依赖（推荐，直接拿到最新提交）\n",
         abi: "# 方式二：下载预编译的 C ABI 共享库（给 Python / Node / Go / Java / C++）\n",
         archive: "# 每个归档都带 rci.h、librust_curl_impersonate_ffi.* 和 python/demo.py\n",
-        releases: "# 见 https://github.com/crawler-requests/rust-curl-impersonate/releases\n",
+        releases: "# 见 https://github.com/any-requests/any-requests-rust-curl-impersonate/releases\n",
       },
     },
     minimal: {

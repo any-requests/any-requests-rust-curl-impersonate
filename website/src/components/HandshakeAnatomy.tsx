@@ -135,7 +135,7 @@ export function HandshakeAnatomy({
       {sourcePath ? (
         <a
           className="anatomy__source"
-          href={`https://github.com/crawler-requests/rust-curl-impersonate/blob/main/${sourcePath}`}
+          href={`https://github.com/any-requests/any-requests-rust-curl-impersonate/blob/main/${sourcePath}`}
           target="_blank"
           rel="noreferrer noopener"
         >

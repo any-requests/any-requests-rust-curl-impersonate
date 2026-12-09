@@ -1,11 +1,11 @@
 {
  "generatedFrom": "src/fingerprint/builtin.json",
- "records": 242,
+ "records": 243,
  "counts": {
-  "ciphers": 4214,
-  "extensions": 3315,
-  "curves": 1108,
-  "sigalgs": 2366
+  "ciphers": 4229,
+  "extensions": 3334,
+  "curves": 1112,
+  "sigalgs": 2377
  },
  "handshakes": [
   {
@@ -7531,6 +7531,118 @@
     "initialWindowSize": 6291456
    },
    "http3": true,
+   "deviations": []
+  },
+  {
+   "name": "chrome161",
+   "family": "chrome",
+   "client": "Chrome for Testing Canary (headless)",
+   "version": "161.0.8196.0",
+   "platform": "linux",
+   "source": "tls.peet.ws capture, tools/capture/raw/chrome161.json",
+   "fidelity": "exact",
+   "ja4": "t13d1519h2_8daaf6152771_3d1b1b7bef36",
+   "ja4r": "t13d1519h2_002f,0035,009c,009d,1301,1302,1303,c013,c014,c02b,c02c,c02f,c030,cca8,cca9_0005,000a,000b,000d,0012,0017,001b,0023,0029,002b,002d,0033,12e0,44cd,ca34,fe0d,ff01_0904,0905,0906,0403,0804,0401,0503,0805,0501,0806,0601",
+   "minVersion": "1.2",
+   "maxVersion": "1.3",
+   "alpn": [
+    "h2",
+    "http/1.1"
+   ],
+   "ciphers": [
+    "TLS_AES_128_GCM_SHA256",
+    "TLS_AES_256_GCM_SHA384",
+    "TLS_CHACHA20_POLY1305_SHA256",
+    "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+    "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+    "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+    "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+    "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+    "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+    "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+    "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+    "TLS_RSA_WITH_AES_128_GCM_SHA256",
+    "TLS_RSA_WITH_AES_256_GCM_SHA384",
+    "TLS_RSA_WITH_AES_128_CBC_SHA",
+    "TLS_RSA_WITH_AES_256_CBC_SHA"
+   ],
+   "extensionOrder": [
+    "4832",
+    "16",
+    "17613",
+    "18",
+    "65037",
+    "23",
+    "27",
+    "51764",
+    "5",
+    "0",
+    "10",
+    "35",
+    "13",
+    "65281",
+    "43",
+    "11",
+    "51",
+    "45",
+    "41"
+   ],
+   "curves": [
+    "X25519MLKEM768",
+    "X25519",
+    "P-256",
+    "P-384"
+   ],
+   "keyShares": [
+    "X25519MLKEM768",
+    "X25519"
+   ],
+   "sigalgs": [
+    "mldsa44",
+    "mldsa65",
+    "mldsa87",
+    "ecdsa_secp256r1_sha256",
+    "rsa_pss_rsae_sha256",
+    "rsa_pkcs1_sha256",
+    "ecdsa_secp384r1_sha384",
+    "rsa_pss_rsae_sha384",
+    "rsa_pkcs1_sha384",
+    "rsa_pss_rsae_sha512",
+    "rsa_pkcs1_sha512"
+   ],
+   "grease": true,
+   "permuteExtensions": true,
+   "echGrease": true,
+   "alps": true,
+   "delegatedCredentials": 0,
+   "certCompression": [
+    "brotli"
+   ],
+   "padding": "omit",
+   "http2": {
+    "settings": [
+     {
+      "id": "1",
+      "value": "65536"
+     },
+     {
+      "id": "2",
+      "value": "0"
+     },
+     {
+      "id": "4",
+      "value": "6291456"
+     },
+     {
+      "id": "6",
+      "value": "262144"
+     }
+    ],
+    "pseudoOrder": "masp",
+    "windowUpdate": 15663105,
+    "initialWindowSize": 6291456
+   },
+   "http3": false,
    "deviations": []
   },
   {
