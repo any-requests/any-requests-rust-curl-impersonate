@@ -263,6 +263,48 @@ fn unsupported_socket() -> String {
     "no open WebSocket; call rci_websocket_open first".to_string()
 }
 
+/// Bind `$builder` to the named interface, or return an error where the
+/// transport has no way to do it.
+///
+/// The vendored wreq only implements the socket bind on platforms with
+/// `SO_BINDTODEVICE` / `IP_BOUND_IF`; on Windows and others its `interface`
+/// method does not exist, so the call has to be compiled out and the option
+/// reported rather than silently dropped.
+macro_rules! set_interface {
+    ($builder:expr, $interface:expr) => {{
+        #[cfg(any(
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "illumos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "solaris",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        ))]
+        {
+            $builder.interface($interface.clone())
+        }
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "illumos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "solaris",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        )))]
+        {
+            return Err(format!("interface is not supported on this platform: {}", $interface));
+        }
+    }};
+}
+
 fn json_error(message: impl Into<String>) -> String {
     let message = message.into();
     // The `kind` lets a binding raise the same exception type curl_cffi would
@@ -1096,7 +1138,7 @@ fn build_client(
         builder = builder.connect_timeout(Duration::from_millis(connect_timeout));
     }
     if let Some(interface) = options.interface.as_deref() {
-        builder = builder.interface(interface.to_string());
+        builder = set_interface!(builder, interface);
     }
     if let Some(dns) = options.dns.as_ref() {
         builder = builder.dns_servers(parse_dns_servers(&dns.list())?);
@@ -3663,7 +3705,7 @@ fn open_websocket(
                     builder = builder.proxy(proxy_with_auth(proxy, proxy_auth.as_ref())?);
                 }
                 if let Some(interface) = &options.interface {
-                    builder = builder.interface(interface.clone());
+                    builder = set_interface!(builder, interface);
                 }
                 if !options.protocols.is_empty() {
                     builder = builder.protocols(options.protocols.clone());
@@ -5796,7 +5838,7 @@ pub extern "C" fn rci_request_upload(
                     request = request.proxy(proxy_with_auth(proxy, proxy_auth.as_ref())?);
                 }
                 if let Some(interface) = &options.interface {
-                    request = request.interface(interface.clone());
+                    request = set_interface!(request, interface);
                 }
                 if options.http1_only == Some(true) {
                     request = request.set_version(rust_curl_impersonate::Version::HTTP_11);
@@ -6057,7 +6099,7 @@ pub extern "C" fn rci_request_stream_with_options(
                     request = request.proxy(proxy_with_auth(proxy, proxy_auth.as_ref())?);
                 }
                 if let Some(interface) = &options.interface {
-                    request = request.interface(interface.clone());
+                    request = set_interface!(request, interface);
                 }
                 if options.http1_only == Some(true) {
                     request = request.set_version(rust_curl_impersonate::Version::HTTP_11);
@@ -6629,7 +6671,7 @@ fn request_with_options_inner(
                 }
                 if let Some(interface) = &options.interface {
                     // The transport takes the bound interface per request.
-                    request = request.interface(interface.clone());
+                    request = set_interface!(request, interface);
                 }
                 if options.http1_only == Some(true) {
                     // Per-request HTTP/1.1: the transport honours the version

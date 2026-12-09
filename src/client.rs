@@ -787,7 +787,38 @@ impl ClientBuilder {
             builder = builder.connect_timeout(connect_timeout);
         }
         if let Some(interface) = self.interface.as_deref() {
-            builder = builder.interface(interface.to_string());
+            // The transport only implements the bind on platforms with
+            // SO_BINDTODEVICE / IP_BOUND_IF; elsewhere wreq has no
+            // `interface` method, so asking for one is a configuration error
+            // rather than a silently ignored option.
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            {
+                builder = builder.interface(interface.to_string());
+            }
+            #[cfg(not(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            )))]
+            return Err(arg_error(format!("interface is not supported on this platform: {interface}")));
         }
         if let Some(identity) = self.identity {
             builder = builder.tls_identity(identity);
