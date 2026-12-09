@@ -34,6 +34,26 @@ pub struct Response {
     res: http::Response<Body>,
 }
 
+/// The request as it was handed to the transport, kept on the response so a
+/// caller can report it (curl_cffi's `Response.request` and
+/// `CURLINFO_REQUEST_SIZE`).
+///
+/// `headers` is the final map: the client's default headers, `Host` (HTTP/1),
+/// proxy headers and cookies have been merged in. For HTTP/2/3 the request
+/// line and pseudo-headers are not in the map; `uri` is still the absolute
+/// URL.
+#[derive(Debug, Clone)]
+pub struct SentRequest {
+    /// The request method.
+    pub method: http::Method,
+    /// The absolute URL the request targeted.
+    pub uri: Uri,
+    /// The HTTP version the request was sent with.
+    pub version: Version,
+    /// The final request headers (defaults, `Host`, proxy and cookies).
+    pub headers: HeaderMap,
+}
+
 impl Response {
     #[inline]
     pub(super) fn new<B>(mut res: http::Response<B>, uri: Uri) -> Response
@@ -73,6 +93,15 @@ impl Response {
     #[inline]
     pub fn headers(&self) -> &HeaderMap {
         self.res.headers()
+    }
+
+    /// The request this response answered, as the transport sent it.
+    ///
+    /// Present on responses returned by this crate's client; `None` for a
+    /// response built by hand or by another service.
+    #[inline]
+    pub fn sent_request(&self) -> Option<&SentRequest> {
+        self.res.extensions().get::<SentRequest>()
     }
 
     /// Get a mutable reference to the [`HeaderMap`] of this [`Response`].

@@ -6,10 +6,41 @@
 //! this same resolver before it can open the proxy connection. A local SOCKS
 //! proxy resolves every name. The names in [`PolicyResolver::direct_queries`]
 //! are recorded inside the resolver that calls `getaddrinfo`.
+//!
+//! A client built with `dns` servers, or with a `doh_url`, resolves every name
+//! this resolver is asked for through that server instead of `getaddrinfo` —
+//! the same names `getaddrinfo` would have seen, the proxy host included. The
+//! lookups are plain DNS (UDP, retried over TCP on truncation) or DNS-over-
+//! HTTPS with the wire format from RFC 8484. The system resolver is left
+//! untouched in that mode, so [`PolicyResolver::direct_queries`] stays empty.
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
 use wreq::dns::{Addrs, GaiResolver, Name, Resolve, Resolving};
+use wreq::tls::trust::CertStore;
+use wreq::Client as WreqClient;
+
+const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const TYPE_A: u16 = 1;
+const TYPE_CNAME: u16 = 5;
+const TYPE_AAAA: u16 = 28;
+
+/// Host the connector resolves before it can open the proxy connection.
+///
+/// Brackets around an IPv6 address are removed so the name matches the one
+/// `HttpConnector` passes to the resolver.
+pub(crate) fn proxy_host_name(url: Option<&str>) -> Option<String> {
+    let uri = wreq::Uri::try_from(url?).ok()?;
+    let host = uri.host()?;
+    let host = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
+    Some(host.to_string())
+}
 
 /// Resolver the client's connector calls.
 pub struct PolicyResolver {
@@ -19,6 +50,9 @@ pub struct PolicyResolver {
     delegated: bool,
     /// Host the connector must resolve in order to reach the proxy.
     proxy_host: Option<String>,
+    /// When set, names go to these servers (or the DoH endpoint) instead of
+    /// the system resolver.
+    custom: Option<Arc<CustomDns>>,
 }
 
 /// System lookup. Recording happens in the same function that calls `GaiResolver`.
@@ -47,12 +81,46 @@ impl Resolve for DirectResolver {
     }
 }
 
+/// A DNS server list and/or a DoH endpoint, with the client the DoH requests
+/// are sent through.
+struct CustomDns {
+    servers: Vec<SocketAddr>,
+    doh_url: Option<String>,
+    /// Built on the first DoH lookup: the endpoint's own hostname is resolved
+    /// by the system resolver, as libcurl resolves a DoH server.
+    doh_client: OnceLock<Result<WreqClient, String>>,
+    insecure: bool,
+    cert_store: Option<CertStore>,
+}
+
 impl PolicyResolver {
-    pub fn new(delegated: bool, proxy_host: Option<String>) -> Self {
+    /// A resolver that sends its lookups to `servers`/`doh_url` when one is
+    /// given. `insecure` and `cert_store` configure the DoH client, so it
+    /// trusts what the handle itself trusts.
+    pub fn with_dns(
+        delegated: bool,
+        proxy_host: Option<String>,
+        servers: Vec<SocketAddr>,
+        doh_url: Option<String>,
+        insecure: bool,
+        cert_store: Option<CertStore>,
+    ) -> Self {
+        let custom = if servers.is_empty() && doh_url.is_none() {
+            None
+        } else {
+            Some(Arc::new(CustomDns {
+                servers,
+                doh_url,
+                doh_client: OnceLock::new(),
+                insecure,
+                cert_store,
+            }))
+        };
         Self {
             direct: DirectResolver::new(),
             delegated,
             proxy_host,
+            custom,
         }
     }
 
@@ -69,6 +137,516 @@ impl Resolve for PolicyResolver {
             let addrs: Addrs = Box::new(std::iter::empty());
             return Box::pin(std::future::ready(Ok(addrs)));
         }
-        self.direct.resolve(name)
+        let Some(custom) = self.custom.as_ref().cloned() else {
+            return self.direct.resolve(name);
+        };
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = custom.lookup(&host).await?;
+            let addrs: Addrs = Box::new(addrs.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+impl CustomDns {
+    async fn lookup(&self, name: &str) -> Result<Vec<SocketAddr>, String> {
+        let ips = if let Some(url) = self.doh_url.as_deref() {
+            self.doh_lookup(name, url).await?
+        } else {
+            self.plain_lookup(name).await?
+        };
+        Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect())
+    }
+
+    /// Ask the configured servers in order, stopping at the first answer.
+    async fn plain_lookup(&self, name: &str) -> Result<Vec<IpAddr>, String> {
+        let mut last_error = None;
+        for server in &self.servers {
+            match query_server(*server, name).await {
+                Ok(ips) if !ips.is_empty() => return Ok(ips),
+                Ok(_) => last_error = Some(format!("no A/AAAA records for {name}")),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| "dns: no server configured".to_string()))
+    }
+
+    async fn doh_lookup(&self, name: &str, url: &str) -> Result<Vec<IpAddr>, String> {
+        let client = match self.doh_client.get_or_init(|| self.build_doh_client()) {
+            Ok(client) => client,
+            Err(error) => return Err(format!("doh: {error}")),
+        };
+        let mut ips = Vec::new();
+        let mut last_error = None;
+        for qtype in [TYPE_A, TYPE_AAAA] {
+            // RFC 8484 recommends 0 as the ID for cached answers.
+            match doh_query(client, url, name, qtype).await {
+                Ok(mut found) => ips.append(&mut found),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        if ips.is_empty() {
+            return Err(last_error.unwrap_or_else(|| format!("doh: no A/AAAA records for {name}")));
+        }
+        Ok(ips)
+    }
+
+    fn build_doh_client(&self) -> Result<WreqClient, String> {
+        let mut builder = WreqClient::builder().no_proxy();
+        if self.insecure {
+            builder = builder.tls_cert_verification(false).tls_verify_hostname(false);
+        }
+        if let Some(store) = self.cert_store.clone() {
+            builder = builder.tls_cert_store(store);
+        }
+        builder.build().map_err(|error| error.to_string())
+    }
+}
+
+async fn query_server(server: SocketAddr, name: &str) -> Result<Vec<IpAddr>, String> {
+    let mut ips = query_one(server, name, TYPE_A).await?;
+    match query_one(server, name, TYPE_AAAA).await {
+        Ok(mut found) => ips.append(&mut found),
+        // One family failing is not a failure if the other answered.
+        Err(error) if ips.is_empty() => return Err(error),
+        Err(_) => {}
+    }
+    Ok(ips)
+}
+
+async fn query_one(server: SocketAddr, name: &str, qtype: u16) -> Result<Vec<IpAddr>, String> {
+    let id = next_id();
+    let query = encode_query(id, name, qtype)?;
+    let response = udp_exchange(server, &query).await?;
+    // TC: the answer did not fit in a datagram; ask again over TCP.
+    if response.len() >= 4 && response[2] & 0x02 != 0 {
+        let response = tcp_exchange(server, &query).await?;
+        return parse_response(&response, id, name);
+    }
+    parse_response(&response, id, name)
+}
+
+async fn doh_query(client: &WreqClient, url: &str, name: &str, qtype: u16) -> Result<Vec<IpAddr>, String> {
+    let query = encode_query(0, name, qtype)?;
+    let response = client
+        .post(url)
+        .header("content-type", "application/dns-message")
+        .header("accept", "application/dns-message")
+        .body(query)
+        .send()
+        .await
+        .map_err(|error| format!("doh {url}: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("doh {url} answered {}", response.status()));
+    }
+    let body = response.bytes().await.map_err(|error| format!("doh body: {error}"))?;
+    parse_response(&body, 0, name)
+}
+
+async fn udp_exchange(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
+    let bind: SocketAddr = if server.is_ipv4() {
+        "0.0.0.0:0".parse().expect("v4 bind")
+    } else {
+        "[::]:0".parse().expect("v6 bind")
+    };
+    let socket = UdpSocket::bind(bind).await.map_err(|error| format!("dns udp bind: {error}"))?;
+    socket.connect(server).await.map_err(|error| format!("dns udp connect {server}: {error}"))?;
+    socket.send(query).await.map_err(|error| format!("dns udp send {server}: {error}"))?;
+    let mut buffer = vec![0u8; 4096];
+    let read = tokio::time::timeout(QUERY_TIMEOUT, socket.recv(&mut buffer))
+        .await
+        .map_err(|_| format!("dns udp {server}: timed out"))?
+        .map_err(|error| format!("dns udp recv {server}: {error}"))?;
+    buffer.truncate(read);
+    Ok(buffer)
+}
+
+async fn tcp_exchange(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
+    let mut stream = tokio::time::timeout(QUERY_TIMEOUT, TcpStream::connect(server))
+        .await
+        .map_err(|_| format!("dns tcp {server}: connect timed out"))?
+        .map_err(|error| format!("dns tcp connect {server}: {error}"))?;
+    stream.write_all(&(query.len() as u16).to_be_bytes()).await.map_err(|error| format!("dns tcp {server}: {error}"))?;
+    stream.write_all(query).await.map_err(|error| format!("dns tcp {server}: {error}"))?;
+    let mut length = [0u8; 2];
+    tokio::time::timeout(QUERY_TIMEOUT, stream.read_exact(&mut length))
+        .await
+        .map_err(|_| format!("dns tcp {server}: timed out"))?
+        .map_err(|error| format!("dns tcp {server}: {error}"))?;
+    let mut response = vec![0u8; u16::from_be_bytes(length) as usize];
+    tokio::time::timeout(QUERY_TIMEOUT, stream.read_exact(&mut response))
+        .await
+        .map_err(|_| format!("dns tcp {server}: timed out"))?
+        .map_err(|error| format!("dns tcp {server}: {error}"))?;
+    Ok(response)
+}
+
+fn next_id() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0x4000);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// One question, recursion desired. The qname is a dotted host name; an
+/// over-long label or an empty one is rejected rather than sent.
+fn encode_query(id: u16, name: &str, qtype: u16) -> Result<Vec<u8>, String> {
+    let name = name.trim_end_matches('.');
+    if name.is_empty() {
+        return Err("dns: empty name".to_string());
+    }
+    let mut out = Vec::with_capacity(12 + name.len() + 6);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&0x0100u16.to_be_bytes()); // RD
+    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    out.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // AN/NS/AR
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(format!("dns: bad label in {name:?}"));
+        }
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // IN
+    Ok(out)
+}
+
+/// Read A and AAAA records that belong to `name`, following CNAMEs in the
+/// answer section. A record owned by a name the CNAME chain did not reach is
+/// ignored: servers sometimes bundle unrelated records.
+fn parse_response(buf: &[u8], id: u16, name: &str) -> Result<Vec<IpAddr>, String> {
+    if buf.len() < 12 {
+        return Err("dns: short response".to_string());
+    }
+    if u16::from_be_bytes([buf[0], buf[1]]) != id {
+        return Err("dns: response id does not match the query".to_string());
+    }
+    let flags = u16::from_be_bytes([buf[2], buf[3]]);
+    if flags & 0x8000 == 0 {
+        return Err("dns: not a response".to_string());
+    }
+    let rcode = flags & 0x000f;
+    if rcode != 0 {
+        let text = match rcode {
+            2 => "server failure (SERVFAIL)",
+            3 => "name does not exist (NXDOMAIN)",
+            5 => "query refused",
+            _ => "error",
+        };
+        return Err(format!("dns {name}: {text}"));
+    }
+    let questions = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let answers = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    let mut pos = 12;
+    for _ in 0..questions {
+        read_name(buf, &mut pos)?;
+        pos += 4;
+        if pos > buf.len() {
+            return Err("dns: truncated question".to_string());
+        }
+    }
+    let mut accepted = HashSet::new();
+    accepted.insert(normalize(name));
+    let mut ips = Vec::new();
+    for _ in 0..answers {
+        let owner = normalize(&read_name(buf, &mut pos)?);
+        let rtype = read_u16(buf, &mut pos)?;
+        let _class = read_u16(buf, &mut pos)?;
+        let _ttl = read_u32(buf, &mut pos)?;
+        let length = read_u16(buf, &mut pos)? as usize;
+        let start = pos;
+        if start + length > buf.len() {
+            return Err("dns: truncated record".to_string());
+        }
+        if accepted.contains(&owner) {
+            match rtype {
+                TYPE_CNAME => {
+                    let mut target = start;
+                    accepted.insert(normalize(&read_name(buf, &mut target)?));
+                }
+                TYPE_A if length == 4 => {
+                    ips.push(IpAddr::V4(Ipv4Addr::new(
+                        buf[start],
+                        buf[start + 1],
+                        buf[start + 2],
+                        buf[start + 3],
+                    )));
+                }
+                TYPE_AAAA if length == 16 => {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(&buf[start..start + 16]);
+                    ips.push(IpAddr::V6(Ipv6Addr::from(octets)));
+                }
+                _ => {}
+            }
+        }
+        pos = start + length;
+    }
+    Ok(ips)
+}
+
+/// Read a possibly-compressed name at `*pos`, advancing `*pos` past it. A
+/// pointer that loops, or a label that runs off the buffer, is an error.
+fn read_name(buf: &[u8], pos: &mut usize) -> Result<String, String> {
+    let mut labels: Vec<String> = Vec::new();
+    let mut cursor = *pos;
+    let mut jumped = false;
+    let mut jumps = 0;
+    loop {
+        let length = *buf.get(cursor).ok_or_else(|| "dns: truncated name".to_string())?;
+        if length & 0xc0 == 0xc0 {
+            let low = *buf.get(cursor + 1).ok_or_else(|| "dns: truncated pointer".to_string())? as usize;
+            if !jumped {
+                *pos = cursor + 2;
+                jumped = true;
+            }
+            jumps += 1;
+            if jumps > 32 {
+                return Err("dns: name pointer loop".to_string());
+            }
+            cursor = (((length & 0x3f) as usize) << 8) | low;
+            continue;
+        }
+        if length & 0xc0 != 0 {
+            return Err("dns: unsupported label type".to_string());
+        }
+        cursor += 1;
+        if length == 0 {
+            break;
+        }
+        let end = cursor + length as usize;
+        let label = buf.get(cursor..end).ok_or_else(|| "dns: truncated label".to_string())?;
+        labels.push(String::from_utf8_lossy(label).into_owned());
+        cursor = end;
+        if labels.len() > 128 {
+            return Err("dns: name too long".to_string());
+        }
+    }
+    if !jumped {
+        *pos = cursor;
+    }
+    Ok(labels.join("."))
+}
+
+fn read_u16(buf: &[u8], pos: &mut usize) -> Result<u16, String> {
+    let bytes = buf.get(*pos..*pos + 2).ok_or_else(|| "dns: truncated integer".to_string())?;
+    *pos += 2;
+    Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+fn read_u32(buf: &[u8], pos: &mut usize) -> Result<u32, String> {
+    let bytes = buf.get(*pos..*pos + 4).ok_or_else(|| "dns: truncated integer".to_string())?;
+    *pos += 4;
+    Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn normalize(name: &str) -> String {
+    name.trim_end_matches('.').to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    fn lookup(resolver: &PolicyResolver, name: &str) -> Vec<SocketAddr> {
+        block_on(async { resolver.resolve(name.into()).await.unwrap().collect() })
+    }
+
+    /// A response to `query` carrying one A or AAAA record at the loopback
+    /// test address. The client sends one question per query.
+    fn answer(query: &[u8]) -> Vec<u8> {
+        let question = &query[12..];
+        let qtype = u16::from_be_bytes([question[question.len() - 4], question[question.len() - 3]]);
+        let rdata: Vec<u8> = match qtype {
+            TYPE_A => vec![127, 0, 0, 9],
+            TYPE_AAAA => Ipv6Addr::LOCALHOST.octets().to_vec(),
+            _ => Vec::new(),
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(&query[0..2]); // the query ID
+        out.extend_from_slice(&0x8180u16.to_be_bytes()); // response + RD + RA
+        out.extend_from_slice(&1u16.to_be_bytes()); // QD
+        out.extend_from_slice(&(if rdata.is_empty() { 0u16 } else { 1u16 }).to_be_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0]); // NS/AR
+        out.extend_from_slice(question);
+        if !rdata.is_empty() {
+            out.extend_from_slice(&0xc00cu16.to_be_bytes()); // owner: the question name
+            out.extend_from_slice(&qtype.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&60u32.to_be_bytes());
+            out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            out.extend_from_slice(&rdata);
+        }
+        out
+    }
+
+    /// A UDP DNS server that answers any query with the test address.
+    fn udp_dns_server() -> SocketAddr {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let addr = socket.local_addr().expect("local addr");
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 512];
+            for _ in 0..4 {
+                let Ok((length, peer)) = socket.recv_from(&mut buffer) else {
+                    return;
+                };
+                let response = answer(&buffer[..length]);
+                let _ = socket.send_to(&response, peer);
+            }
+        });
+        addr
+    }
+
+    /// Read one HTTP/1.1 request: its head, then exactly its Content-Length
+    /// body. The DoH client sends a known-length body.
+    fn read_request(stream: &mut impl Read) -> Option<(Vec<u8>, Vec<u8>)> {
+        let mut data = Vec::new();
+        let mut buffer = [0u8; 1024];
+        let end = loop {
+            if let Some(position) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+            let read = stream.read(&mut buffer).ok()?;
+            if read == 0 {
+                return None;
+            }
+            data.extend_from_slice(&buffer[..read]);
+        };
+        let head = data[..end].to_vec();
+        let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
+        let length = text
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = data[end..].to_vec();
+        while body.len() < length {
+            let read = stream.read(&mut buffer).ok()?;
+            if read == 0 {
+                return None;
+            }
+            body.extend_from_slice(&buffer[..read]);
+        }
+        body.truncate(length);
+        Some((head, body))
+    }
+
+    /// A DoH endpoint over TLS that answers every POST with the test address.
+    fn doh_server() -> u16 {
+        let (cert, key) = crate::quic::testserver::certificate_pair();
+        let mut acceptor = btls::ssl::SslAcceptor::mozilla_intermediate(btls::ssl::SslMethod::tls()).expect("acceptor");
+        acceptor.set_certificate(&cert).expect("certificate");
+        acceptor.set_private_key(&key).expect("key");
+        acceptor.check_private_key().expect("key pair");
+        let acceptor = std::sync::Arc::new(acceptor.build());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((socket, _)) = listener.accept() else { break };
+                let acceptor = std::sync::Arc::clone(&acceptor);
+                std::thread::spawn(move || {
+                    let Ok(ssl) = btls::ssl::Ssl::new(acceptor.context()) else { return };
+                    let Ok(mut stream) = ssl.accept(socket) else { return };
+                    while let Some((head, body)) = read_request(&mut stream) {
+                        assert!(String::from_utf8_lossy(&head).contains("application/dns-message"));
+                        let body = answer(&body);
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/dns-message\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n",
+                            body.len()
+                        );
+                        if stream.write_all(head.as_bytes()).is_err() || stream.write_all(&body).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn a_query_names_one_question() {
+        let query = encode_query(7, "www.example.test", TYPE_A).unwrap();
+        assert_eq!(&query[0..2], &7u16.to_be_bytes());
+        assert_eq!(query[2], 0x01, "recursion desired");
+        assert_eq!(query[12], 3);
+        assert_eq!(&query[13..16], b"www");
+        assert_eq!(*query.last().unwrap(), 1, "class IN");
+    }
+
+    #[test]
+    fn a_cname_chain_reaches_its_address() {
+        let query = encode_query(9, "www.example.test", TYPE_A).unwrap();
+        let mut response = query.clone();
+        response[2] = 0x81;
+        response[3] = 0x80;
+        response[6] = 0;
+        response[7] = 2; // two answers
+                         // CNAME www.example.test -> edge.example.test
+        response.extend_from_slice(&0xc00cu16.to_be_bytes());
+        response.extend_from_slice(&TYPE_CNAME.to_be_bytes());
+        response.extend_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&60u32.to_be_bytes());
+        let mut target = Vec::new();
+        for label in ["edge", "example", "test"] {
+            target.push(label.len() as u8);
+            target.extend_from_slice(label.as_bytes());
+        }
+        target.push(0);
+        response.extend_from_slice(&(target.len() as u16).to_be_bytes());
+        let target_start = response.len();
+        response.extend_from_slice(&target);
+        // A edge.example.test -> 1.2.3.4, named by a pointer to the CNAME rdata
+        response.extend_from_slice(&(0xc000u16 | target_start as u16).to_be_bytes());
+        response.extend_from_slice(&TYPE_A.to_be_bytes());
+        response.extend_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&60u32.to_be_bytes());
+        response.extend_from_slice(&4u16.to_be_bytes());
+        response.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(
+            parse_response(&response, 9, "www.example.test").unwrap(),
+            vec![IpAddr::from([1, 2, 3, 4])]
+        );
+    }
+
+    #[test]
+    fn a_server_failure_is_an_error() {
+        let query = encode_query(3, "example.test", TYPE_A).unwrap();
+        let mut response = query.clone();
+        response[2] = 0x81;
+        response[3] = 0x82; // SERVFAIL
+        assert!(parse_response(&response, 3, "example.test").unwrap_err().contains("SERVFAIL"));
+    }
+
+    #[test]
+    fn custom_servers_are_asked_instead_of_the_system_resolver() {
+        let server = udp_dns_server();
+        let resolver = PolicyResolver::with_dns(false, None, vec![server], None, false, None);
+        let addresses = lookup(&resolver, "only-in-test.example");
+        assert!(addresses.contains(&"127.0.0.9:0".parse().unwrap()), "{addresses:?}");
+        assert!(resolver.direct_queries().is_empty(), "getaddrinfo was not called");
+    }
+
+    #[test]
+    fn doh_resolves_through_https() {
+        let port = doh_server();
+        let resolver = PolicyResolver::with_dns(
+            false,
+            None,
+            Vec::new(),
+            Some(format!("https://127.0.0.1:{port}/dns-query")),
+            true,
+            None,
+        );
+        let addresses = lookup(&resolver, "only-in-test.example");
+        assert!(addresses.contains(&"127.0.0.9:0".parse().unwrap()), "{addresses:?}");
+        assert!(resolver.direct_queries().is_empty(), "getaddrinfo was not called");
     }
 }

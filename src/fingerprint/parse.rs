@@ -11,7 +11,12 @@
 
 use wreq::tls::{AlpnProtocol, KeyShare, TlsVersion};
 
-pub(crate) fn leak(value: &str) -> &'static str {
+/// Leak one string so a derived value can live as long as a `StoredMeta`.
+///
+/// Used where a lookup (a record's deviation against the linked build) has to
+/// become `&'static str` because the stored metadata outlives the call. The
+/// values are one per installed record, taken at registration.
+pub fn leak(value: &str) -> &'static str {
     Box::leak(value.to_string().into_boxed_str())
 }
 

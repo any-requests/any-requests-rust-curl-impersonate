@@ -73,6 +73,7 @@ unsafe extern "C" fn select_next_proto(
 pub struct HandshakeSettings {
     no_ticket: bool,
     enable_ech_grease: bool,
+    ech_config_list: Option<Vec<u8>>,
     verify_hostname: bool,
     tls_sni: bool,
     alpn_protocols: Option<Cow<'static, [AlpnProtocol]>>,
@@ -162,6 +163,53 @@ impl TlsConnector {
         Ok(ssl)
     }
 
+    /// The BoringSSL connector this handshake uses. Exposed so a caller that
+    /// speaks a non-HTTP protocol over the result (see
+    /// [`super::raw::RawHandshake`]) can reach the full `SslConnector` surface.
+    pub fn ssl(&self) -> &SslConnector {
+        &self.ssl
+    }
+
+    /// Drive the handshake on a caller-owned stream, with this connector's
+    /// options. The caller reads and writes its own protocol over the result;
+    /// no HTTP framing is applied.
+    pub async fn connect_raw<S>(&self, domain: &str, stream: S) -> Result<tokio_btls::SslStream<S>, BoxError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        // The profile's ALPN list (or its absence) is already in `TlsOptions`,
+        // applied to the connector; a raw stream has no protocol version to
+        // infer one from, so it is not consulted here.
+        let mut cfg = self.ssl.configure()?;
+        cfg.set_use_server_name_indication(self.settings.tls_sni);
+        cfg.set_verify_hostname(self.settings.verify_hostname);
+        cfg.set_enable_ech_grease(self.settings.enable_ech_grease);
+        if self.settings.random_aes_hw_override {
+            let random = (crate::util::fast_random() & 1) == 0;
+            cfg.set_aes_hw_override(random);
+        }
+        if let Some(ref alpn_values) = self.settings.alpn_protocols {
+            if !alpn_values.is_empty() {
+                cfg.set_alpn_protos(&AlpnProtocol::encode_sequence(alpn_values.as_ref()))?;
+            }
+        }
+        if let Some(ref alps_values) = self.settings.alps_protocols {
+            for alps in alps_values.iter() {
+                cfg.add_application_settings(alps.0)?;
+            }
+            if !alps_values.is_empty() {
+                cfg.set_alps_use_new_codepoint(self.settings.alps_use_new_codepoint);
+            }
+        }
+        if let Some(ref key_shares) = self.settings.key_shares {
+            cfg.set_client_key_shares(key_shares.as_ref())?;
+        }
+        let ssl = cfg.into_ssl(Self::normalize_host(domain))?;
+        let mut stream = tokio_btls::SslStream::new(ssl, stream)?;
+        Pin::new(&mut stream).connect().await.map_err(Error::tls)?;
+        Ok(stream)
+    }
+
     fn setup_ssl2(&self, descriptor: ConnectionDescriptor) -> Result<Ssl, BoxError> {
         let mut cfg = self.ssl.configure()?;
 
@@ -245,7 +293,10 @@ impl TlsConnector {
             cfg.set_ex_data(idx, key);
         }
 
-        let ssl = cfg.into_ssl(host)?;
+        let mut ssl = cfg.into_ssl(host)?;
+        if let Some(ref list) = self.settings.ech_config_list {
+            ssl.set_ech_config_list(list).map_err(Error::tls)?;
+        }
         if let Some(enabled) = self.settings.enforce_rsa_key_usage {
             #[allow(unsafe_code)]
             unsafe {
@@ -585,6 +636,7 @@ impl TlsConnectorBuilder {
             alps_protocols: opts.alps_protocols.clone(),
             alps_use_new_codepoint: opts.alps_use_new_codepoint,
             enable_ech_grease: opts.enable_ech_grease,
+            ech_config_list: opts.ech_config_list.as_ref().map(|list| list.to_vec()),
             key_shares: opts.key_shares.clone(),
             random_aes_hw_override: opts.random_aes_hw_override,
             enforce_rsa_key_usage: opts.enforce_rsa_key_usage,

@@ -498,11 +498,8 @@ pub fn server_config() -> Result<(Arc<dyn crypto::ServerConfig>, Vec<u8>), Strin
     Ok((Arc::new(config), der))
 }
 
-/// Run a server endpoint on `127.0.0.1:0` and return its address.
-///
-/// The endpoint accepts one connection and answers one HTTP/3 request with
-/// `body`. It lives for the duration of the returned future.
-pub async fn serve_once(body: &'static str) -> Result<(std::net::SocketAddr, Running), String> {
+/// Bind a server endpoint on `127.0.0.1:0` whose leaf the client trusts.
+fn bound_server() -> Result<(std::net::SocketAddr, quinn::Endpoint), String> {
     let (crypto, der) = server_config()?;
     // The client handshake trusts this leaf as a root, so no CA is needed.
     super::crypto::TEST_ROOTS.lock().unwrap().push(der.clone());
@@ -521,7 +518,15 @@ pub async fn serve_once(body: &'static str) -> Result<(std::net::SocketAddr, Run
         std::sync::Arc::new(quinn::TokioRuntime),
     )
     .map_err(|error| error.to_string())?;
+    Ok((address, endpoint))
+}
 
+/// Run a server endpoint on `127.0.0.1:0` and return its address.
+///
+/// The endpoint accepts one connection and answers one HTTP/3 request with
+/// `body`. It lives for the duration of the returned future.
+pub async fn serve_once(body: &'static str) -> Result<(std::net::SocketAddr, Running), String> {
+    let (address, endpoint) = bound_server()?;
     let endpoint_clone = endpoint.clone();
     let task = tokio::spawn(async move {
         let incoming = match endpoint_clone.accept().await {
@@ -539,6 +544,44 @@ pub async fn serve_once(body: &'static str) -> Result<(std::net::SocketAddr, Run
     Ok((address, Running { endpoint, task }))
 }
 
+/// One request as the recording server saw it.
+#[derive(Debug, Clone, Default)]
+pub struct RecordedRequest {
+    /// The `:method` pseudo-header.
+    pub method: String,
+    /// The `:path` pseudo-header.
+    pub path: String,
+    /// Every field the client sent, pseudo-headers included, lowercased.
+    pub headers: Vec<(String, String)>,
+    /// The concatenated DATA frame payloads.
+    pub body: Vec<u8>,
+}
+
+/// Like [`serve_once`], but the server records the request and answers
+/// `"recorded"`, so a test can check what went on the wire.
+pub async fn serve_recording() -> Result<(std::net::SocketAddr, Running, Arc<Mutex<RecordedRequest>>), String> {
+    let (address, endpoint) = bound_server()?;
+    let recorded = Arc::new(Mutex::new(RecordedRequest::default()));
+    let endpoint_clone = endpoint.clone();
+    let task = tokio::spawn({
+        let recorded = Arc::clone(&recorded);
+        async move {
+            let incoming = match endpoint_clone.accept().await {
+                Some(incoming) => incoming,
+                None => return,
+            };
+            let connection = match incoming.await {
+                Ok(connection) => connection,
+                Err(_) => return,
+            };
+            let _ = answer_recording(&connection, &recorded).await;
+            // Keep the connection open until the client closes it.
+            let _ = connection.closed().await;
+        }
+    });
+    Ok((address, Running { endpoint, task }, recorded))
+}
+
 /// The server endpoint, kept alive by the caller.
 pub struct Running {
     endpoint: quinn::Endpoint,
@@ -554,8 +597,9 @@ impl Drop for Running {
     }
 }
 
-/// Read the control stream, then one request, and answer it.
-async fn answer(connection: &quinn::Connection, body: &'static str) -> Result<(), String> {
+/// Accept the client's preface streams and open the server's, so the client's
+/// `drain_incoming` can hand the connection over and the request can be sent.
+async fn exchange_prefaces(connection: &quinn::Connection) -> Result<(), String> {
     // Accept the client's unidirectional streams (control, encoder, decoder)
     // and read the control stream's SETTINGS so the client can proceed.
     let mut control = connection.accept_uni().await.map_err(|e| format!("{e:?}"))?;
@@ -586,6 +630,12 @@ async fn answer(connection: &quinn::Connection, body: &'static str) -> Result<()
             let _ = extra.write_all(&[0x03u8, 0x01]).await;
         }
     }
+    Ok(())
+}
+
+/// Read the control stream, then one request, and answer it.
+async fn answer(connection: &quinn::Connection, body: &'static str) -> Result<(), String> {
+    exchange_prefaces(connection).await?;
 
     let (mut send, mut recv) = connection.accept_bi().await.map_err(|e| format!("{e:?}"))?;
     let mut request = bytes::BytesMut::new();
@@ -610,6 +660,41 @@ async fn answer(connection: &quinn::Connection, body: &'static str) -> Result<()
             }
         }
     }
+    Ok(())
+}
+
+/// Read one request until the client finishes, record it, and answer
+/// `"recorded"`.
+async fn answer_recording(connection: &quinn::Connection, recorded: &Mutex<RecordedRequest>) -> Result<(), String> {
+    exchange_prefaces(connection).await?;
+
+    let (mut send, mut recv) = connection.accept_bi().await.map_err(|e| format!("{e:?}"))?;
+    let mut request = bytes::BytesMut::new();
+    let mut chunk = [0u8; 4096];
+    while let Some(n) = recv.read(&mut chunk).await.map_err(|e| format!("{e:?}"))? {
+        request.extend_from_slice(&chunk[..n]);
+        while let Some(frame) = crate::quic::h3::decode_frame(&mut request) {
+            match frame {
+                crate::quic::h3::Frame::Headers(payload) => {
+                    let fields = crate::quic::h3::decode_headers(&payload).map_err(|e| e.to_string())?;
+                    let mut recorded = recorded.lock().unwrap();
+                    recorded.method = fields.iter().find(|(name, _)| name == ":method").map(|(_, value)| value.clone()).unwrap_or_default();
+                    recorded.path = fields.iter().find(|(name, _)| name == ":path").map(|(_, value)| value.clone()).unwrap_or_default();
+                    recorded.headers = fields;
+                }
+                crate::quic::h3::Frame::Data(payload) => recorded.lock().unwrap().body.extend_from_slice(&payload),
+                crate::quic::h3::Frame::Other => {}
+            }
+        }
+    }
+
+    let headers = [(":status", "200"), ("content-type", "text/plain"), ("x-quic", "h3")];
+    let frame = crate::quic::h3::headers_frame(&headers);
+    let _ = send.write_all(&frame).await;
+    let _ = send.write_all(&crate::quic::h3::data_frame(b"recorded")).await;
+    let _ = send.finish();
+    // Hold the connection briefly so `drain_rest` finishes reading.
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     Ok(())
 }
 
@@ -638,6 +723,74 @@ mod tests {
         assert_eq!(status.as_deref(), Some("200"));
         assert_eq!(response.body, b"hello quic");
         assert!(response.headers.iter().any(|(name, value)| name == "x-quic" && value == "h3"));
+        drop(running);
+    }
+
+    #[tokio::test]
+    async fn a_streamed_http3_response_reports_the_head_and_chunks() {
+        let _serial = one_at_a_time().await;
+        super::super::crypto::TEST_ROOTS.lock().unwrap().clear();
+        let (address, running) = serve_once("hello quic").await.expect("server");
+        let client = crate::Client::new(crate::Profile::find("chrome150").unwrap()).unwrap();
+        let mut head: Vec<(String, String)> = Vec::new();
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        client
+            .http3_stream_via(
+                address,
+                "GET",
+                "localhost",
+                "/hello",
+                &[],
+                &[],
+                &[],
+                None,
+                |fields| head = fields,
+                |data| {
+                    chunks.push(data.to_vec());
+                    Ok(())
+                },
+            )
+            .await
+            .expect("streamed http3");
+        let status = head.iter().find(|(name, _)| name == ":status").map(|(_, value)| value.as_str());
+        assert_eq!(status, Some("200"));
+        assert_eq!(chunks.concat(), b"hello quic");
+        drop(running);
+    }
+
+    #[tokio::test]
+    async fn a_post_with_headers_cookies_and_a_body_reaches_the_server() {
+        let _serial = one_at_a_time().await;
+        super::super::crypto::TEST_ROOTS.lock().unwrap().clear();
+        let (address, running, recorded) = serve_recording().await.expect("server");
+        let client = crate::Client::new(crate::Profile::find("chrome150").unwrap()).unwrap();
+        client.seed_cookie("session", "abc");
+        // Drop one emulated header and override another, the way a caller's
+        // header dict does.
+        let preset: Vec<String> =
+            client.headers_after_negotiation(true).expect("http3 headers").into_iter().map(|(name, _)| name.to_ascii_lowercase()).collect();
+        let dropped = preset.iter().find(|name| *name == "user-agent" || *name == "accept-language").cloned();
+        let mut headers = vec![("x-test".to_string(), Some("yes".to_string()))];
+        if let Some(name) = &dropped {
+            headers.push((name.clone(), None));
+        }
+        let cookies = client.http3_cookie_headers("https://localhost/submit", &[]).expect("cookies");
+        assert_eq!(cookies, vec!["session=abc".to_string()]);
+        let response =
+            client.http3_request(address, "POST", "localhost", "/submit", &headers, &cookies, b"payload").await.expect("http3 post");
+        assert_eq!(response.body, b"recorded");
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.method, "POST");
+        assert_eq!(recorded.path, "/submit");
+        assert!(recorded.headers.iter().any(|(name, value)| name == "x-test" && value == "yes"));
+        assert!(recorded.headers.iter().any(|(name, value)| name == "cookie" && value == "session=abc"));
+        if let Some(name) = &dropped {
+            assert!(
+                !recorded.headers.iter().any(|(sent, _)| sent == name),
+                "{name} should have been removed"
+            );
+        }
+        assert_eq!(recorded.body, b"payload");
         drop(running);
     }
 

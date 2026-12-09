@@ -1,0 +1,114 @@
+//! A profile's ClientHello on a stream the caller owns.
+//!
+//! Every fingerprint field the presets control lives in the TLS record layer:
+//! cipher order, curves, extension order, GREASE, ALPS, ECH, padding, signature
+//! algorithms. None of it depends on HTTP. That is why this crate's
+//! [`Client`](crate::Client) speaks HTTP/1.1, HTTP/2 and HTTP/3 — that is the
+//! transport most crawling targets use — but the same hello can sit on an FTP
+//! control channel, an SMTP STARTTLS conversation, or a protocol of your own.
+//!
+//! ```no_run
+//! use rust_curl_impersonate::{raw_tls::TlsProfile, Profile};
+//!
+//! # async fn run() -> rust_curl_impersonate::Result<()> {
+//! let profile = Profile::find("chrome150").unwrap();
+//! let tls = TlsProfile::from_profile(profile)?;
+//! // A TCP socket you already connected, e.g. an FTP control port. The caller
+//! // reads the greeting and writes commands over the returned stream.
+//! let tcp = tokio::net::TcpStream::connect("ftp.example.com:21").await.unwrap();
+//! let mut stream = tls.connect("ftp.example.com", tcp).await?;
+//! # Ok(()) }
+//! ```
+//!
+//! The TLS handshake is the only part this crate drives. What the caller sends
+//! afterwards, and how it parses the reply, is its own code. `STARTTLS` is the
+//! same shape: speak the plain-text preface first, then hand the socket to
+//! [`TlsProfile::connect`] once the server answers `220 Ready to start TLS`.
+
+use tokio::io::AsyncRead;
+
+pub use wreq::tls::raw::RawTlsStream;
+
+/// The TLS half of a [`Profile`](crate::Profile): its record-layer settings on
+/// their own, with no HTTP client attached.
+#[derive(Clone)]
+pub struct TlsProfile {
+    handshake: wreq::tls::raw::RawHandshake,
+    /// Extra trust roots (a private CA, a pinned root). `None` keeps the
+    /// system roots. Kept here so `with_alpn` does not drop it.
+    cert_store: Option<wreq::tls::trust::CertStore>,
+}
+
+impl TlsProfile {
+    /// The TLS settings of an installed profile. A profile whose record names
+    /// no TLS block (a plain-text preset) is an error, since there is no
+    /// ClientHello to send.
+    pub fn from_profile(profile: crate::Profile) -> crate::Result<Self> {
+        let tls = profile
+            .emulation()
+            .tls_options
+            .clone()
+            .ok_or_else(|| wreq::Error::builder(format!("{} has no TLS settings", profile.name())))?;
+        Self::from_options(tls)
+    }
+
+    /// The TLS settings of a client that was already built, so a per-request
+    /// or builder override is included.
+    pub fn from_client(client: &crate::Client) -> crate::Result<Self> {
+        let tls = client.emulation().tls_options.clone().ok_or_else(|| wreq::Error::builder("this client has no TLS settings"))?;
+        Self::from_options(tls)
+    }
+
+    /// From the transport's raw option struct, the same type
+    /// [`crate::Emulation::tls_options`] carries.
+    pub fn from_options(options: wreq::tls::TlsOptions) -> crate::Result<Self> {
+        Self::from_options_with_store(options, None)
+    }
+
+    fn from_options_with_store(options: wreq::tls::TlsOptions, cert_store: Option<wreq::tls::trust::CertStore>) -> crate::Result<Self> {
+        let handshake = wreq::tls::raw::RawHandshake::with_cert_store(options, cert_store.clone())?;
+        Ok(Self { handshake, cert_store })
+    }
+
+    /// Trust these extra roots as well as the system ones (a private CA, a
+    /// self-signed test server). The same shape the client takes as `ca_pem`.
+    pub fn with_cert_store(self, store: wreq::tls::trust::CertStore) -> crate::Result<Self> {
+        let options = self.handshake.options().clone();
+        Self::from_options_with_store(options, Some(store))
+    }
+
+    /// Replace the ALPN list. A browser profile names `h2`/`http/1.1`; an FTP
+    /// control channel or an SMTP STARTTLS server expects none, or a protocol
+    /// of its own. Everything else in the ClientHello (ciphers, curves,
+    /// extension order, GREASE, ALPS, ECH) is unchanged, so the fingerprint
+    /// stays the profile's.
+    ///
+    /// Pass `None` for no ALPN at all, or the protocol names the server wants
+    /// (for example `["smtp"]`).
+    pub fn with_alpn(self, protocols: Option<&[&'static [u8]]>) -> crate::Result<Self> {
+        let mut options = self.handshake.options().clone();
+        options.alpn_protocols =
+            protocols.map(|protocols| std::borrow::Cow::Owned(protocols.iter().map(|bytes| wreq::tls::AlpnProtocol::new(bytes)).collect()));
+        let handshake = wreq::tls::raw::RawHandshake::with_cert_store(options, self.cert_store.clone())?;
+        Ok(Self {
+            handshake,
+            cert_store: self.cert_store,
+        })
+    }
+
+    /// Drive the handshake on `stream` for `domain` (the SNI and the name the
+    /// certificate is checked against). Returns a stream that reads and writes
+    /// the caller's protocol, encrypted with the profile's record layer.
+    pub async fn connect<S>(&self, domain: &str, stream: S) -> crate::Result<RawTlsStream<S>>
+    where
+        S: AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        self.handshake.connect(domain, stream).await
+    }
+
+    /// The record-layer options this handshake sends, so a caller can inspect
+    /// the list it is about to use.
+    pub fn options(&self) -> &wreq::tls::TlsOptions {
+        self.handshake.options()
+    }
+}

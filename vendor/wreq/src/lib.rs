@@ -331,7 +331,7 @@ pub use self::{
         body::Body,
         emulate::{Emulation, EmulationBuilder, IntoEmulation},
         request::{Request, RequestBuilder},
-        response::Response,
+        response::{Response, SentRequest},
         upgrade::Upgraded,
     },
     error::{Error, Result},

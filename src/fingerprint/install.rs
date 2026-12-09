@@ -51,7 +51,7 @@ impl Fingerprint {
             family: parse::leak(&self.family),
             platform: parse::leak(&self.platform),
             fidelity: self.fidelity,
-            deviation: self.deviation().map(parse::leak),
+            deviation: self.deviation_against_linked_build().as_deref().map(parse::leak),
             http1_only: self.http1_only(),
             form_boundary: self.form_boundary(),
             split_cookies: self.split_cookies,

@@ -6156,6 +6156,120 @@
       }
     },
     {
+      "name": "chrome161",
+      "family": "chrome",
+      "client": "Chrome for Testing Canary (headless)",
+      "version": "161.0.8196.0",
+      "platform": "linux",
+      "source": "tls.peet.ws capture, tools/capture/raw/chrome161.json",
+      "fidelity": "exact",
+      "deviations": [],
+      "tls": {
+        "ciphers": "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384:TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384:TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256:TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256:TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA:TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA:TLS_RSA_WITH_AES_128_GCM_SHA256:TLS_RSA_WITH_AES_256_GCM_SHA384:TLS_RSA_WITH_AES_128_CBC_SHA:TLS_RSA_WITH_AES_256_CBC_SHA",
+        "curves": "X25519MLKEM768:X25519:P-256:P-384",
+        "sigalgs": "mldsa44:mldsa65:mldsa87:ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512",
+        "extension_order": "4832-16-17613-18-65037-23-27-51764-5-0-10-35-13-65281-43-11-51-45-41",
+        "key_shares": "X25519MLKEM768:X25519",
+        "grease": true,
+        "permute_extensions": true,
+        "session_ticket": true,
+        "ocsp_stapling": true,
+        "signed_cert_timestamps": true,
+        "ech_grease": true,
+        "alps": true,
+        "new_alps_codepoint": true,
+        "renegotiation": true,
+        "psk_dhe_ke": true,
+        "preserve_tls13_cipher_list": true,
+        "cert_compression": "brotli",
+        "trust_anchors": "0582df1302010582df1302060582df13020d0582df13020e0582df13020f0582df1302120582df1302130582df13021408839a648c9b2d010708839a648c9b2d010808839a648c9b2d010908839a648c9b2d010a08839a648c9b2d010b08839a648c9b2d010c08839a648c9b2d010d08839a648c9b2d011208839a648c9b2d011304d679090104d679090404d679090504d679090604d679090704d679090804d679090a04d679090b04d679090c04d679090d04d679090f",
+        "padding": "omit",
+        "pre_shared_key": true,
+        "sigalg_codes": [
+          56026,
+          2308,
+          2309,
+          2310,
+          1027,
+          2052,
+          1025,
+          1283,
+          2053,
+          1281,
+          2054,
+          1537
+        ],
+        "server_padding_request": 0,
+        "alpn": [
+          "h2",
+          "http/1.1"
+        ],
+        "min_version": "1.2",
+        "max_version": "1.3"
+      },
+      "headers": [
+        [
+          "sec-ch-ua",
+          "\"Chromium\";v=\"161\", \"Not;A=Brand\";v=\"24\""
+        ],
+        [
+          "sec-ch-ua-mobile",
+          "?0"
+        ],
+        [
+          "sec-ch-ua-platform",
+          "\"Linux\""
+        ],
+        [
+          "upgrade-insecure-requests",
+          "1"
+        ],
+        [
+          "user-agent",
+          "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/161.0.8196.0 Safari/537.36"
+        ],
+        [
+          "accept",
+          "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+        ],
+        [
+          "sec-fetch-site",
+          "none"
+        ],
+        [
+          "sec-fetch-mode",
+          "navigate"
+        ],
+        [
+          "sec-fetch-user",
+          "?1"
+        ],
+        [
+          "sec-fetch-dest",
+          "document"
+        ],
+        [
+          "accept-encoding",
+          "gzip, deflate, br, zstd"
+        ],
+        [
+          "accept-language",
+          "zh-CN,zh;q=0.9"
+        ],
+        [
+          "priority",
+          "u=0, i"
+        ]
+      ],
+      "http1_only": false,
+      "http2": {
+        "settings": "1:65536;2:0;4:6291456;6:262144",
+        "pseudo_order": "masp",
+        "window_update": 15663105,
+        "initial_window_size": 6291456
+      }
+    },
+    {
       "name": "firefox121",
       "family": "firefox",
       "client": "Firefox (headless, official build)",
@@ -17091,7 +17205,7 @@
       "family": "chrome",
       "client": "Chrome for Android",
       "platform": "android",
-      "source": "alias of chrome131_android",
+      "source": "alias of chrome131_android (also a curl_cffi target name)",
       "extends": "chrome131_android"
     },
     {
@@ -17099,7 +17213,7 @@
       "family": "safari",
       "client": "Safari on iOS",
       "platform": "ios",
-      "source": "alias of safari270_ios",
+      "source": "alias of safari270_ios (also a curl_cffi target name)",
       "extends": "safari270_ios"
     },
     {
@@ -17107,7 +17221,7 @@
       "family": "okhttp",
       "client": "OkHttp on Android",
       "platform": "android",
-      "source": "alias of okhttp4_android",
+      "source": "alias of okhttp4_android (also a curl_cffi target name)",
       "extends": "okhttp4_android"
     },
     {
@@ -17115,7 +17229,7 @@
       "family": "okhttp",
       "client": "OkHttp 4.9.3 on Android (captured on SDK 29-34)",
       "platform": "android",
-      "source": "alias of android_okhttp13",
+      "source": "alias of android_okhttp13 (also a curl_cffi target name)",
       "extends": "android_okhttp13",
       "fidelity": "exact"
     },
@@ -17124,7 +17238,7 @@
       "family": "okhttp",
       "client": "OkHttp 4.10.0 on Android (captured on SDK 29-34)",
       "platform": "android",
-      "source": "alias of android_okhttp13",
+      "source": "alias of android_okhttp13 (also a curl_cffi target name)",
       "extends": "android_okhttp13",
       "fidelity": "exact"
     },
@@ -17133,7 +17247,7 @@
       "family": "okhttp",
       "client": "OkHttp 4.12.0 on Android (captured on SDK 29-34)",
       "platform": "android",
-      "source": "alias of android_okhttp13",
+      "source": "alias of android_okhttp13 (also a curl_cffi target name)",
       "extends": "android_okhttp13",
       "fidelity": "exact"
     },
@@ -17142,7 +17256,7 @@
       "family": "conscrypt",
       "client": "Conscrypt 2.1.0 on Android 13 runtime (SDK 27-34)",
       "platform": "android",
-      "source": "alias of android_conscrypt13",
+      "source": "alias of android_conscrypt13 (also a curl_cffi target name)",
       "extends": "android_conscrypt13",
       "fidelity": "exact"
     },
@@ -17151,7 +17265,7 @@
       "family": "cronet",
       "client": "Cronet 98.0.4758.87 on Android (captured on SDK 33)",
       "platform": "android",
-      "source": "alias of android_cronet101",
+      "source": "alias of android_cronet101 (also a curl_cffi target name)",
       "extends": "android_cronet101",
       "fidelity": "exact"
     },
@@ -17160,7 +17274,7 @@
       "family": "cronet",
       "client": "Cronet 102.5005.125 on Android (captured on SDK 33)",
       "platform": "android",
-      "source": "alias of android_cronet101",
+      "source": "alias of android_cronet101 (also a curl_cffi target name)",
       "extends": "android_cronet101",
       "fidelity": "exact"
     },
@@ -17169,7 +17283,7 @@
       "family": "cronet",
       "client": "Cronet 108.5359.79 on Android (captured on SDK 33)",
       "platform": "android",
-      "source": "alias of android_cronet101",
+      "source": "alias of android_cronet101 (also a curl_cffi target name)",
       "extends": "android_cronet101",
       "fidelity": "exact"
     },
@@ -17178,7 +17292,7 @@
       "family": "okhttp",
       "client": "OkHttp 5.1.0 on Android (captured on SDK 33)",
       "platform": "android",
-      "source": "alias of android_okhttp5",
+      "source": "alias of android_okhttp5 (also a curl_cffi target name)",
       "extends": "android_okhttp5",
       "fidelity": "exact"
     },
@@ -17187,7 +17301,7 @@
       "family": "okhttp",
       "client": "OkHttp 5.2.2 on Android (captured on SDK 33)",
       "platform": "android",
-      "source": "alias of android_okhttp5",
+      "source": "alias of android_okhttp5 (also a curl_cffi target name)",
       "extends": "android_okhttp5",
       "fidelity": "exact"
     },
@@ -17196,7 +17310,7 @@
       "family": "okhttp",
       "client": "OkHttp 5.3.2 on Android (captured on SDK 33)",
       "platform": "android",
-      "source": "alias of android_okhttp5",
+      "source": "alias of android_okhttp5 (also a curl_cffi target name)",
       "extends": "android_okhttp5",
       "fidelity": "exact"
     },
@@ -17205,7 +17319,7 @@
       "family": "okhttp",
       "client": "OkHttp 5.4.0 on Android (captured on SDK 33)",
       "platform": "android",
-      "source": "alias of android_okhttp5",
+      "source": "alias of android_okhttp5 (also a curl_cffi target name)",
       "extends": "android_okhttp5",
       "fidelity": "exact"
     },
@@ -17214,7 +17328,7 @@
       "family": "okhttp",
       "client": "OkHttp 5.5.1 on Android (captured on SDK 33)",
       "platform": "android",
-      "source": "alias of android_okhttp5",
+      "source": "alias of android_okhttp5 (also a curl_cffi target name)",
       "extends": "android_okhttp5",
       "fidelity": "exact"
     },
@@ -17223,7 +17337,7 @@
       "family": "okhttp",
       "client": "OkHttp 3.12.0 on Android (captured on SDK 33)",
       "platform": "android",
-      "source": "alias of android_okhttp3_12",
+      "source": "alias of android_okhttp3_12 (also a curl_cffi target name)",
       "extends": "android_okhttp3_12",
       "fidelity": "exact"
     },
@@ -17232,7 +17346,7 @@
       "family": "conscrypt",
       "client": "Conscrypt 2.7.0 on Android (captured on SDK 33)",
       "platform": "android",
-      "source": "alias of android_conscrypt2_7",
+      "source": "alias of android_conscrypt2_7 (also a curl_cffi target name)",
       "extends": "android_conscrypt2_7",
       "fidelity": "exact"
     },
@@ -17241,7 +17355,7 @@
       "family": "conscrypt",
       "client": "Conscrypt 1.4.2 on Android (captured on SDK 33)",
       "platform": "android",
-      "source": "alias of android_conscrypt1_4_2",
+      "source": "alias of android_conscrypt1_4_2 (also a curl_cffi target name)",
       "extends": "android_conscrypt1_4_2",
       "fidelity": "exact"
     },
@@ -17250,7 +17364,7 @@
       "family": "conscrypt",
       "client": "Conscrypt 2.5.2 on Android 13 runtime (SDK 27-34)",
       "platform": "android",
-      "source": "alias of android_conscrypt13",
+      "source": "alias of android_conscrypt13 (also a curl_cffi target name)",
       "extends": "android_conscrypt13",
       "fidelity": "exact"
     },
@@ -17259,7 +17373,7 @@
       "family": "go",
       "client": "Go net/http",
       "platform": "linux",
-      "source": "alias of go1.26",
+      "source": "alias of go1.26 (also a curl_cffi target name)",
       "extends": "go1.26",
       "fidelity": "close"
     },
@@ -17268,7 +17382,7 @@
       "family": "python",
       "client": "Python requests",
       "platform": "linux",
-      "source": "alias of python3.12_requests",
+      "source": "alias of python3.12_requests (also a curl_cffi target name)",
       "extends": "python3.12_requests",
       "fidelity": "partial"
     },
@@ -17277,7 +17391,7 @@
       "family": "curl",
       "client": "libcurl with OpenSSL",
       "platform": "linux",
-      "source": "alias of curl8.5_h2",
+      "source": "alias of curl8.5_h2 (also a curl_cffi target name)",
       "extends": "curl8.5_h2",
       "fidelity": "partial"
     },
@@ -17286,7 +17400,7 @@
       "family": "java",
       "client": "Java HttpClient",
       "platform": "linux",
-      "source": "alias of java21_httpclient",
+      "source": "alias of java21_httpclient (also a curl_cffi target name)",
       "extends": "java21_httpclient",
       "fidelity": "partial"
     },
@@ -17295,7 +17409,7 @@
       "family": "node",
       "client": "Node.js HTTP/2",
       "platform": "linux",
-      "source": "alias of node22_http2",
+      "source": "alias of node22_http2 (also a curl_cffi target name)",
       "extends": "node22_http2",
       "fidelity": "partial"
     },
@@ -17304,7 +17418,7 @@
       "family": "bun",
       "client": "Bun fetch",
       "platform": "linux",
-      "source": "alias of bun1.3.14",
+      "source": "alias of bun1.3.14 (also a curl_cffi target name)",
       "extends": "bun1.3.14",
       "fidelity": "exact"
     },
@@ -17313,7 +17427,7 @@
       "family": "php",
       "client": "PHP curl extension",
       "platform": "linux",
-      "source": "alias of php8.3_curl",
+      "source": "alias of php8.3_curl (also a curl_cffi target name)",
       "extends": "php8.3_curl",
       "fidelity": "partial"
     },
@@ -17322,7 +17436,7 @@
       "family": "wget",
       "client": "GNU Wget",
       "platform": "linux",
-      "source": "alias of wget1.21.4",
+      "source": "alias of wget1.21.4 (also a curl_cffi target name)",
       "extends": "wget1.21.4",
       "fidelity": "partial"
     },
@@ -17331,7 +17445,7 @@
       "family": "perl",
       "client": "Perl LWP::UserAgent",
       "platform": "linux",
-      "source": "alias of perl5_lwp",
+      "source": "alias of perl5_lwp (also a curl_cffi target name)",
       "extends": "perl5_lwp",
       "fidelity": "partial"
     },
@@ -17340,7 +17454,7 @@
       "family": "rust",
       "client": "reqwest with rustls",
       "platform": "linux",
-      "source": "alias of rust_reqwest_rustls",
+      "source": "alias of rust_reqwest_rustls (also a curl_cffi target name)",
       "extends": "rust_reqwest_rustls",
       "fidelity": "close"
     },
@@ -17349,7 +17463,7 @@
       "family": "python",
       "client": "Python httpx",
       "platform": "linux",
-      "source": "alias of python3.12_httpx",
+      "source": "alias of python3.12_httpx (also a curl_cffi target name)",
       "extends": "python3.12_httpx",
       "fidelity": "partial"
     },
@@ -17358,7 +17472,7 @@
       "family": "chrome",
       "client": "Chromium",
       "platform": "linux",
-      "source": "alias of chromium156",
+      "source": "alias of chromium156 (also a curl_cffi target name)",
       "extends": "chromium156",
       "fidelity": "exact"
     },
@@ -17367,7 +17481,7 @@
       "family": "firefox",
       "client": "Firefox",
       "platform": "linux",
-      "source": "alias of firefox158",
+      "source": "alias of firefox158 (also a curl_cffi target name)",
       "extends": "firefox158",
       "fidelity": "exact"
     },
@@ -17376,7 +17490,7 @@
       "family": "okhttp",
       "client": "OkHttp on Android",
       "platform": "android",
-      "source": "alias of android_okhttp13",
+      "source": "alias of android_okhttp13 (also a curl_cffi target name)",
       "extends": "android_okhttp13",
       "fidelity": "exact"
     },
@@ -17385,7 +17499,7 @@
       "family": "okhttp",
       "client": "OkHttp on Android 7",
       "platform": "android",
-      "source": "alias of android_okhttp7",
+      "source": "alias of android_okhttp7 (also a curl_cffi target name)",
       "extends": "android_okhttp7",
       "fidelity": "close"
     },
@@ -17394,7 +17508,7 @@
       "family": "okhttp",
       "client": "OkHttp on Android 8",
       "platform": "android",
-      "source": "alias of android_okhttp8",
+      "source": "alias of android_okhttp8 (also a curl_cffi target name)",
       "extends": "android_okhttp8",
       "fidelity": "exact"
     },
@@ -17403,7 +17517,7 @@
       "family": "okhttp",
       "client": "OkHttp on Android 9",
       "platform": "android",
-      "source": "alias of android_okhttp9",
+      "source": "alias of android_okhttp9 (also a curl_cffi target name)",
       "extends": "android_okhttp9",
       "fidelity": "exact"
     },
@@ -17412,7 +17526,7 @@
       "family": "okhttp",
       "client": "OkHttp on Android 10",
       "platform": "android",
-      "source": "alias of android_okhttp10",
+      "source": "alias of android_okhttp10 (also a curl_cffi target name)",
       "extends": "android_okhttp10",
       "fidelity": "exact"
     },
@@ -17421,7 +17535,7 @@
       "family": "okhttp",
       "client": "OkHttp on Android 11",
       "platform": "android",
-      "source": "alias of android_okhttp11",
+      "source": "alias of android_okhttp11 (also a curl_cffi target name)",
       "extends": "android_okhttp11",
       "fidelity": "exact"
     },
@@ -17430,7 +17544,7 @@
       "family": "okhttp",
       "client": "OkHttp on Android 12",
       "platform": "android",
-      "source": "alias of android_okhttp12",
+      "source": "alias of android_okhttp12 (also a curl_cffi target name)",
       "extends": "android_okhttp12",
       "fidelity": "exact"
     },
@@ -17439,7 +17553,7 @@
       "family": "android",
       "client": "Nike Android app",
       "platform": "android",
-      "source": "alias of android_nike",
+      "source": "alias of android_nike (also a curl_cffi target name)",
       "extends": "android_nike",
       "fidelity": "exact"
     },
@@ -17448,7 +17562,7 @@
       "family": "android",
       "client": "Zalando Android app",
       "platform": "android",
-      "source": "alias of android_zalando",
+      "source": "alias of android_zalando (also a curl_cffi target name)",
       "extends": "android_zalando",
       "fidelity": "exact"
     },
@@ -17457,7 +17571,7 @@
       "family": "safari",
       "client": "Safari on iOS",
       "platform": "ios",
-      "source": "alias of ios_safari26",
+      "source": "alias of ios_safari26 (also a curl_cffi target name)",
       "extends": "ios_safari26",
       "fidelity": "exact"
     },
@@ -17466,7 +17580,7 @@
       "family": "opera",
       "client": "Opera",
       "platform": "windows",
-      "source": "alias of opera91",
+      "source": "alias of opera91 (also a curl_cffi target name)",
       "extends": "opera91",
       "fidelity": "exact"
     },
@@ -17475,7 +17589,7 @@
       "family": "openssl",
       "client": "OpenSSL s_client",
       "platform": "linux",
-      "source": "alias of openssl3_sclient",
+      "source": "alias of openssl3_sclient (also a curl_cffi target name)",
       "extends": "openssl3_sclient",
       "fidelity": "partial"
     },
@@ -17484,7 +17598,7 @@
       "family": "ruby",
       "client": "Ruby Net::HTTP",
       "platform": "linux",
-      "source": "alias of ruby3.3_nethttp",
+      "source": "alias of ruby3.3_nethttp (also a curl_cffi target name)",
       "extends": "ruby3.3_nethttp",
       "fidelity": "partial"
     },
@@ -17493,7 +17607,7 @@
       "family": "deno",
       "client": "Deno fetch",
       "platform": "linux",
-      "source": "alias of deno_fetch",
+      "source": "alias of deno_fetch (also a curl_cffi target name)",
       "extends": "deno_fetch",
       "fidelity": "close"
     },
@@ -17502,7 +17616,7 @@
       "family": "dart",
       "client": "Dart dart:io HttpClient",
       "platform": "linux",
-      "source": "alias of dart_httpclient",
+      "source": "alias of dart_httpclient (also a curl_cffi target name)",
       "extends": "dart_httpclient",
       "fidelity": "exact"
     },
@@ -17511,7 +17625,7 @@
       "family": "erlang",
       "client": "Erlang/OTP ssl",
       "platform": "linux",
-      "source": "alias of erlang_ssl",
+      "source": "alias of erlang_ssl (also a curl_cffi target name)",
       "extends": "erlang_ssl",
       "fidelity": "partial"
     },
@@ -17520,9 +17634,189 @@
       "family": "dotnet",
       "client": ".NET HttpClient",
       "platform": "linux",
-      "source": "alias of dotnet8_http2",
+      "source": "alias of dotnet8_http2 (also a curl_cffi target name)",
       "extends": "dotnet8_http2",
       "fidelity": "partial"
+    },
+    {
+      "name": "edge",
+      "family": "edge",
+      "client": "Edge",
+      "platform": "windows",
+      "source": "alias of edge101 (curl_cffi name)",
+      "extends": "edge101",
+      "fidelity": "exact"
+    },
+    {
+      "name": "edge_99",
+      "family": "edge",
+      "client": "Edge 99",
+      "platform": "windows",
+      "source": "alias of edge99 (curl_cffi name)",
+      "extends": "edge99",
+      "fidelity": "exact"
+    },
+    {
+      "name": "edge_101",
+      "family": "edge",
+      "client": "Edge 101",
+      "platform": "windows",
+      "source": "alias of edge101 (curl_cffi name)",
+      "extends": "edge101",
+      "fidelity": "exact"
+    },
+    {
+      "name": "safari",
+      "family": "safari",
+      "client": "Safari",
+      "platform": "macos",
+      "source": "alias of safari270 (also a curl_cffi target name)",
+      "extends": "safari270",
+      "fidelity": "exact"
+    },
+    {
+      "name": "safari15_3",
+      "family": "safari",
+      "client": "Safari 15.3",
+      "platform": "macos",
+      "source": "alias of safari153 (deprecated curl_cffi name)",
+      "extends": "safari153",
+      "fidelity": "exact"
+    },
+    {
+      "name": "safari_15.3_macos",
+      "family": "safari",
+      "client": "Safari 15.3",
+      "platform": "macos",
+      "source": "alias of safari153 (deprecated curl_cffi name)",
+      "extends": "safari153",
+      "fidelity": "exact"
+    },
+    {
+      "name": "safari15_5",
+      "family": "safari",
+      "client": "Safari 15.5",
+      "platform": "macos",
+      "source": "alias of safari155 (deprecated curl_cffi name)",
+      "extends": "safari155",
+      "fidelity": "exact"
+    },
+    {
+      "name": "safari_15.5_macos",
+      "family": "safari",
+      "client": "Safari 15.5",
+      "platform": "macos",
+      "source": "alias of safari155 (deprecated curl_cffi name)",
+      "extends": "safari155",
+      "fidelity": "exact"
+    },
+    {
+      "name": "safari17_0",
+      "family": "safari",
+      "client": "Safari 17.0",
+      "platform": "macos",
+      "source": "alias of safari170 (deprecated curl_cffi name)",
+      "extends": "safari170",
+      "fidelity": "exact"
+    },
+    {
+      "name": "safari_17.0_macos",
+      "family": "safari",
+      "client": "Safari 17.0",
+      "platform": "macos",
+      "source": "alias of safari170 (deprecated curl_cffi name)",
+      "extends": "safari170",
+      "fidelity": "exact"
+    },
+    {
+      "name": "safari17_2_ios",
+      "family": "safari",
+      "client": "Safari 17.2 on iOS",
+      "platform": "ios",
+      "source": "alias of safari172_ios (deprecated curl_cffi name)",
+      "extends": "safari172_ios",
+      "fidelity": "exact"
+    },
+    {
+      "name": "safari_17.2_ios",
+      "family": "safari",
+      "client": "Safari 17.2 on iOS",
+      "platform": "ios",
+      "source": "alias of safari172_ios (deprecated curl_cffi name)",
+      "extends": "safari172_ios",
+      "fidelity": "exact"
+    },
+    {
+      "name": "safari18_0",
+      "family": "safari",
+      "client": "Safari 18.0",
+      "platform": "macos",
+      "source": "alias of safari180 (deprecated curl_cffi name)",
+      "extends": "safari180",
+      "fidelity": "exact"
+    },
+    {
+      "name": "safari_18.0_macos",
+      "family": "safari",
+      "client": "Safari 18.0",
+      "platform": "macos",
+      "source": "alias of safari180 (deprecated curl_cffi name)",
+      "extends": "safari180",
+      "fidelity": "exact"
+    },
+    {
+      "name": "safari18_0_ios",
+      "family": "safari",
+      "client": "Safari 18.0 on iOS",
+      "platform": "ios",
+      "source": "alias of safari180_ios (deprecated curl_cffi name)",
+      "extends": "safari180_ios",
+      "fidelity": "exact"
+    },
+    {
+      "name": "safari_18.0_ios",
+      "family": "safari",
+      "client": "Safari 18.0 on iOS",
+      "platform": "ios",
+      "source": "alias of safari180_ios (deprecated curl_cffi name)",
+      "extends": "safari180_ios",
+      "fidelity": "exact"
+    },
+    {
+      "name": "safari18_4",
+      "family": "safari",
+      "client": "Safari 18.4",
+      "platform": "macos",
+      "source": "alias of safari184 (deprecated curl_cffi name)",
+      "extends": "safari184",
+      "fidelity": "exact"
+    },
+    {
+      "name": "safari18_4_ios",
+      "family": "safari",
+      "client": "Safari 18.4 on iOS",
+      "platform": "ios",
+      "source": "alias of safari184_ios (deprecated curl_cffi name)",
+      "extends": "safari184_ios",
+      "fidelity": "exact"
+    },
+    {
+      "name": "safari_beta",
+      "family": "safari",
+      "client": "Safari beta",
+      "platform": "macos",
+      "source": "alias of safari270 (curl_cffi name)",
+      "extends": "safari270",
+      "fidelity": "exact"
+    },
+    {
+      "name": "safari_ios_beta",
+      "family": "safari",
+      "client": "Safari beta on iOS",
+      "platform": "ios",
+      "source": "alias of safari270_ios (curl_cffi name)",
+      "extends": "safari270_ios",
+      "fidelity": "exact"
     }
   ]
 }

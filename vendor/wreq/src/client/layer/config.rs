@@ -4,7 +4,7 @@ use std::{
 };
 
 use futures_util::future::{self, Either, Ready};
-use http::{HeaderMap, Request, Response, Version};
+use http::{HeaderMap, HeaderName, Request, Response, Version};
 use tower::{Layer, Service};
 use wreq_proto::{http1::Http1Options, http2::Http2Options};
 
@@ -16,6 +16,16 @@ use crate::{
 /// A marker type for the default headers configuration value.
 #[derive(Clone, Copy)]
 pub(crate) struct DefaultHeaders;
+
+/// Header names a request strips after the client's default headers are merged.
+///
+/// [`crate::RequestBuilder::remove_header`] records them here as well as
+/// deleting them from the request's own map, so a removal also covers a header
+/// the client would otherwise add as a default: curl_cffi's
+/// `headers={"Name": None}`. A later `header()` call for the same name drops
+/// the entry again, so the builder methods stay last-wins.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct RemovedHeaders(pub(crate) Vec<HeaderName>);
 
 /// Per-request configuration for proxy, protocol, and transport options.
 /// Overrides client defaults for a single request.
@@ -125,6 +135,19 @@ where
             let mut dest = self.config.headers.clone();
             crate::util::replace_headers(&mut dest, std::mem::take(req.headers_mut()));
             std::mem::swap(req.headers_mut(), &mut dest);
+        }
+
+        // A request-level removal runs after the defaults were merged, so it
+        // also hides a header the client added; the list is kept in extensions
+        // because a redirect resends the same request.
+        let removed = req
+            .extensions()
+            .get::<RemovedHeaders>()
+            .map(|removed| removed.0.clone());
+        if let Some(removed) = removed {
+            for name in removed {
+                req.headers_mut().remove(name);
+            }
         }
 
         // store the original headers in request extensions

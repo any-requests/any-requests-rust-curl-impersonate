@@ -311,6 +311,16 @@ where
             }
         }
 
+        // Snapshot what is about to go on the wire: default headers, `Host`,
+        // proxy headers and cookies are already in the map. The response
+        // reports it as curl_cffi's `Response.request`.
+        let sent_request = crate::SentRequest {
+            method: req.method().clone(),
+            uri: uri.clone(),
+            version: req.version(),
+            headers: req.headers().clone(),
+        };
+
         let mut res = match pooled.try_send_request(req).await {
             Ok(res) => res,
             Err(mut err) => {
@@ -347,6 +357,7 @@ where
 
         // If the Connector included connection info, add to Response...
         res.extensions_mut().insert(pooled.conn_info.clone());
+        res.extensions_mut().insert(sent_request);
 
         // If pooled is HTTP/2, we can toss this reference immediately.
         //

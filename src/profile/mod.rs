@@ -115,6 +115,16 @@ impl Profile {
                 }),
             };
         }
+        // curl_cffi spells the tor preset `tor`; the record here is `tor145`.
+        // An exact typo-free alias keeps an existing caller's name working, and
+        // only when nothing else already answers to it. The alias keeps its own
+        // name (like every other record that `extends` a base).
+        if name == "tor" {
+            return Some(Profile {
+                wire: "tor145",
+                name: "tor",
+            });
+        }
         let specs = SPECS.lock().ok()?;
         if let Some(spec) = specs.iter().find(|spec| spec.name == name) {
             return Some(Profile {
@@ -211,11 +221,16 @@ impl Profile {
                 return meta.deviation;
             }
         }
+        // The record's own gaps plus what this linked build cannot send. An
+        // alias carries none of its own, so it falls back to its base, which is
+        // where the wire fields live and the record the binary actually sends.
+        // Presets without a fingerprint report nothing here; `Prepared` falls
+        // back to `profile::deviation`.
         let record = self.fingerprint()?;
-        match record.deviation() {
-            Some(note) => Some(note),
-            None => self.extends().and_then(fingerprint::find).and_then(Fingerprint::deviation),
-        }
+        record
+            .deviation_against_linked_build()
+            .or_else(|| self.extends().and_then(fingerprint::find).and_then(Fingerprint::deviation_against_linked_build))
+            .map(|note| crate::fingerprint::parse::leak(&note))
     }
 
     /// Whether this client must not negotiate HTTP/2.

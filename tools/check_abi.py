@@ -292,11 +292,11 @@ def rust_type(spelling):
         pointee = inner[:-1].strip()
         if pointee == "char":
             return "*const std::ffi::c_char" if is_const else "*mut std::ffi::c_char"
-        if pointee == "uint8_t":
+        if pointee in ("uint8_t", "unsigned char"):
             return "*const u8" if is_const else "*mut u8"
         # Every opaque handle type is declared by the crate under the same
         # name, so the guard compares against the real type, not `c_void`.
-        if pointee in ("RciClient", "RciRequestJob"):
+        if pointee in ("RciClient", "RciRequestJob", "RciTlsStream"):
             return f"*mut crate::{pointee}"
         return "*mut std::ffi::c_void"
     # A typedef'd callback type may be passed NULL from C, which is Rust's
@@ -305,8 +305,24 @@ def rust_type(spelling):
         "RciHeadCallback": "Option<crate::RciHeadCallback>",
         "RciChunkCallback": "Option<crate::RciChunkCallback>",
         "RciReadCallback": "Option<crate::RciReadCallback>",
+        # The WebSocket event callbacks are `Option<fn>` in the Rust signature.
+        "RciEventCallback": "Option<crate::RciEventCallback>",
+        "RciMessageCallback": "Option<crate::RciMessageCallback>",
+        "RciTextCallback": "Option<crate::RciTextCallback>",
+        "RciCloseCallback": "Option<crate::RciCloseCallback>",
     }
-    return {"void": "()", "uint32_t": "u32", "uint16_t": "u16", "int": "std::ffi::c_int", "size_t": "usize", "bool": "bool", **callbacks}.get(inner, inner)
+    return {
+        "void": "()",
+        "uint32_t": "u32",
+        "uint16_t": "u16",
+        "unsigned short": "u16",
+        "int": "std::ffi::c_int",
+        "int64_t": "i64",
+        "uint64_t": "u64",
+        "size_t": "usize",
+        "bool": "bool",
+        **callbacks,
+    }.get(inner, inner)
 
 
 GUARD_HEADER = """\

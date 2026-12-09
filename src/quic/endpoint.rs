@@ -181,6 +181,22 @@ impl H3Endpoint {
         self.settings.as_deref().unwrap_or(self.profile.settings)
     }
 
+    /// Connect, send the HTTP/3 preface and wait for the peer's SETTINGS, so
+    /// the caller can open a request stream. Shared by `request_with` and
+    /// `stream_request`.
+    async fn open(&self, addr: SocketAddr, host: &str) -> Result<(Connection, std::time::Duration), String> {
+        let connection =
+            self.endpoint.connect(addr, host).map_err(|error| error.to_string())?.await.map_err(|error| format!("connect: {error:?}"))?;
+        let started = std::time::Instant::now();
+        send_preface(&connection, self.settings_for_send()).await?;
+        let incoming = connection.clone();
+        let control_seen = tokio::spawn(async move { drain_incoming(incoming).await });
+        // The server's SETTINGS must arrive before the request. Sending first
+        // makes the server reset the request stream.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), control_seen).await;
+        Ok((connection, started.elapsed()))
+    }
+
     /// Transport-parameter text encoded into the handshake.
     pub fn transport_parameters(&self) -> &str {
         &self.transport_parameters
@@ -193,20 +209,93 @@ impl H3Endpoint {
 
     /// Header fields `request` writes, including an optional cookie line.
     pub fn assemble_headers(&self, host: &str, path: &str, cookies: Option<&str>) -> Vec<(String, String)> {
-        request_headers(self, host, path, cookies)
+        let cookie_values = cookies.map_or_else(Vec::new, |raw| {
+            let split = policy::split_for(CookieProtocol::Http3, self.split_cookies);
+            cookies::cookie_headers(raw, split)
+        });
+        request_headers(self, "GET", host, path, &[], &cookie_values)
     }
 
-    /// Open one request and read the response headers and body.
+    /// Open one GET and read the response headers and body.
     pub async fn get(&self, addr: SocketAddr, host: &str, path: &str) -> Result<H3Response, String> {
-        let connection =
-            self.endpoint.connect(addr, host).map_err(|error| error.to_string())?.await.map_err(|error| format!("connect: {error:?}"))?;
-        send_preface(&connection, self.settings_for_send()).await?;
-        let incoming = connection.clone();
-        let control_seen = tokio::spawn(async move { drain_incoming(incoming).await });
-        // The server's SETTINGS must arrive before the request. Sending first
-        // makes the server reset the request stream.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), control_seen).await;
-        request(self, &connection, host, path, None).await
+        self.request_with(addr, "GET", host, path, &[], &[], &[]).await
+    }
+
+    /// Open one request with `method`, caller header fields, `Cookie` values
+    /// (already split as the preset asks) and a body, then read the response.
+    ///
+    /// A caller header whose name matches an emulated one replaces it; a
+    /// `None` value removes the emulated header, matching the request
+    /// builder's `remove_header`. Pseudo-header names are ignored, since
+    /// `:method`, `:authority`, `:scheme` and `:path` are built from the
+    /// arguments.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_with(
+        &self,
+        addr: SocketAddr,
+        method: &str,
+        host: &str,
+        path: &str,
+        headers: &[(String, Option<String>)],
+        cookies: &[String],
+        body: &[u8],
+    ) -> Result<H3Response, String> {
+        let (connection, _) = self.open(addr, host).await?;
+        request(self, &connection, method, host, path, headers, cookies, body).await
+    }
+
+    /// Send one request and stream the response: `on_head` runs once when the
+    /// response's HEADERS frame is decoded, and `on_chunk` for every DATA
+    /// frame as it arrives. Returning an error from `on_chunk` aborts the
+    /// read. A caller that only wants the whole body uses [`request_with`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stream_request(
+        &self,
+        addr: SocketAddr,
+        method: &str,
+        host: &str,
+        path: &str,
+        headers: &[(String, Option<String>)],
+        cookies: &[String],
+        body: &[u8],
+        mut on_head: impl FnMut(Vec<(String, String)>),
+        mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let (connection, _) = self.open(addr, host).await?;
+        let (mut send, mut recv) = connection.open_bi().await.map_err(|error| format!("open bi: {error:?}"))?;
+        let owned = request_headers(self, method, host, path, headers, cookies);
+        let header_list: Vec<(&str, &str)> = owned.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        send.write_all(&h3::headers_frame(&header_list)).await.map_err(|error| format!("write request: {error:?}"))?;
+        if !body.is_empty() {
+            send.write_all(&h3::data_frame(body)).await.map_err(|error| format!("write body: {error:?}"))?;
+        }
+        send.finish().map_err(|error| format!("finish request: {error:?}"))?;
+        let mut buf = BytesMut::new();
+        let mut heads = false;
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = recv.read(&mut chunk).await.map_err(|error| format!("read response: {error:?}"))?;
+            match read {
+                Some(n) => buf.extend_from_slice(&chunk[..n]),
+                None => break,
+            }
+            while let Some(frame) = h3::decode_frame(&mut buf) {
+                match frame {
+                    Frame::Headers(payload) => {
+                        if !heads {
+                            heads = true;
+                            on_head(h3::decode_headers(&payload).map_err(|error| error.to_string())?);
+                        }
+                    }
+                    Frame::Data(payload) => on_chunk(&payload)?,
+                    Frame::Other => {}
+                }
+            }
+        }
+        if !heads {
+            return Err("response had no headers".to_string());
+        }
+        Ok(())
     }
 }
 
@@ -265,19 +354,28 @@ async fn write_uni(connection: &Connection, bytes: &[u8]) -> Result<(), String> 
     Ok(())
 }
 
-/// Send one GET and collect the response.
+/// Send one request and collect the response.
+#[allow(clippy::too_many_arguments)]
 async fn request(
     endpoint: &H3Endpoint,
     connection: &Connection,
+    method: &str,
     host: &str,
     path: &str,
-    cookies: Option<&str>,
+    extra_headers: &[(String, Option<String>)],
+    cookies: &[String],
+    body: &[u8],
 ) -> Result<H3Response, String> {
     let (mut send, mut recv) = connection.open_bi().await.map_err(|error| format!("open bi: {error:?}"))?;
-    let owned = request_headers(endpoint, host, path, cookies);
+    let owned = request_headers(endpoint, method, host, path, extra_headers, cookies);
     let headers: Vec<(&str, &str)> = owned.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
     let frame = h3::headers_frame(&headers);
     send.write_all(&frame).await.map_err(|error| format!("write request: {error:?}"))?;
+    if !body.is_empty() {
+        // A request body is one DATA frame before the stream is finished; the
+        // server reads until close, so an empty body simply sends none.
+        send.write_all(&h3::data_frame(body)).await.map_err(|error| format!("write body: {error:?}"))?;
+    }
     send.finish().map_err(|error| format!("finish request: {error:?}"))?;
 
     let mut buf = BytesMut::new();
@@ -308,12 +406,19 @@ async fn request(
 
 /// The pseudo-headers in the preset's order, followed by the headers selected
 /// for a negotiated HTTP/3 connection.
-fn request_headers(endpoint: &H3Endpoint, host: &str, path: &str, cookies: Option<&str>) -> Vec<(String, String)> {
+fn request_headers(
+    endpoint: &H3Endpoint,
+    method: &str,
+    host: &str,
+    path: &str,
+    extra: &[(String, Option<String>)],
+    cookies: &[String],
+) -> Vec<(String, String)> {
     let mut headers = Vec::new();
     let order = endpoint.pseudo_order.as_deref().unwrap_or(endpoint.profile.pseudo_order);
     for letter in order.chars() {
         let (name, value) = match letter {
-            'm' => (":method", "GET".to_string()),
+            'm' => (":method", method.to_string()),
             'a' => (":authority", host.to_string()),
             's' => (":scheme", "https".to_string()),
             'p' => (":path", path.to_string()),
@@ -332,15 +437,21 @@ fn request_headers(endpoint: &H3Endpoint, host: &str, path: &str, cookies: Optio
     if let Some(order) = endpoint.header_order.as_deref().or(endpoint.profile.header_order) {
         fields = policy::order_headers(&fields, order);
     }
+    // A caller header replaces the emulated one of the same name, and a `None`
+    // value removes it; the pseudo-headers above are not caller-settable.
+    let lowered: Vec<(String, Option<String>)> =
+        extra.iter().filter(|(name, _)| !name.starts_with(':')).map(|(name, value)| (name.to_ascii_lowercase(), value.clone())).collect();
+    if !lowered.is_empty() {
+        let overridden: Vec<&str> = lowered.iter().map(|(name, _)| name.as_str()).collect();
+        fields.retain(|(name, _)| !overridden.contains(&name.to_ascii_lowercase().as_str()));
+        fields.extend(lowered.into_iter().filter_map(|(name, value)| value.map(|value| (name, value))));
+    }
     // HTTP/3 field names are lowercase. curl-impersonate stores them in the
     // preset's original capitalisation and nghttp3 lowercases them on output, so
     // the same is done here. A capital letter in a name is a message error.
     headers.extend(fields.into_iter().map(|(name, value)| (name.to_ascii_lowercase(), value)));
-    if let Some(raw) = cookies {
-        let split = policy::split_for(CookieProtocol::Http3, endpoint.split_cookies);
-        for value in cookies::cookie_headers(raw, split) {
-            headers.push(("cookie".to_string(), value));
-        }
+    for value in cookies {
+        headers.push(("cookie".to_string(), value.clone()));
     }
     headers
 }

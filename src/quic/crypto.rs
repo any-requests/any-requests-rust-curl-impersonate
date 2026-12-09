@@ -926,10 +926,14 @@ fn register_cert_compression(builder: &mut SslContextBuilder, algorithm: &str) -
 /// btls exposes key shares, ECH grease and ALPS only on `Ssl`, so they cannot
 /// be set on the shared context.
 fn apply_connection_settings(ssl: &mut Ssl, tls: &QuicTls) -> Result<(), String> {
-    // Raw codepoints, so ML-DSA and GREASE reach the QUIC ClientHello.
+    // Raw codepoints, so ML-DSA and GREASE reach the QUIC ClientHello. A stock
+    // BoringSSL rejects an unknown codepoint and fails the connection, so trim
+    // to what the linked build can carry first; a patched build keeps the full
+    // captured list.
     if let Some(codes) = &tls.sigalgs_codes {
+        let installed = crate::policy::installable_sigalg_codes(codes);
         #[allow(unsafe_code)]
-        let rc = unsafe { btls_sys::SSL_set_verify_algorithm_prefs(ssl.as_ptr(), codes.as_ptr().cast(), codes.len()) };
+        let rc = unsafe { btls_sys::SSL_set_verify_algorithm_prefs(ssl.as_ptr(), installed.as_ptr().cast(), installed.len()) };
         if rc != 1 {
             return Err("signature algorithm preferences were rejected".to_string());
         }

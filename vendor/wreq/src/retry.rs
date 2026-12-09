@@ -36,7 +36,7 @@
 //! Some common properties to check include if the request method is
 //! idempotent, or if the response status code indicates a transient error.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use http::Request;
 
@@ -45,12 +45,25 @@ use crate::{
     client::layer::retry::{Action, Classifier, ClassifyFn, ReqRep, ScopeFn, Scoped},
 };
 
+/// How the wait between retries grows with the attempt number.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Backoff {
+    /// `delay * attempt`.
+    #[default]
+    Linear,
+    /// `delay * 2^(attempt - 1)`.
+    Exponential,
+}
+
 /// A retry policy.
 pub struct Policy {
     pub(crate) budget: Option<f32>,
     pub(crate) classifier: Classifier,
     pub(crate) max_retries_per_request: u32,
     pub(crate) scope: Scoped,
+    pub(crate) delay: Duration,
+    pub(crate) jitter: Duration,
+    pub(crate) backoff: Backoff,
 }
 
 impl Policy {
@@ -104,6 +117,9 @@ impl Policy {
             classifier: Classifier::Never,
             max_retries_per_request: 2,
             scope: Scoped::Dyn(Arc::new(ScopeFn(func))),
+            delay: Duration::ZERO,
+            jitter: Duration::ZERO,
+            backoff: Backoff::Linear,
         }
     }
 
@@ -160,6 +176,31 @@ impl Policy {
         self
     }
 
+    /// Set the base wait before a retry.
+    ///
+    /// With [`Backoff::Linear`] the wait before attempt `n` is
+    /// `delay * n`; with [`Backoff::Exponential`] it is `delay * 2^(n - 1)`.
+    /// The default is no wait, matching the original retry behavior.
+    #[inline]
+    pub fn delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
+    }
+
+    /// Add a uniformly random wait in `0..=jitter` on top of the backoff.
+    #[inline]
+    pub fn jitter(mut self, jitter: Duration) -> Self {
+        self.jitter = jitter;
+        self
+    }
+
+    /// Choose how the wait grows between attempts.
+    #[inline]
+    pub fn backoff(mut self, backoff: Backoff) -> Self {
+        self.backoff = backoff;
+        self
+    }
+
     /// Provide a classifier to determine if a request should be retried.
     ///
     /// # Example
@@ -193,6 +234,9 @@ impl Default for Policy {
             classifier: Classifier::ProtocolNacks,
             max_retries_per_request: 2,
             scope: Scoped::Unscoped,
+            delay: Duration::ZERO,
+            jitter: Duration::ZERO,
+            backoff: Backoff::Linear,
         }
     }
 }

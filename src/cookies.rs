@@ -41,6 +41,25 @@ pub struct StoredCookie {
     pub host_only: bool,
 }
 
+/// The cookie a `Set-Cookie` field describes, parsed the way the jar stores it.
+///
+/// `uri` is the URL the response came from: it supplies the default path and
+/// the origin a `Domain=` must domain-match. Returns `None` for a field with
+/// no name (which RFC 6265 §5.3 says to ignore) or a `Domain=` the origin does
+/// not match (a site planting a cookie for another host).
+///
+/// `host_only` is `true` when no `Domain=` was sent, so only the exact origin
+/// host may receive it. `expires` is a Unix time; `0` is a session cookie. An
+/// empty value with `Max-Age<=0` or an already-passed `Expires` is a deletion,
+/// which the jar records as a `Set-Cookie` with an empty value and a past time.
+///
+/// A binding that wants to show `response.cookies` without a jar (a one-shot
+/// `rci_get`, or a `Set-Cookie` on a response the caller merged itself) parses
+/// the field here instead of re-implementing RFC 6265 in its own language.
+pub fn parse_set_cookie(uri: &Uri, set_cookie: &str) -> Option<StoredCookie> {
+    netscape_change(uri, set_cookie).map(|(_, _, cookie)| cookie)
+}
+
 /// Cookie store the shipped client installs.
 ///
 /// `set_cookies` records `CURLINFO_COOKIECHANGES` lines and keeps the parsed
@@ -77,6 +96,42 @@ impl ChangeLog {
     /// The whole jar, newest first-set order preserved.
     pub fn jar(&self) -> Vec<StoredCookie> {
         self.jar.lock().expect("cookie jar").clone()
+    }
+
+    /// Add or replace one cookie by its full key (name + domain + path), the
+    /// way `CURLINFO_COOKIELIST` with a `Set-Cookie` line does. An empty
+    /// domain and the path `/` make it a handle-wide cookie, which is what a
+    /// binding's `cookies.set(name, value)` means.
+    pub fn set(&self, cookie: StoredCookie) {
+        let mut jar = self.jar.lock().expect("cookie jar");
+        jar.retain(|existing| !same_cookie(existing, &cookie));
+        jar.push(cookie);
+    }
+
+    /// Remove a cookie by its key. Returns whether one was there.
+    pub fn delete(&self, name: &str, domain: &str, path: &str) -> bool {
+        let key = StoredCookie {
+            name: name.to_string(),
+            value: String::new(),
+            domain: domain.to_string(),
+            path: path.to_string(),
+            secure: false,
+            http_only: false,
+            expires: 0,
+            host_only: false,
+        };
+        let mut jar = self.jar.lock().expect("cookie jar");
+        let before = jar.len();
+        jar.retain(|existing| !same_cookie(existing, &key));
+        before != jar.len()
+    }
+
+    /// Drop every cookie the handle holds. Returns how many were removed.
+    pub fn clear(&self) -> usize {
+        let mut jar = self.jar.lock().expect("cookie jar");
+        let removed = jar.len();
+        jar.clear();
+        removed
     }
 
     /// Put a cookie in the jar before the first request, without a domain or
@@ -120,16 +175,50 @@ impl CookieStore for ChangeLog {
         }
     }
 
-    fn cookies(&self, _uri: &Uri, version: Version) -> Cookies {
-        let jar = self.jar.lock().expect("cookie jar");
-        if jar.is_empty() {
+    fn cookies(&self, uri: &Uri, version: Version) -> Cookies {
+        self.cookies_with(uri, version, &[])
+    }
+}
+
+impl ChangeLog {
+    /// The `Cookie` headers the jar plus `extra` produce for `version`.
+    ///
+    /// The jar is filtered the way RFC 6265 requires: a cookie only goes to a
+    /// host it domain-matches, a path it path-matches, and (when `Secure`)
+    /// only over a secure scheme; expired entries are dropped from the jar at
+    /// the same time. `extra` are per-request cookies with no scope
+    /// attributes, so they apply to every request: a same-named jar cookie
+    /// takes the new value in place, the rest follow the jar. The split is
+    /// chosen here from the version the connection actually negotiated, so
+    /// an https request that ends up on HTTP/1.1 still gets one header.
+    ///
+    /// The order is the jar's own (longer-path-first, first-set for equal
+    /// paths), which is what RFC 6265 §5.4 asks for. The curl_cffi byte
+    /// sequence (last-in first-out) is [`ChangeLog::wire_cookie_values`].
+    pub(crate) fn cookies_with(&self, uri: &Uri, version: Version, extra: &[(String, String)]) -> Cookies {
+        self.cookies_for(uri, version, extra)
+    }
+
+    /// The domain/path/secure filtering `Cookies::cookies` does, with the
+    /// enum's own oldest-first collection order kept for callers that build a
+    /// header of their own.
+    pub(crate) fn cookies_for(&self, uri: &Uri, version: Version, extra: &[(String, String)]) -> Cookies {
+        let now = unix_now();
+        let pairs = {
+            let mut jar = self.jar.lock().expect("cookie jar");
+            // A cookie whose expiry has passed is gone, not merely hidden; drop
+            // it so `jar()` and `COOKIELIST` agree with what goes on the wire.
+            jar.retain(|cookie| cookie.expires == 0 || cookie.expires > now);
+            request_pairs(&jar, uri, now, extra)
+        };
+        if pairs.is_empty() {
             return Cookies::Empty;
         }
         let protocol = match version {
             Version::HTTP_2 | Version::HTTP_3 => CookieProtocol::Http2,
             _ => CookieProtocol::Http1,
         };
-        let combined = jar.iter().map(|cookie| format!("{}={}", cookie.name, cookie.value)).collect::<Vec<_>>().join("; ");
+        let combined = pairs.into_iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join("; ");
         let split = policy::split_for(protocol, self.split_cookies);
         let values = cookie_headers(&combined, split);
         if split {
@@ -138,6 +227,157 @@ impl CookieStore for ChangeLog {
             values.first().and_then(|value| HeaderValue::from_str(value).ok()).map(Cookies::Compressed).unwrap_or(Cookies::Empty)
         }
     }
+
+    /// The `Cookie` header values curl_cffi would send for `uri` at `version`:
+    /// the jar scoped the RFC 6265 way, the request's own cookies laid over
+    /// it, and the whole set in the last-in-first-out order libcurl's cookie
+    /// engine reads its jar back in.
+    ///
+    /// A binding that shows `Cookie` bytes must use this rather than
+    /// re-deriving the order; the transport's own header path keeps the
+    /// jar's oldest-first order, which is what RFC 6265 asks for and is a
+    /// different byte sequence than curl_cffi's.
+    pub(crate) fn wire_cookie_values(&self, uri: &Uri, version: Version, extra: &[(String, String)]) -> Vec<String> {
+        let now = unix_now();
+        let pairs = {
+            let mut jar = self.jar.lock().expect("cookie jar");
+            jar.retain(|cookie| cookie.expires == 0 || cookie.expires > now);
+            wire_pairs(request_pairs(&jar, uri, now, extra))
+        };
+        if pairs.is_empty() {
+            return Vec::new();
+        }
+        let protocol = match version {
+            Version::HTTP_2 | Version::HTTP_3 => CookieProtocol::Http2,
+            _ => CookieProtocol::Http1,
+        };
+        let combined = pairs.into_iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join("; ");
+        let split = policy::split_for(protocol, self.split_cookies);
+        cookie_headers(&combined, split)
+    }
+}
+
+/// A request-scoped cookie store: the handle's jar with a request's own
+/// cookies laid over it.
+///
+/// wreq asks its cookie store for the `Cookie` header *after* the connection
+/// negotiated a version, and reports `Set-Cookie` back to the same store, so
+/// this overlay both keeps the split correct and lets the handle's jar and
+/// change log see the response.
+pub struct OverlayCookies {
+    shared: std::sync::Arc<ChangeLog>,
+    extra: Vec<(String, String)>,
+}
+
+impl OverlayCookies {
+    pub(crate) fn new(shared: std::sync::Arc<ChangeLog>, extra: Vec<(String, String)>) -> Self {
+        Self { shared, extra }
+    }
+}
+
+impl CookieStore for OverlayCookies {
+    fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, uri: &Uri) {
+        self.shared.set_cookies(cookie_headers, uri);
+    }
+
+    fn cookies(&self, uri: &Uri, version: Version) -> Cookies {
+        self.shared.cookies_with(uri, version, &self.extra)
+    }
+}
+
+/// The `Cookie` pairs a request carries: the jar's cookies scoped and filtered
+/// the RFC 6265 way, with the request's own cookies laid over them.
+///
+/// The order is the jar's own (longer-path-first, first-set for equal paths),
+/// which is what RFC 6265 asks for; the wire spelling curl_cffi uses is
+/// [`wire_pairs`].
+pub(crate) fn request_pairs(jar: &[StoredCookie], uri: &Uri, now: i64, extra: &[(String, String)]) -> Vec<(String, String)> {
+    let host = uri.host().unwrap_or("").trim_start_matches('.').trim_end_matches('.');
+    let path = request_path(uri);
+    let secure = matches!(uri.scheme_str(), Some("https" | "wss"));
+    let mut matched: Vec<&StoredCookie> = jar
+        .iter()
+        .filter(|cookie| {
+            (cookie.expires == 0 || cookie.expires > now)
+                && (cookie.domain.is_empty() || host_matches(host, &cookie.domain, cookie.host_only))
+                && path_matches(&path, &cookie.path)
+                && (!cookie.secure || secure)
+        })
+        .collect();
+    // RFC 6265 §5.4: longer paths first; the jar keeps first-set order for
+    // equal paths because the sort is stable.
+    matched.sort_by_key(|cookie| std::cmp::Reverse(cookie.path.len()));
+    let mut pairs: Vec<(String, String)> = matched.iter().map(|cookie| (cookie.name.clone(), cookie.value.clone())).collect();
+    for (name, value) in extra {
+        match pairs.iter_mut().find(|(existing, _)| existing == name) {
+            Some(slot) => slot.1 = value.clone(),
+            None => pairs.push((name.clone(), value.clone())),
+        }
+    }
+    pairs
+}
+
+/// Put pairs in curl_cffi's `Cookie` wire order.
+///
+/// libcurl's cookie engine reads its jar back last-in first-out, so a binding
+/// that adds `a`, then `b`, then `c` sends `c=3; b=2; a=1` — a byte sequence a
+/// fingerprint can see. `requests-python` re-implemented that reversal in
+/// Python (`encode_cookie_header`), because the transport here sends the
+/// jar's older-first order. This is the one shared spelling: a binding hands
+/// a channel its jar plus the request's own cookies, and gets the values
+/// curl_cffi would put on the wire.
+pub fn wire_pairs(mut pairs: Vec<(String, String)>) -> Vec<(String, String)> {
+    pairs.reverse();
+    pairs
+}
+
+/// The request path RFC 6265 matches cookie paths against.
+fn request_path(uri: &Uri) -> String {
+    match uri.path() {
+        "" => "/".to_string(),
+        path => path.to_string(),
+    }
+}
+
+/// The default cookie path for a response with no `Path` attribute: the
+/// directory of the request URI (RFC 6265 §5.1.4).
+fn default_path(uri: &Uri) -> String {
+    let path = request_path(uri);
+    if !path.starts_with('/') {
+        return "/".to_string();
+    }
+    match path.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(at) => path[..at].to_string(),
+    }
+}
+
+/// Whether `host` is `domain` or a subdomain of it. IP addresses only match
+/// exactly; a `Domain` attribute never widens them.
+fn host_matches(host: &str, domain: &str, host_only: bool) -> bool {
+    let host = host.to_ascii_lowercase();
+    let domain = domain.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+    if domain.is_empty() {
+        return true;
+    }
+    if host == domain {
+        return true;
+    }
+    if host_only || host.parse::<std::net::IpAddr>().is_ok() || domain.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    host.strip_suffix(&domain).is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// RFC 6265 §5.1.4 path-match.
+fn path_matches(request: &str, cookie_path: &str) -> bool {
+    if cookie_path.is_empty() || cookie_path == "/" {
+        return true;
+    }
+    if request == cookie_path {
+        return true;
+    }
+    request.strip_prefix(cookie_path).is_some_and(|rest| cookie_path.ends_with('/') || rest.starts_with('/'))
 }
 
 fn netscape_change(uri: &Uri, set_cookie: &str) -> Option<(String, String, StoredCookie)> {
@@ -151,8 +391,8 @@ fn netscape_change(uri: &Uri, set_cookie: &str) -> Option<(String, String, Store
         return None;
     }
     let mut value = value.trim().to_string();
-    let mut path = "/".to_string();
-    let origin = uri.host().unwrap_or("").trim_start_matches('.').to_string();
+    let mut path = default_path(uri);
+    let origin = uri.host().unwrap_or("").trim_start_matches('.').trim_end_matches('.').to_string();
     let mut domain = origin.clone();
     let mut host_only = true;
     let mut secure = false;
@@ -176,16 +416,28 @@ fn netscape_change(uri: &Uri, set_cookie: &str) -> Option<(String, String, Store
             let key = key.trim();
             let raw = raw.trim();
             if key.eq_ignore_ascii_case("path") {
-                path = raw.to_string();
+                // An invalid Path attribute is ignored; the default applies.
+                if raw.starts_with('/') {
+                    path = raw.to_string();
+                }
             } else if key.eq_ignore_ascii_case("domain") && !raw.is_empty() {
-                domain = raw.trim_start_matches('.').to_string();
+                let requested = raw.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+                // RFC 6265 §5.3: a Domain that does not domain-match the
+                // origin is rejected outright, so one site cannot plant a
+                // cookie for another.
+                if origin.is_empty() || !host_matches(&origin, &requested, false) {
+                    return None;
+                }
+                domain = requested;
                 host_only = false;
             } else if key.eq_ignore_ascii_case("max-age") {
-                if raw == "0" {
-                    delete = true;
-                    value.clear();
-                } else if let Ok(seconds) = raw.parse::<i64>() {
-                    expires = unix_now().saturating_add(seconds);
+                if let Ok(seconds) = raw.parse::<i64>() {
+                    if seconds <= 0 {
+                        delete = true;
+                        value.clear();
+                    } else {
+                        expires = unix_now().saturating_add(seconds);
+                    }
                 }
             } else if key.eq_ignore_ascii_case("expires") && expires == 0 && !raw.is_empty() {
                 if let Some(at) = parse_http_date(raw) {
@@ -212,7 +464,12 @@ fn netscape_change(uri: &Uri, set_cookie: &str) -> Option<(String, String, Store
 
 /// Two cookies are the same entry when the name, domain and path match.
 fn same_cookie(existing: &StoredCookie, cookie: &StoredCookie) -> bool {
-    existing.name.eq_ignore_ascii_case(&cookie.name) && existing.domain.eq_ignore_ascii_case(&cookie.domain) && existing.path == cookie.path
+    // An unscoped cookie (domain ""), which is what a binding's
+    // `cookies.set(name, value)` creates, stands for the same cookie as one a
+    // server later scopes: either replaces the other instead of both being
+    // sent. Two scoped cookies only collide when their domains and paths agree.
+    let same_domain = existing.domain.eq_ignore_ascii_case(&cookie.domain) || existing.domain.is_empty() || cookie.domain.is_empty();
+    existing.name.eq_ignore_ascii_case(&cookie.name) && same_domain && existing.path == cookie.path
 }
 
 fn unix_now() -> i64 {
@@ -306,15 +563,17 @@ mod more_tests {
         assert_eq!(deleted.0, "DELETE");
         assert_eq!(deleted.2.value, "");
         assert!(deleted.1.contains("/x"));
-        // A cookie with no semicolon has no attributes and defaults to path /.
-        assert!(line("plain=1").unwrap().contains("\t/\tFALSE\t0\tplain\t1"));
+        // A cookie with no Path attribute defaults to the request directory.
+        assert!(line("plain=1").unwrap().contains("\t/some\tFALSE\t0\tplain\t1"));
         // A Secure cookie flips the flag column.
         assert!(line("s=1; Secure").unwrap().contains("\tTRUE\t"));
         // A cookie without an `=` is ignored.
         assert_eq!(netscape_change(&uri, "novalue"), None);
         // A leading dot on the domain is stripped.
-        let dotted = netscape_change(&uri, "d=1; Domain=.other.example").unwrap();
-        assert!(dotted.1.starts_with("other.example\t"));
+        let dotted = netscape_change(&uri, "d=1; Domain=.example.com").unwrap();
+        assert!(dotted.1.starts_with("example.com\t"));
+        // A Domain that does not domain-match the origin is rejected.
+        assert_eq!(netscape_change(&uri, "d=1; Domain=other.example"), None);
         assert_eq!(dotted.2.name, "d");
     }
 
@@ -353,6 +612,25 @@ mod branch_tests {
     use super::*;
 
     #[test]
+    fn parse_set_cookie_reports_the_stored_shape() {
+        let uri = Uri::from_static("https://www.example.com/a/b/page");
+        let cookie = parse_set_cookie(&uri, "sid=abc; Path=/a; Secure; HttpOnly; Max-Age=60").unwrap();
+        assert_eq!(cookie.name, "sid");
+        assert_eq!(cookie.value, "abc");
+        assert_eq!(cookie.domain, "www.example.com");
+        assert!(cookie.host_only, "no Domain= means only the origin host");
+        assert_eq!(cookie.path, "/a");
+        assert!(cookie.secure && cookie.http_only);
+        assert!(cookie.expires > 0, "Max-Age set a future time");
+        // No Path attribute: the request directory, not the request path.
+        assert_eq!(parse_set_cookie(&uri, "plain=1").unwrap().path, "/a/b");
+        // A Domain= the origin does not match is rejected outright.
+        assert!(parse_set_cookie(&uri, "x=1; Domain=other.example").is_none());
+        // A field with no name is ignored.
+        assert!(parse_set_cookie(&uri, "novalue").is_none());
+    }
+
+    #[test]
     fn a_header_that_is_not_a_cookie_line_is_skipped() {
         // `netscape_change` returns `None` for these, so `set_cookies` records
         // nothing and leaves the jar empty.
@@ -379,10 +657,10 @@ mod branch_tests {
     #[test]
     fn the_jar_carries_every_attribute_a_binding_shows() {
         let log = ChangeLog::with_discard(true, false);
-        let uri = Uri::from_static("https://example.com/a/b");
+        let uri = Uri::from_static("https://www.example.com/a/b");
         let headers = [
             &HeaderValue::from_static("id=1; Path=/a; Secure; HttpOnly; Max-Age=60"),
-            &HeaderValue::from_static("k=2; Domain=.other.example; Path=/"),
+            &HeaderValue::from_static("k=2; Domain=.example.com; Path=/"),
         ];
         CookieStore::set_cookies(&log, &mut headers.into_iter(), &uri);
         let jar = log.jar();
@@ -394,13 +672,59 @@ mod branch_tests {
         assert!(first.host_only, "no Domain attribute: host-only");
         assert!(first.expires > unix_now(), "Max-Age moved the expiry into the future");
         let second = &jar[1];
-        assert_eq!(second.domain, "other.example");
+        assert_eq!(second.domain, "example.com");
         assert!(!second.host_only, "a Domain attribute widens the match");
         assert_eq!(second.expires, 0, "no Max-Age or Expires: a session cookie");
         // Deleting the same name/domain/path removes it.
         let deleted = [&HeaderValue::from_static("id=; Path=/a; Max-Age=0")];
         CookieStore::set_cookies(&log, &mut deleted.into_iter(), &uri);
         assert_eq!(log.jar().len(), 1, "only the other cookie remains");
+    }
+
+    #[test]
+    fn request_cookies_merge_into_one_header_over_http1() {
+        let log = ChangeLog::with_discard(true, false);
+        log.seed("session", "abc");
+        let uri = Uri::from_static("https://example.com/");
+        let Cookies::Compressed(value) = log.cookies_with(
+            &uri,
+            Version::HTTP_11,
+            &[("session".to_string(), "xyz".to_string()), ("extra".to_string(), "1".to_string())],
+        ) else {
+            panic!("HTTP/1.1 keeps one combined header");
+        };
+        assert_eq!(value, "session=xyz; extra=1");
+    }
+
+    #[test]
+    fn request_cookies_split_after_negotiation_over_http2() {
+        let log = ChangeLog::with_discard(true, false);
+        log.seed("a", "1");
+        let uri = Uri::from_static("https://example.com/");
+        let Cookies::Uncompressed(values) = log.cookies_with(&uri, Version::HTTP_2, &[("b".to_string(), "2".to_string())]) else {
+            panic!("HTTP/2 splits when the preset does");
+        };
+        let values: Vec<&str> = values.iter().map(|value| value.to_str().unwrap()).collect();
+        assert_eq!(values, ["a=1", "b=2"]);
+    }
+
+    #[test]
+    fn the_wire_cookie_values_are_curl_cffi_s_lifo_order() {
+        // curl_cffi reads libcurl's jar back last-in first-out, so `a`, `b`,
+        // `c` added in that order go out reversed. The transport's own header
+        // path keeps the jar's order; the wire spelling is this function.
+        let log = ChangeLog::with_discard(true, false);
+        for (name, value) in [("a", "1"), ("b", "2"), ("c", "3")] {
+            log.seed(name, value);
+        }
+        let uri = Uri::from_static("https://example.com/");
+        assert_eq!(log.wire_cookie_values(&uri, Version::HTTP_11, &[]), vec!["c=3; b=2; a=1"]);
+        // A request's own cookie goes first, because curl_cffi adds it to the
+        // jar last and reads it back first.
+        assert_eq!(
+            log.wire_cookie_values(&uri, Version::HTTP_11, &[("x".to_string(), "9".to_string())]),
+            vec!["x=9; c=3; b=2; a=1"]
+        );
     }
 
     #[test]
@@ -438,6 +762,116 @@ mod branch_tests {
         let uri = Uri::from_static("https://example.com/");
         let change = netscape_change(&uri, "id=1; Domain=").unwrap();
         assert!(change.1.starts_with("example.com\t"));
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    /// The one compressed `Cookie` header for `uri`, or `""` when none is sent.
+    fn sent(log: &ChangeLog, uri: &'static str) -> String {
+        let uri = Uri::from_static(uri);
+        match CookieStore::cookies(log, &uri, Version::HTTP_11) {
+            Cookies::Compressed(value) => value.to_str().unwrap().to_string(),
+            Cookies::Empty => String::new(),
+            Cookies::Uncompressed(values) => values.iter().map(|value| value.to_str().unwrap()).collect::<Vec<_>>().join("; "),
+            _ => String::new(),
+        }
+    }
+
+    fn jar_with(headers: &[&'static str], origin: &'static str) -> ChangeLog {
+        let log = ChangeLog::with_discard(false, false);
+        let uri = Uri::from_static(origin);
+        let values: Vec<HeaderValue> = headers.iter().map(|header| HeaderValue::from_static(header)).collect();
+        CookieStore::set_cookies(&log, &mut values.iter(), &uri);
+        log
+    }
+
+    #[test]
+    fn domain_path_and_secure_are_enforced_when_sending() {
+        let log = jar_with(
+            &[
+                "plain=1; Path=/",
+                "subonly=2; Path=/sub",
+                "secureonly=4; Secure; Path=/",
+                "hostonly=5; Path=/",
+                "wide=6; Domain=.example.com; Path=/",
+            ],
+            "https://example.com/app/set",
+        );
+
+        // Plain HTTP on the origin host: no Secure cookie, no /sub cookie.
+        assert_eq!(sent(&log, "http://example.com/app"), "plain=1; hostonly=5; wide=6");
+        // HTTPS and a path under /sub: all five match; the longer path first.
+        assert_eq!(
+            sent(&log, "https://example.com/sub/x"),
+            "subonly=2; plain=1; secureonly=4; hostonly=5; wide=6"
+        );
+        // A subdomain gets only the Domain cookie, never the host-only ones
+        // (including the host-only cookie whose Path would match).
+        assert_eq!(sent(&log, "https://sub.example.com/sub/x"), "wide=6");
+        assert_eq!(
+            sent(&log, "https://other.example/"),
+            "",
+            "Domain=example.com does not cover sibling domains"
+        );
+    }
+
+    #[test]
+    fn a_path_cookie_only_matches_its_subtree() {
+        assert!(path_matches("/foo", "/foo"));
+        assert!(path_matches("/foo/bar", "/foo"));
+        assert!(path_matches("/foo/bar", "/foo/"));
+        assert!(!path_matches("/foobar", "/foo"), "no match at a non-slash boundary");
+        assert!(!path_matches("/foo", "/foo/"), "a trailing slash needs the slash");
+        assert!(path_matches("/anything", "/"));
+    }
+
+    #[test]
+    fn host_matching_respects_host_only_and_ip_addresses() {
+        assert!(host_matches("example.com", "example.com", true));
+        assert!(host_matches("a.example.com", "example.com", false));
+        assert!(!host_matches("a.example.com", "example.com", true));
+        assert!(!host_matches("badexample.com", "example.com", false));
+        assert!(host_matches("127.0.0.1", "127.0.0.1", false));
+        assert!(!host_matches("127.0.0.1", "0.0.1", false), "an IP Domain never suffix-matches");
+    }
+
+    #[test]
+    fn the_default_path_is_the_request_directory() {
+        assert_eq!(default_path(&Uri::from_static("https://example.com/a/b/c")), "/a/b");
+        assert_eq!(default_path(&Uri::from_static("https://example.com/a")), "/");
+        assert_eq!(default_path(&Uri::from_static("https://example.com/")), "/");
+        assert_eq!(default_path(&Uri::from_static("https://example.com")), "/");
+    }
+
+    #[test]
+    fn expired_cookies_are_dropped_from_the_jar_before_sending() {
+        let log = ChangeLog::with_discard(false, false);
+        log.jar.lock().unwrap().push(StoredCookie {
+            name: "old".to_string(),
+            value: "1".to_string(),
+            domain: "example.com".to_string(),
+            path: "/".to_string(),
+            secure: false,
+            http_only: false,
+            expires: unix_now() - 1,
+            host_only: true,
+        });
+        assert_eq!(sent(&log, "https://example.com/"), "");
+        assert!(log.jar().is_empty(), "the expired entry is removed, not just hidden");
+    }
+
+    #[test]
+    fn a_domain_for_another_site_is_rejected() {
+        let uri = Uri::from_static("https://example.com/");
+        assert!(netscape_change(&uri, "x=1; Domain=attacker.test").is_none());
+        assert!(
+            netscape_change(&uri, "x=1; Domain=sub.example.com").is_none(),
+            "the origin may not claim a child domain"
+        );
+        assert!(netscape_change(&uri, "x=1; Domain=example.com").is_some());
     }
 }
 

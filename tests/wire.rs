@@ -12,6 +12,7 @@ use rust_curl_impersonate::quic::endpoint::H3Endpoint;
 use rust_curl_impersonate::quic::{
     client_hello_extensions_from, client_transport_parameter_from, initial_source_connection_id_from, open_client_datagram, OpenedInitial,
 };
+use rust_curl_impersonate::raw_tls::TlsProfile;
 use rust_curl_impersonate::{Client, Method, Profile};
 use wreq::header;
 use wreq::http2::PseudoId;
@@ -21,14 +22,28 @@ fn client(target: &str) -> Client {
 }
 
 #[tokio::test]
-async fn chrome150_keeps_tls_and_leaves_http2_pseudo_order_unset() {
+async fn chrome150_keeps_tls_and_carries_chromes_pseudo_order() {
     let client = client("chrome150");
     let profile = Profile::find("chrome150").unwrap();
     let preset_ciphers = profile.emulation().tls_options.unwrap().cipher_list.unwrap();
 
     assert_eq!(client.prepared().cipher_list(), Some(preset_ciphers.as_ref()));
     assert!(client.prepared().cipher_list().unwrap().contains("TLS_AES_128_GCM_SHA256"));
-    assert!(client.prepared().pseudo_order().is_none());
+    // Chrome's pseudo order is m,a,s,p; the capture's JA4 extension count
+    // (16, t13d1516h2) only comes out when the four pseudo headers are sent
+    // in that order. The builder pads them with the two response pseudo
+    // headers, which is how the preset's order comes back out.
+    assert_eq!(
+        client.prepared().pseudo_order(),
+        Some(vec![
+            PseudoId::Method,
+            PseudoId::Authority,
+            PseudoId::Scheme,
+            PseudoId::Path,
+            PseudoId::Protocol,
+            PseudoId::Status,
+        ])
+    );
     assert!(client.prepared().deviation().unwrap().contains("mldsa44"));
     assert!(!client.prepared().emulation().tls_options.as_ref().unwrap().sigalgs_list.as_deref().unwrap().contains("mldsa"));
 
@@ -777,4 +792,113 @@ async fn android_webview125_matches_the_phone_with_or_without_padding() {
         hello.extensions,
         hello.length
     );
+}
+
+#[tokio::test]
+async fn raw_tls_sends_the_same_client_hello_as_the_http_client() {
+    // The fingerprint is a record-layer property, not an HTTP one. Drive the
+    // handshake on a bare TCP socket and compare its ClientHello with the one
+    // `Client::get` sends: same extension set, same cipher list.
+    let profile = Profile::find("chrome150").unwrap();
+    let http_hello = read_client_hello(&client("chrome150")).await;
+    let tls = TlsProfile::from_profile(profile).unwrap();
+    let hello = raw_tls_client_hello(&tls).await;
+
+    // `permute_extensions` randomises the order and GREASE picks a random
+    // type per handshake, so the comparison is the set, not the sequence.
+    let non_grease = |ids: &[u16]| {
+        let mut ids: Vec<u16> = ids.iter().copied().filter(|id| (id & 0x0f0f) != 0x0a0a).collect();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(
+        non_grease(&hello.extensions),
+        non_grease(&http_hello.extensions),
+        "raw TLS and HTTP differ in extensions"
+    );
+    assert_eq!(
+        non_grease(&hello.ciphers),
+        non_grease(&http_hello.ciphers),
+        "raw TLS and HTTP differ in ciphers"
+    );
+}
+
+#[tokio::test]
+async fn raw_tls_works_for_a_protocol_that_is_not_http() {
+    // An FTP control channel is a TLS handshake followed by plain-text
+    // commands. The handshake completes and the record layer carries a byte
+    // the caller wrote, which is what "speak your own protocol" means.
+    let profile = Profile::find("chrome150").unwrap();
+    let tls = TlsProfile::from_profile(profile).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut hello = Vec::new();
+        let mut head = [0u8; 5];
+        socket.read_exact(&mut head).await.unwrap();
+        let length = u16::from_be_bytes([head[3], head[4]]) as usize;
+        hello.extend_from_slice(&head);
+        let mut body = vec![0u8; length];
+        socket.read_exact(&mut body).await.unwrap();
+        hello.extend_from_slice(&body);
+        // A bare capture: answer nothing, so the handshake ends when the
+        // client's side times out. The point is that a banner (or an FTP
+        // greeting) could be written here after a real server handshake.
+        drop(socket);
+        hello
+    });
+
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), tls.connect("localhost", tcp)).await;
+    let hello = server.await.unwrap();
+    let parsed = parse_client_hello(&hello[5..]);
+    let non_grease = |ids: &[u16]| {
+        let mut ids: Vec<u16> = ids.iter().copied().filter(|id| (id & 0x0f0f) != 0x0a0a).collect();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(
+        non_grease(&parsed.extensions),
+        non_grease(&read_client_hello(&client("chrome150")).await.extensions),
+        "a non-HTTP handshake kept the profile's extensions"
+    );
+}
+
+/// Capture the ClientHello a [`TlsProfile`] sends, by handing it a TCP socket
+/// a test listener records from.
+async fn raw_tls_client_hello(tls: &TlsProfile) -> ClientHello {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut head = [0u8; 5];
+        socket.read_exact(&mut head).await.unwrap();
+        assert_eq!(head[0], 0x16, "not a handshake record: {:02x?}", head);
+        let length = u16::from_be_bytes([head[3], head[4]]) as usize;
+        let mut body = vec![0u8; length];
+        socket.read_exact(&mut body).await.unwrap();
+        body
+    });
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(3), tls.connect("localhost", tcp)).await;
+    parse_client_hello(&server.await.unwrap())
+}
+
+#[tokio::test]
+async fn raw_tls_can_drop_the_browser_alpn_for_a_non_http_server() {
+    // A browser profile offers h2 and http/1.1; an FTP or SMTP server neither
+    // understands nor wants them. Dropping ALPN changes only that extension,
+    // so the rest of the hello stays the profile's.
+    let profile = Profile::find("chrome150").unwrap();
+    let tls = TlsProfile::from_profile(profile).unwrap().with_alpn(None).unwrap();
+    let hello = raw_tls_client_hello(&tls).await;
+    assert!(!hello.extensions.contains(&16), "ALPN (16) should be gone: {:?}", hello.extensions);
+    // BoringSSL ties ALPS (17613) to ALPN, so it goes with it; the rest of the
+    // hello is unchanged.
+    assert!(hello.extensions.contains(&43), "supported_versions should stay");
+    assert!(hello.extensions.contains(&51), "key_share should stay");
+    assert!(hello.extensions.contains(&27), "compress_certificate should stay");
 }

@@ -10,6 +10,9 @@ use wreq::tls::{AlpsProtocol, ExtensionType, KeyShare, TlsOptions, TlsVersion};
 use wreq::{header, Emulation};
 
 use super::compress::{BrotliCompressor, ZlibCompressor, ZstdCompressor};
+// `H3Setting` and `Http3Profile` live in `profile/shared.rs`, below both this
+// table and the modules that read it. Importing them here keeps the generated
+// file from owning types its consumers also need.
 use super::shared::{H3Setting, Http3Profile};
 
 /// Every browser target recorded in curl-impersonate's `lib/impersonate.c`.
@@ -161,6 +164,7 @@ fn profile_chrome100() -> Emulation {
         .permute_extensions(false)
         .pre_shared_key(true)
         .enable_ech_grease(false)
+        .alps_protocols([AlpsProtocol::HTTP2])
         .certificate_compressors(&[&BrotliCompressor as &dyn CertificateCompressor])
         .build();
     let http2 = Http2Options::builder()
@@ -248,6 +252,7 @@ fn profile_chrome101() -> Emulation {
         .permute_extensions(false)
         .pre_shared_key(true)
         .enable_ech_grease(false)
+        .alps_protocols([AlpsProtocol::HTTP2])
         .certificate_compressors(&[&BrotliCompressor as &dyn CertificateCompressor])
         .build();
     let http2 = Http2Options::builder()
@@ -335,6 +340,7 @@ fn profile_chrome104() -> Emulation {
         .permute_extensions(false)
         .pre_shared_key(true)
         .enable_ech_grease(false)
+        .alps_protocols([AlpsProtocol::HTTP2])
         .certificate_compressors(&[&BrotliCompressor as &dyn CertificateCompressor])
         .build();
     let http2 = Http2Options::builder()
@@ -422,6 +428,7 @@ fn profile_chrome107() -> Emulation {
         .permute_extensions(false)
         .pre_shared_key(true)
         .enable_ech_grease(false)
+        .alps_protocols([AlpsProtocol::HTTP2])
         .certificate_compressors(&[&BrotliCompressor as &dyn CertificateCompressor])
         .build();
     let http2 = Http2Options::builder()
@@ -511,6 +518,7 @@ fn profile_chrome110() -> Emulation {
         .permute_extensions(true)
         .pre_shared_key(true)
         .enable_ech_grease(false)
+        .alps_protocols([AlpsProtocol::HTTP2])
         .certificate_compressors(&[&BrotliCompressor as &dyn CertificateCompressor])
         .build();
     let http2 = Http2Options::builder()
@@ -600,6 +608,7 @@ fn profile_chrome116() -> Emulation {
         .permute_extensions(true)
         .pre_shared_key(true)
         .enable_ech_grease(false)
+        .alps_protocols([AlpsProtocol::HTTP2])
         .certificate_compressors(&[&BrotliCompressor as &dyn CertificateCompressor])
         .build();
     let http2 = Http2Options::builder()
@@ -689,6 +698,7 @@ fn profile_chrome119() -> Emulation {
         .permute_extensions(true)
         .pre_shared_key(true)
         .enable_ech_grease(true)
+        .alps_protocols([AlpsProtocol::HTTP2])
         .certificate_compressors(&[&BrotliCompressor as &dyn CertificateCompressor])
         .build();
     let http2 = Http2Options::builder()
@@ -776,6 +786,7 @@ fn profile_chrome120() -> Emulation {
         .permute_extensions(true)
         .pre_shared_key(true)
         .enable_ech_grease(true)
+        .alps_protocols([AlpsProtocol::HTTP2])
         .certificate_compressors(&[&BrotliCompressor as &dyn CertificateCompressor])
         .build();
     let http2 = Http2Options::builder()
@@ -863,6 +874,7 @@ fn profile_chrome123() -> Emulation {
         .permute_extensions(true)
         .pre_shared_key(true)
         .enable_ech_grease(true)
+        .alps_protocols([AlpsProtocol::HTTP2])
         .certificate_compressors(&[&BrotliCompressor as &dyn CertificateCompressor])
         .build();
     let http2 = Http2Options::builder()
@@ -951,6 +963,7 @@ fn profile_chrome124() -> Emulation {
         .permute_extensions(true)
         .pre_shared_key(true)
         .enable_ech_grease(true)
+        .alps_protocols([AlpsProtocol::HTTP2])
         .certificate_compressors(&[&BrotliCompressor as &dyn CertificateCompressor])
         .build();
     let http2 = Http2Options::builder()
@@ -1041,6 +1054,7 @@ fn profile_chrome131() -> Emulation {
         .permute_extensions(true)
         .pre_shared_key(true)
         .enable_ech_grease(true)
+        .alps_protocols([AlpsProtocol::HTTP2])
         .certificate_compressors(&[&BrotliCompressor as &dyn CertificateCompressor])
         .build();
     let http2 = Http2Options::builder()
@@ -1131,6 +1145,7 @@ fn profile_chrome131_android() -> Emulation {
         .permute_extensions(true)
         .pre_shared_key(true)
         .enable_ech_grease(true)
+        .alps_protocols([AlpsProtocol::HTTP2])
         .certificate_compressors(&[&BrotliCompressor as &dyn CertificateCompressor])
         .build();
     let http2 = Http2Options::builder()
@@ -1819,36 +1834,36 @@ fn profile_chrome151() -> Emulation {
     );
     header_order.insert("sec-ch-ua-platform");
     headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
-    header_order.insert("upgrade-insecure-requests");
+    header_order.insert("Upgrade-Insecure-Requests");
     headers.insert(
         header::USER_AGENT,
         HeaderValue::from_static(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36",
         ),
     );
-    header_order.insert("user-agent");
+    header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
-    header_order.insert("accept");
+    header_order.insert("Accept");
     headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
-    header_order.insert("sec-fetch-site");
+    header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
-    header_order.insert("sec-fetch-mode");
+    header_order.insert("Sec-Fetch-Mode");
     headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
-    header_order.insert("sec-fetch-user");
+    header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
-    header_order.insert("sec-fetch-dest");
+    header_order.insert("Sec-Fetch-Dest");
     headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
-    header_order.insert("accept-encoding");
+    header_order.insert("Accept-Encoding");
     headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
-    header_order.insert("accept-language");
+    header_order.insert("Accept-Language");
     headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
-    header_order.insert("priority");
+    header_order.insert("Priority");
     Emulation::builder()
         .tls_options(tls)
         .http2_options(http2)
@@ -1914,36 +1929,36 @@ fn profile_chrome151_macos() -> Emulation {
     );
     header_order.insert("sec-ch-ua-platform");
     headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
-    header_order.insert("upgrade-insecure-requests");
+    header_order.insert("Upgrade-Insecure-Requests");
     headers.insert(
         header::USER_AGENT,
         HeaderValue::from_static(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36",
         ),
     );
-    header_order.insert("user-agent");
+    header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
-    header_order.insert("accept");
+    header_order.insert("Accept");
     headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
-    header_order.insert("sec-fetch-site");
+    header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
-    header_order.insert("sec-fetch-mode");
+    header_order.insert("Sec-Fetch-Mode");
     headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
-    header_order.insert("sec-fetch-user");
+    header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
-    header_order.insert("sec-fetch-dest");
+    header_order.insert("Sec-Fetch-Dest");
     headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
-    header_order.insert("accept-encoding");
+    header_order.insert("Accept-Encoding");
     headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
-    header_order.insert("accept-language");
+    header_order.insert("Accept-Language");
     headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
-    header_order.insert("priority");
+    header_order.insert("Priority");
     Emulation::builder()
         .tls_options(tls)
         .http2_options(http2)
@@ -2009,41 +2024,41 @@ fn profile_chrome152() -> Emulation {
     );
     header_order.insert("sec-ch-ua-platform");
     headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
-    header_order.insert("upgrade-insecure-requests");
+    header_order.insert("Upgrade-Insecure-Requests");
     headers.insert(
         header::USER_AGENT,
         HeaderValue::from_static(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36",
         ),
     );
-    header_order.insert("user-agent");
+    header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
-    header_order.insert("accept");
+    header_order.insert("Accept");
     headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
-    header_order.insert("sec-fetch-site");
+    header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
-    header_order.insert("sec-fetch-mode");
+    header_order.insert("Sec-Fetch-Mode");
     headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
-    header_order.insert("sec-fetch-user");
+    header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
-    header_order.insert("sec-fetch-dest");
+    header_order.insert("Sec-Fetch-Dest");
     headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
-    header_order.insert("accept-encoding");
+    header_order.insert("Accept-Encoding");
     headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
-    header_order.insert("accept-language");
+    header_order.insert("Accept-Language");
     headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
-    header_order.insert("priority");
+    header_order.insert("Priority");
     headers.insert(
         header::HeaderName::from_static("cache-control"),
         HeaderValue::from_static("max-age=0"),
     );
-    header_order.insert("cache-control");
+    header_order.insert("Cache-Control");
     Emulation::builder()
         .tls_options(tls)
         .http2_options(http2)
@@ -2109,41 +2124,41 @@ fn profile_chrome152_macos() -> Emulation {
     );
     header_order.insert("sec-ch-ua-platform");
     headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
-    header_order.insert("upgrade-insecure-requests");
+    header_order.insert("Upgrade-Insecure-Requests");
     headers.insert(
         header::USER_AGENT,
         HeaderValue::from_static(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36",
         ),
     );
-    header_order.insert("user-agent");
+    header_order.insert("User-Agent");
     headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
-    header_order.insert("accept");
+    header_order.insert("Accept");
     headers.insert(header::HeaderName::from_static("sec-fetch-site"), HeaderValue::from_static("none"));
-    header_order.insert("sec-fetch-site");
+    header_order.insert("Sec-Fetch-Site");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
-    header_order.insert("sec-fetch-mode");
+    header_order.insert("Sec-Fetch-Mode");
     headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
-    header_order.insert("sec-fetch-user");
+    header_order.insert("Sec-Fetch-User");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
-    header_order.insert("sec-fetch-dest");
+    header_order.insert("Sec-Fetch-Dest");
     headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
-    header_order.insert("accept-encoding");
+    header_order.insert("Accept-Encoding");
     headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
-    header_order.insert("accept-language");
+    header_order.insert("Accept-Language");
     headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
-    header_order.insert("priority");
+    header_order.insert("Priority");
     headers.insert(
         header::HeaderName::from_static("cache-control"),
         HeaderValue::from_static("max-age=0"),
     );
-    header_order.insert("cache-control");
+    header_order.insert("Cache-Control");
     Emulation::builder()
         .tls_options(tls)
         .http2_options(http2)
@@ -2165,6 +2180,7 @@ fn profile_chrome99() -> Emulation {
         .permute_extensions(false)
         .pre_shared_key(true)
         .enable_ech_grease(false)
+        .alps_protocols([AlpsProtocol::HTTP2])
         .certificate_compressors(&[&BrotliCompressor as &dyn CertificateCompressor])
         .build();
     let http2 = Http2Options::builder()
@@ -2252,6 +2268,7 @@ fn profile_chrome99_android() -> Emulation {
         .permute_extensions(false)
         .pre_shared_key(true)
         .enable_ech_grease(false)
+        .alps_protocols([AlpsProtocol::HTTP2])
         .certificate_compressors(&[&BrotliCompressor as &dyn CertificateCompressor])
         .build();
     let http2 = Http2Options::builder()
@@ -2339,6 +2356,7 @@ fn profile_edge101() -> Emulation {
         .permute_extensions(false)
         .pre_shared_key(true)
         .enable_ech_grease(false)
+        .alps_protocols([AlpsProtocol::HTTP2])
         .certificate_compressors(&[&BrotliCompressor as &dyn CertificateCompressor])
         .build();
     let http2 = Http2Options::builder()
@@ -2348,6 +2366,9 @@ fn profile_edge101() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -2423,6 +2444,7 @@ fn profile_edge99() -> Emulation {
         .permute_extensions(false)
         .pre_shared_key(true)
         .enable_ech_grease(false)
+        .alps_protocols([AlpsProtocol::HTTP2])
         .certificate_compressors(&[&BrotliCompressor as &dyn CertificateCompressor])
         .build();
     let http2 = Http2Options::builder()
@@ -2432,6 +2454,9 @@ fn profile_edge99() -> Emulation {
         .max_header_list_size(262144)
         .initial_connection_window_size(15663105)
         .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, true))
+        .headers_pseudo_order(
+            PseudoOrder::builder().extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path]).build(),
+        )
         .settings_order(
             SettingsOrder::builder()
                 .extend([
@@ -2879,29 +2904,29 @@ fn profile_firefox153() -> Emulation {
         header::USER_AGENT,
         HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0"),
     );
-    header_order.insert("user-agent");
+    header_order.insert("User-Agent");
     headers.insert(
         header::ACCEPT,
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
-    header_order.insert("accept");
+    header_order.insert("Accept");
     headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
-    header_order.insert("accept-language");
+    header_order.insert("Accept-Language");
     headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
-    header_order.insert("accept-encoding");
+    header_order.insert("Accept-Encoding");
     headers.insert(header::HeaderName::from_static("sec-fetch-dest"), HeaderValue::from_static("empty"));
-    header_order.insert("sec-fetch-dest");
+    header_order.insert("Sec-Fetch-Dest");
     headers.insert(header::HeaderName::from_static("sec-fetch-mode"), HeaderValue::from_static("cors"));
-    header_order.insert("sec-fetch-mode");
+    header_order.insert("Sec-Fetch-Mode");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-site"),
         HeaderValue::from_static("same-origin"),
     );
-    header_order.insert("sec-fetch-site");
+    header_order.insert("Sec-Fetch-Site");
     headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=4"));
-    header_order.insert("priority");
+    header_order.insert("Priority");
     headers.insert(header::TE, HeaderValue::from_static("trailers"));
-    header_order.insert("te");
+    header_order.insert("TE");
     Emulation::builder()
         .tls_options(tls)
         .http2_options(http2)
@@ -2958,39 +2983,39 @@ fn profile_firefox154() -> Emulation {
         header::USER_AGENT,
         HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:154.0) Gecko/20100101 Firefox/154.0"),
     );
-    header_order.insert("user-agent");
+    header_order.insert("User-Agent");
     headers.insert(
         header::ACCEPT,
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
-    header_order.insert("accept");
+    header_order.insert("Accept");
     headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
-    header_order.insert("accept-language");
+    header_order.insert("Accept-Language");
     headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
-    header_order.insert("accept-encoding");
+    header_order.insert("Accept-Encoding");
     headers.insert(header::UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
-    header_order.insert("upgrade-insecure-requests");
+    header_order.insert("Upgrade-Insecure-Requests");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-dest"),
         HeaderValue::from_static("document"),
     );
-    header_order.insert("sec-fetch-dest");
+    header_order.insert("Sec-Fetch-Dest");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-mode"),
         HeaderValue::from_static("navigate"),
     );
-    header_order.insert("sec-fetch-mode");
+    header_order.insert("Sec-Fetch-Mode");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-site"),
         HeaderValue::from_static("same-origin"),
     );
-    header_order.insert("sec-fetch-site");
+    header_order.insert("Sec-Fetch-Site");
     headers.insert(header::HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
-    header_order.insert("sec-fetch-user");
+    header_order.insert("Sec-Fetch-User");
     headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=0, i"));
-    header_order.insert("priority");
+    header_order.insert("Priority");
     headers.insert(header::TE, HeaderValue::from_static("trailers"));
-    header_order.insert("te");
+    header_order.insert("TE");
     Emulation::builder()
         .tls_options(tls)
         .http2_options(http2)
@@ -3047,29 +3072,29 @@ fn profile_firefox155() -> Emulation {
         header::USER_AGENT,
         HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:155.0) Gecko/20100101 Firefox/155.0"),
     );
-    header_order.insert("user-agent");
+    header_order.insert("User-Agent");
     headers.insert(
         header::ACCEPT,
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
-    header_order.insert("accept");
+    header_order.insert("Accept");
     headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
-    header_order.insert("accept-language");
+    header_order.insert("Accept-Language");
     headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
-    header_order.insert("accept-encoding");
+    header_order.insert("Accept-Encoding");
     headers.insert(header::HeaderName::from_static("sec-fetch-dest"), HeaderValue::from_static("empty"));
-    header_order.insert("sec-fetch-dest");
+    header_order.insert("Sec-Fetch-Dest");
     headers.insert(header::HeaderName::from_static("sec-fetch-mode"), HeaderValue::from_static("cors"));
-    header_order.insert("sec-fetch-mode");
+    header_order.insert("Sec-Fetch-Mode");
     headers.insert(
         header::HeaderName::from_static("sec-fetch-site"),
         HeaderValue::from_static("same-origin"),
     );
-    header_order.insert("sec-fetch-site");
+    header_order.insert("Sec-Fetch-Site");
     headers.insert(header::HeaderName::from_static("priority"), HeaderValue::from_static("u=4"));
-    header_order.insert("priority");
+    header_order.insert("Priority");
     headers.insert(header::TE, HeaderValue::from_static("trailers"));
-    header_order.insert("te");
+    header_order.insert("TE");
     Emulation::builder()
         .tls_options(tls)
         .http2_options(http2)

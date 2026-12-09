@@ -136,7 +136,7 @@
 
 mod client;
 mod cookies;
-pub use cookies::StoredCookie;
+pub use cookies::{parse_set_cookie, wire_pairs, StoredCookie};
 mod dns;
 pub mod fingerprint;
 mod form;
@@ -144,6 +144,7 @@ mod policy;
 mod prepare;
 pub mod profile;
 pub mod quic;
+mod redirects;
 mod session;
 mod socks;
 mod ws;
@@ -155,20 +156,36 @@ pub use form::FormBoundary;
 pub use policy::CookieProtocol;
 pub use prepare::{apply_overrides, apply_tls_lists, Overrides, Prepared};
 pub use profile::{Profile, ProfileSpec};
+pub use redirects::{redirect_target_blocked, ClientShares};
+/// How a custom method survives a followed redirect (curl's `CURLFOLLOW_*`).
+pub use wreq::redirect::FollowMethod;
 /// A client certificate for mTLS (`ClientBuilder::identity`).
 pub use wreq::tls::trust::Identity;
 /// The WebSocket client `Client::websocket`/`websocket_deflate` hand back.
 pub use wreq::ws::{message::Message, WebSocket};
-pub use wreq::{header, redirect, Emulation, Method, Proxy, StatusCode, Version};
+pub use wreq::{header, redirect, Emulation, Method, Proxy, StatusCode, Uri, Version};
 // The transport's own types a caller would otherwise have to name through a
 // direct dependency on the vendored `wreq`: a wrapper that stores a response
 // or builds a request needs these to write its own signatures.
 pub use wreq::multipart::{Form as MultipartForm, Part as MultipartPart};
-pub use wreq::{Request, RequestBuilder, Response};
+/// A request body: bytes, text, or a stream produced by [`Body::wrap_stream`].
+/// The streaming form is what a caller uses to upload without holding the
+/// whole payload in memory.
+pub use wreq::Body;
+pub use wreq::{Request, RequestBuilder, Response, SentRequest};
 // A wrapper that tunes a client without a direct `wreq` dependency needs the
 // retry policy and the trust store.
-pub use wreq::retry::Policy as RetryPolicy;
+pub use wreq::retry::{Backoff as RetryBackoff, Policy as RetryPolicy};
 pub use wreq::tls::trust::{CertStore, CertStoreBuilder};
+/// FTP and FTPS with a profile's TLS fingerprint.
+pub mod ftp;
+/// SMTP, IMAP, POP3, LDAP, MQTT and RTSP with a profile's TLS fingerprint.
+pub mod protocol;
+/// Drive a profile's ClientHello on a stream the caller owns, then speak
+/// whatever protocol is on the other side (FTP over implicit TLS, SMTP
+/// STARTTLS, a custom one). The fingerprint is a TLS-level property, not an
+/// HTTP one: [`raw_tls`] is how a non-HTTP request carries the same hello.
+pub mod raw_tls;
 pub use ws::{WebSocketUpgrade, WsError, WsFrame};
 
 /// Error returned by the client or the transport.

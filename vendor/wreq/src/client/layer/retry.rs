@@ -3,7 +3,13 @@
 mod classify;
 mod scope;
 
-use std::{error::Error as StdError, future::Ready, sync::Arc, time::Duration};
+use std::{
+    error::Error as StdError,
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use http::{Request, Response};
 use tower::{
@@ -21,6 +27,7 @@ pub(crate) use self::{
 };
 use crate::{Body, retry};
 
+
 /// A retry policy for HTTP requests.
 #[derive(Clone)]
 pub struct RetryPolicy {
@@ -29,6 +36,9 @@ pub struct RetryPolicy {
     max_retries_per_request: u32,
     retry_cnt: u32,
     scope: Scoped,
+    delay: Duration,
+    jitter: Duration,
+    backoff: retry::Backoff,
 }
 
 impl RetryPolicy {
@@ -43,7 +53,35 @@ impl RetryPolicy {
             max_retries_per_request: policy.max_retries_per_request,
             retry_cnt: 0,
             scope: policy.scope,
+            delay: policy.delay,
+            jitter: policy.jitter,
+            backoff: policy.backoff,
         }
+    }
+
+    /// The wait before retry `attempt` (1-based): curl_cffi's
+    /// `RetryStrategy` semantics, `delay * attempt` for linear and
+    /// `delay * 2^(attempt - 1)` for exponential, plus a uniform jitter.
+    fn wait_for(&self, attempt: u32) -> Duration {
+        let steps = match self.backoff {
+            retry::Backoff::Linear => attempt,
+            retry::Backoff::Exponential => 1u32.checked_shl(attempt.saturating_sub(1)).unwrap_or(u32::MAX),
+        };
+        let base = self.delay.saturating_mul(steps);
+        if self.jitter.is_zero() {
+            return base;
+        }
+        // No RNG dependency: mix the clock and the attempt with splitmix64,
+        // which is plenty for spreading retries out.
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.subsec_nanos() as u64).unwrap_or(0);
+        let mut x = nanos ^ (attempt as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
+        let fraction = x as f64 / u64::MAX as f64;
+        base.saturating_add(Duration::from_nanos((fraction * self.jitter.as_nanos() as f64) as u64))
     }
 }
 
@@ -52,7 +90,7 @@ type Req = Request<Body>;
 type Res = Response<Incoming>;
 
 impl Policy<Req, Res, BoxError> for RetryPolicy {
-    type Future = Ready<()>;
+    type Future = Pin<Box<dyn Future<Output = ()> + Send>>;
 
     fn retry(&mut self, req: &mut Req, result: &mut Result<Res, BoxError>) -> Option<Self::Future> {
         match self.classifier.classify(req, result) {
@@ -85,7 +123,12 @@ impl Policy<Req, Res, BoxError> for RetryPolicy {
                         }
                     );
 
-                    Some(std::future::ready(()))
+                    let wait = self.wait_for(self.retry_cnt);
+                    Some(Box::pin(async move {
+                        if !wait.is_zero() {
+                            tokio::time::sleep(wait).await;
+                        }
+                    }) as Self::Future)
                 } else {
                     debug!(
                         "Request is retryable but retry budget exhausted: {} {}",

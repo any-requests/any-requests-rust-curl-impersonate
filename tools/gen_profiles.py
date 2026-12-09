@@ -37,6 +37,36 @@ PSEUDO = {
     "s": "PseudoId::Scheme",
     "p": "PseudoId::Path",
 }
+# Presets whose upstream entry leaves `http2_pseudo_headers_order` unset but
+# whose real client sends Chrome's m,a,s,p (curl's built-in default order).
+# Without an explicit field wreq would send m,s,a,p instead.
+CHROME_DEFAULT_PSEUDO = frozenset(
+    target
+    for target in (
+        "chrome99",
+        "chrome99_android",
+        "chrome100",
+        "chrome101",
+        "chrome104",
+        "chrome107",
+        "chrome110",
+        "chrome116",
+        "chrome119",
+        "chrome120",
+        "chrome123",
+        "chrome124",
+        "chrome131",
+        "chrome131_android",
+        "chrome133a",
+        "chrome136",
+        "chrome142",
+        "chrome145",
+        "chrome146",
+        "chrome150",
+        "edge99",
+        "edge101",
+    )
+)
 # curl-impersonate extension ids that BoringSSL's extension order accepts.
 EXT = {
     "0": "ExtensionType::SERVER_NAME",
@@ -118,7 +148,15 @@ def string(expr):
 
 
 def boolean(expr):
-    return expr == "true"
+    """Read a C bool initializer as a Python bool.
+
+    Callers pass either the raw value (`true`, `true,`) or a whole
+    `.field = true,` line; the `value` is the last word in both.
+    """
+    if expr is None:
+        return False
+    match = re.search(r"(\w+)\s*,?\s*$", expr.strip())
+    return match.group(1) == "true" if match else False
 
 
 def integer(expr):
@@ -211,6 +249,7 @@ def parse(path):
                 "sct": boolean(re.search(r"=\s*(\w+)", text_of("tls_signed_cert_timestamps")).group(1)) if "tls_signed_cert_timestamps" in fields else False,
                 "extorder": string(text_of("tls_extension_order")),
                 "keyshare_limit": integer(re.search(r"=\s*(-?\d+)", text_of("tls_key_shares_limit")).group(1)) if "tls_key_shares_limit" in fields else None,
+                "alps": boolean(text_of("alps").strip().rstrip(",")) if "alps" in fields else False,
                 "recsize": integer(re.search(r"=\s*(-?\d+)", text_of("tls_record_size_limit")).group(1)) if "tls_record_size_limit" in fields else None,
                 "delegated": string(text_of("tls_delegated_credentials")),
                 "ech": string(text_of("ech")),
@@ -301,6 +340,10 @@ def emit_http3(row):
         lines.append("        cert_compression: &[],")
     lines.append(f"        settings: &[{h3_settings_list(row['h3settings'])}],")
     lines.append(f"        transport_parameters: {rust_str(row['quicparams'] or '')},")
+    # The upstream table carries no trust-anchor list; a library record can add
+    # one (fingerprint `tls.trust_anchors`), which `Fingerprint::http3_profile`
+    # fills in. A preset sends extension 51764 without anchors until then.
+    lines.append("        trust_anchors: None,")
     lines.append(f"        cid_profile: {('Some(' + rust_str(row['quiccid']) + ')') if row['quiccid'] else 'None'},")
     lines.append(f"        initial_packet_number: {'None' if row['quicpn'] is None else 'Some(' + str(row['quicpn']) + ')'},")
     lines.append(f"        pseudo_order: {rust_str(row['h3pseudo'] or '')},")
@@ -340,9 +383,14 @@ def emit_profile(row):
     out.append(f"        .permute_extensions({str(row['permute']).lower()})")
     out.append("        .pre_shared_key(true)")
     out.append(f"        .enable_ech_grease({str(row['ech'] == 'true').lower()})")
-    if row["new_alps"]:
+    if row["alps"] or row["new_alps"]:
+        # ALPS is on whenever upstream says so; the codepoint it uses is
+        # `tls_use_new_alps_codepoint`. Chrome ≤131 (and edge99/101) send the
+        # old codepoint 17513, chrome136 onward the new 17613. Leaving
+        # `alps_use_new_codepoint` false is what makes 17513 go on the wire.
         out.append("        .alps_protocols([AlpsProtocol::HTTP2])")
-        out.append("        .alps_use_new_codepoint(true)")
+        if row["new_alps"]:
+            out.append("        .alps_use_new_codepoint(true)")
     if row["delegated"]:
         out.append(f"        .delegated_credentials({rust_str(row['delegated'])})")
     # BoringSSL treats 0 as "do not send the extension", which is exactly what
@@ -386,6 +434,19 @@ def emit_profile(row):
         out.append("        .headers_pseudo_order(")
         out.append("            PseudoOrder::builder()")
         out.append(f"                .extend([{pseudos}])")
+        out.append("                .build(),")
+        out.append("        )")
+    elif row["h2settings"] and row["target"] in CHROME_DEFAULT_PSEUDO:
+        # curl-impersonate leaves `http2_pseudo_headers_order` unset for the
+        # Chrome and Edge presets, and curl's own default order is m,a,s,p;
+        # wreq without this field would send its m,s,a,p instead, a stable
+        # every-handshake difference. Emit the field so the preset carries the
+        # order its target really sends.
+        out.append("        .headers_pseudo_order(")
+        out.append("            PseudoOrder::builder()")
+        out.append(
+            "                .extend([PseudoId::Method, PseudoId::Authority, PseudoId::Scheme, PseudoId::Path])"
+        )
         out.append("                .build(),")
         out.append("        )")
     if order:
@@ -453,9 +514,9 @@ use wreq::tls::{{AlpsProtocol, ExtensionType, KeyShare, TlsOptions, TlsVersion}}
 use wreq::{{header, Emulation}};
 
 use super::compress::{{BrotliCompressor, ZlibCompressor, ZstdCompressor}};
-# `H3Setting` and `Http3Profile` live in `profile/shared.rs`, below both this
-# table and the modules that read it. Importing them here keeps the generated
-# file from owning types its consumers also need.
+// `H3Setting` and `Http3Profile` live in `profile/shared.rs`, below both this
+// table and the modules that read it. Importing them here keeps the generated
+// file from owning types its consumers also need.
 use super::shared::{{H3Setting, Http3Profile}};
 
 /// Every browser target recorded in curl-impersonate's `lib/impersonate.c`.

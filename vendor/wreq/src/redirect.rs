@@ -102,7 +102,32 @@ pub(crate) struct FollowRedirectPolicy {
     uris: Vec<Uri>,
     https_only: bool,
     history: Option<Vec<HistoryEntry>>,
+    /// curl's `CURLFOLLOW_FIRSTONLY` when the request asked for it; the
+    /// redirect layer reads this through [`Self::follow_method`].
+    follow_method: FollowMethod,
 }
+
+/// How a custom request method survives a followed redirect, curl's
+/// `CURLFOLLOW_*` values for `CURLOPT_FOLLOWLOCATION`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FollowMethod {
+    /// Follow like curl's default: the follower's status-driven rewrite
+    /// (301/302 switch POST to GET, 303 switches to GET) always wins.
+    #[default]
+    ObeyCode,
+    /// curl's `CURLFOLLOW_FIRSTONLY`: the caller's custom method applies to
+    /// the first request only. A followed redirect drops it and uses the
+    /// built-in method (`GET`, or `HEAD` when no body is wanted), while a
+    /// 307/308 replay still keeps it. This is curl's `http_ignorecustom`.
+    FirstOnly,
+}
+
+/// The per-request method-follow switch, stored on the request the way the
+/// redirect [`Policy`] is; the value is read by [`FollowRedirectPolicy`].
+#[derive(Clone, Copy)]
+pub(crate) struct FollowMethodMethod;
+
+impl_request_config_value!(FollowMethodMethod, FollowMethod);
 
 // ===== impl Policy =====
 
@@ -354,7 +379,14 @@ impl FollowRedirectPolicy {
             uris: Vec::new(),
             https_only: false,
             history: None,
+            follow_method: FollowMethod::default(),
         }
+    }
+
+    /// The method-follow mode this chain runs with (a request-level switch
+    /// wins over the client's).
+    pub(crate) fn follow_method(&self) -> FollowMethod {
+        self.follow_method
     }
 
     /// Enables or disables automatic Referer header management.
@@ -433,6 +465,7 @@ impl FollowRedirectPolicy {
             .is_some_and(|policy| !matches!(policy.inner, PolicyKind::None))
             .then(|| {
                 let mut policy = self.clone();
+                policy.follow_method = RequestConfig::<FollowMethodMethod>::remove(request.extensions_mut()).unwrap_or(policy.follow_method);
                 policy.referrer = policy.referrer.map(|_| Referrer::new(request.headers()));
                 policy
             })

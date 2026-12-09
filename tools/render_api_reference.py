@@ -45,6 +45,8 @@ KEY_MEANING = {
     "headers": "`[[name, value], ...]` in arrival order; repeated names are listed once per value.",
     "body": "response body: UTF-8 text when `body_is_text` is true, lowercase hex otherwise.",
     "body_is_text": "false means `body` is lowercase hex; decode it, do not print it.",
+    "body_base64": "the raw body bytes, standard base64, independent of `body_is_text`; a binding decodes this rather than `body` when it wants bytes.",
+    "decoded_text": "the final text, always a string: `body` when the body is UTF-8, otherwise the charset-decoded form (`text`). curl_cffi's `Response.text` is exactly this.",
     "name": "the name passed in.",
     "wire": "the preset whose bytes the handle actually sends (an alias points at its base).",
     "family": 'coarse client family, e.g. "chrome", "go".',
@@ -54,7 +56,8 @@ KEY_MEANING = {
     "http1_only": "true when the client must not negotiate HTTP/2.",
     "has_http3": "true when the profile carries a QUIC/HTTP-3 configuration (rci_http3_get).",
     "source": "where the record came from (a capture path or a provider name).",
-    "cookies": 'one `SET\\t...` or `DELETE\\t...` line per cookie change seen by the handle.',
+    "cookies": "in a request response: `[{name, value, domain, path, secure, http_only, host_only, expires}, ...]`, one object per `Set-Cookie` parsed with the library's RFC 6265 code (`expires` is Unix time, `0` for a session cookie); it is the response's own cookies, not the handle's jar. In `rci_client_activity`: one `SET\\t...` or `DELETE\\t...` line per cookie change seen by the handle.",
+    "removed": "how many cookies `rci_client_delete_cookies` took out of the jar.",
     "redirects": 'one `status\\turl` line per followed redirect.',
     "aborted": "true only when a chunk callback returned non-zero.",
     "kind": '"text", "binary", "ping", "pong" or "close".',
@@ -64,9 +67,22 @@ KEY_MEANING = {
     "download_size": "response body size in bytes.",
     "upload_size": "request body size in bytes, including a multipart form's encoded length; 0 only for a body streamed from a reader.",
     "header_size": "the status line, each header field and the terminating blank line, in bytes; exact for HTTP/1.x, and the same fields' HTTP/1.1 size over HTTP/2 (curl's convention).",
+    "response_size": "`download_size + header_size`, as curl_cffi reports it.",
     "redirect_count": "how many redirects the handle had followed when the response arrived.",
     "primary_ip": "the address the request reached; null when the transport does not report it.",
     "primary_port": "the port of `primary_ip`; null when `primary_ip` is null.",
+    "local_ip": "the local address the request was sent from (curl `CURLINFO_LOCAL_IP`); null when the transport does not report it.",
+    "local_port": "the local port of `local_ip`; null when `local_ip` is null.",
+    "request": "the request as the transport sent it: `{method, url, headers, body_size}` (curl_cffi's `Response.request`); null when unavailable.",
+    "request_size": "request head plus body bytes (curl `CURLINFO_REQUEST_SIZE`); over HTTP/2 it is the HTTP/1.1 spelling of the same request.",
+    "redirect_url": "the `Location` a 3xx would take, resolved against `url`; null when the response carried none (curl `CURLINFO_REDIRECT_URL`).",
+    "history": 'the redirect hops this response went through, oldest first, as `[{"status": 302, "url": "..."}, ...]` (curl_cffi\'s `Response.history`); empty when the request did not follow any, even if an earlier request on the same handle did.',
+    "text": "the body decoded with `encoding`, when that differs from `body` (a non-UTF-8 charset or invalid UTF-8); null otherwise, so a binding uses `body`.",
+    "encoding": "the charset used to decode `text`: Content-Type's charset, else `default_encoding`, else `utf-8`.",
+    "cached": "true when the object was served from the handle's `cache` instead of the network.",
+    "infos": "an object keyed by the `CURLINFO_*` codes a request asked for in `curl_infos`; empty when it asked for none.",
+    "debug": "the `>`/`<`/`*` verbose trace, when `debug` is on; empty otherwise.",
+    "boundary": "the multipart boundary string `rci_form_boundary` produced; the `Content-Type` is `multipart/form-data; boundary=<value>`.",
     "options": "the options object a handle was built from (keys at their default are omitted).",
     "error": "a human-readable message; its presence is the failure signal.",
 }
@@ -86,16 +102,29 @@ OWNERSHIP = {
 OPTIONS = [
     ("timeout_ms", "number", "30000", "total timeout of one request, in milliseconds."),
     ("proxy", "string", "none", "`http://`, `https://`, `socks5://` or `socks5h://`."),
-    ("follow_redirects", "boolean", "true", "kept for forward compatibility. The redirect policy itself is decided by `follow_safe`; "
-     "the default is `true` so a binding that passes only this key is not surprised."),
-    ("follow_safe", "boolean", "unset = no redirects", "the redirect policy. When set, redirects are followed (and recorded in "
-     "`rci_client_activity`): `true` also rejects a target resolving to a private/loopback address, `false` follows without that check. "
-     "Unset returns the 3xx response as-is, even with `follow_redirects: true`."),
+    ("proxies", "object", "none", "per-scheme proxies (`{\"http\": ..., \"https\": ..., \"all\": ..., \"https://host\": ...}`): the URL scheme's entry, else `all`, then a host-specific entry overrides. Cannot be combined with `proxy`."),
+    ("proxy_auth", "array of [user, password]", "none", "credentials for the selected proxy (curl_cffi `proxy_auth=`); userinfo in the proxy URL also works."),
+    ("follow_redirects", "boolean", "true", "follow redirects, as curl_cffi does. `false` returns the first 3xx response as-is. "
+     "`rci_client_activity` records every hop."),
+    ("follow_safe", "boolean", "false", "with redirects followed, `true` also rejects a target resolving to a private/loopback address."),
+    ("max_redirects", "number", "30", "cap a followed redirect chain at this many hops."),
     ("pool_max_idle_per_host", "number", "unset", "idle connections kept per host."),
-    ("headers", "array of [name, value]", "[]", "added to every request; an empty value removes that preset header."),
+    ("headers", "array of [name, value|null]", "[]", "added to every request; a null (or empty) value removes that preset header — curl_cffi's "
+     "`headers={\"Name\": None}`."),
     ("split_cookies", "boolean", "unset", "one `Cookie` header per cookie over HTTP/2."),
     ("http1_only", "boolean", "unset", "force HTTP/1.1 instead of negotiating HTTP/2."),
+    ("http_version", "string", "unset", "curl_cffi's `http_version`: `1.1`, `2.0` (h2c prior knowledge over cleartext), `2tls` (https only) or `2_prior_knowledge`. Overrides `http1_only`; `1.0` and `3` are refused."),
     ("insecure", "boolean", "false", "skip TLS certificate and hostname checks (curl `-k`); the ClientHello is unchanged."),
+    ("connect_timeout_ms", "number", "unset", "bound connection establishment (DNS + TCP + TLS) alone, in milliseconds."),
+    ("interface", "string", "none", "bind outbound sockets to this interface (`eth0`, `lo`)."),
+    ("dns", "string or array of string", "system resolver", "DNS servers for every lookup the client makes (curl_cffi `dns=`, curl "
+     "`CURLOPT_DNS_SERVERS`). Entries are IP addresses; an `ip:port` entry uses that port, a bare IP uses 53."),
+    ("doh_url", "string", "none", "resolve names through this DNS-over-HTTPS endpoint (RFC 8484 POST, curl_cffi `doh_url=`); "
+     "must be `https://` and wins over `dns`. The endpoint's own host is resolved by the system resolver."),
+    ("pkcs12_base64", "string", "none", "client certificate (mTLS) as PKCS#12 bytes, standard base64."),
+    ("pkcs12_password", "string", "", "the PKCS#12 passphrase."),
+    ("cert_pem_base64", "string", "none", "client certificate chain as PEM, standard base64; needs `key_pem_base64`."),
+    ("key_pem_base64", "string", "none", "the matching PKCS#8 private key as PEM, standard base64; wins over `pkcs12_*` when both are set."),
     ("base_headers", "boolean", "true", "false drops the preset's own headers before the caller's."),
     ("default_headers", "boolean", "true", "curl_cffi's `default_headers`; `false` is the same as `base_headers: false`."),
     ("ciphers", "string", "preset's", "replace the TLS cipher list (`:` separated BoringSSL names)."),
@@ -111,6 +140,12 @@ OPTIONS = [
     ("extension_order", "string", "preset's", "`-` separated extension ids to permute."),
     ("permute_extensions", "boolean", "preset's", "shuffle the extension list per connection."),
     ("grease", "boolean", "preset's", "RFC 8701 GREASE values."),
+    (
+        "ech_config",
+        "string",
+        "none",
+        "base64 `ECHConfigList` (an HTTPS DNS record's `ech=` value) offered with real Encrypted ClientHello; without it the preset only greases ECH.",
+    ),
     ("alps", "boolean", "preset's", "advertise ALPS for HTTP/2."),
     ("new_alps_codepoint", "boolean", "preset's", "use the newer ALPS code point."),
     ("cert_compression", "string", "preset's", "`zlib`, `brotli`, `zstd`, or a `:` list."),
@@ -122,6 +157,9 @@ OPTIONS = [
     ("record_size_limit", "number", "preset's", "the record size limit value."),
     ("delegated_credentials", "string", "preset's", "delegated credential signature algorithms."),
     ("key_shares_limit", "number", "all", "keep at most this many key shares."),
+    ("tls_min_version", "string", "preset's", "the lowest TLS version the handshake may negotiate (`1.2`, `1.3`)."),
+    ("http2_stream_weight", "number", "preset's", "the outgoing HEADERS stream's weight (`1..=256`)."),
+    ("http2_stream_exclusive", "number", "preset's", "the outgoing HEADERS stream's exclusive bit (`0` or `1`)."),
     ("form_boundary", "string", "preset's", "`webkit` or `firefox` multipart boundary."),
     ("header_order", "string", "preset's", "comma-separated header names sent first."),
     ("http3_settings", "string", "preset's", "HTTP/3 SETTINGS (`;` separated `id:value`)."),
@@ -129,6 +167,7 @@ OPTIONS = [
     ("http3_sigalgs", "string", "preset's", "HTTP/3-only signature algorithms."),
     ("http3_pseudo_order", "string", "preset's", "HTTP/3 pseudo-header order."),
     ("http3_header_order", "string", "preset's", "HTTP/3 header order."),
+    ("http3_extension_order", "string", "preset's", "HTTP/3-only TLS extension permutation."),
     ("quic_cid", "string", "preset's", "`webkit` or `firefox` connection id profile."),
     ("initial_packet_number", "number", "preset's", "the first Initial's packet number."),
     ("quic_transport_parameters", "string", "preset's", "QUIC transport parameters."),
@@ -140,12 +179,31 @@ OPTIONS = [
     ("discard_cookies", "boolean", "false", "record `Set-Cookie` but keep no jar, so a later request carries no cookie."),
     ("retry", "number", "0 (no retry)", "retry transient protocol errors this many times."),
     ("retry_statuses", "array of number", "[]", "also retry these HTTP status codes."),
+    ("retry_delay_ms", "number", "0", "base wait before a retry in milliseconds (`RetryStrategy.delay`)."),
+    ("retry_jitter_ms", "number", "0", "add a uniformly random wait in `0..=jitter` on top of the backoff (`RetryStrategy.jitter`)."),
+    ("retry_backoff", "string", "linear", "`linear` (delay * attempt) or `exponential` (delay * 2^(attempt-1)) (`RetryStrategy.backoff`)."),
     ("auth", "array [user, password]", "none", "`Authorization: Basic` on every request (`Session(auth=)`)."),
     ("cookies", "array of [name, value]", "[]", "cookies to put in the jar before the first request (`Session(cookies=)`)."),
     ("params", "array of [key, value]", "[]", "query parameters added to every request (`Session(params=)`)."),
     ("base_url", "string", "none", "a base URL a relative request URL is resolved against (`/path` or `path`)."),
     ("ca_pem", "string", "system roots", "extra PEM trust roots, the system roots are kept (curl_cffi `verify=<path>`)."),
+    ("no_system_proxy", "boolean", "false", "ignore the process's `HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY` (curl_cffi `trust_env=False`)."),
+    ("default_encoding", "string", "utf-8", "charset for a response whose Content-Type names none (curl_cffi `default_encoding`); "
+     "it decides the response's `text`/`encoding`."),
+    ("cache", "boolean | number | object", "off", "response cache (curl_cffi `cache=`): `true` is a one-second TTL, a number is seconds "
+     "(`0` never expires), an object is `{expires_seconds, methods, ignored, max_entries, dir}`; `dir` is a file backend (curl_cffi `FileCacheBackend`) that survives the process. A hit is served from the handle and reported "
+     "with `\"cached\": true`; it is keyed by method, URL (ignoring the listed query parameters) and a hash of the body."),
+    ("stream_buffer_chunks", "number", "64", "accepted for curl_cffi compatibility; the callback model has no Python-side chunk queue, "
+     "so chunking is unchanged. A value below 1 is an error."),
+    ("curl_cffi", "object", "none", "ABI 10: a curl_cffi-shaped argument object (`timeout`, `verify`, `cert`, `data`, `files`, `extra_fp`, `http_version`, `form_boundary`, ...); the ABI translates every spelling into its own keys, so a binding passes the caller's arguments through. An explicit top-level key wins."),
+    ("max_filesize", "number", "0", "ABI 10: cap a response body at this many bytes (`0` is no cap); a larger body is `{\"error\":...,\"kind\":\"incomplete_read\"}`."),
+    ("debug", "boolean", "false", "record a verbose `>`/`<`/`*` trace in every response's `debug` array (curl `CURLOPT_VERBOSE`)."),
+    ("curl_options", "object of number: value", "{}", "numeric `CURLOPT_*` codes, keyed by the decimal number, for a binding that already "
+     "speaks libcurl. Supported codes are listed in `rci.h`; 61/99/121/213/237 are accepted as no-ops, and every other "
+     "unsupported code is an error rather than a silent no-op."),
     ("akamai", "string", "none", "`settings|window_update|pseudo_order`; expands into `http2_settings`, `http2_window_update` and `http2_pseudo_order`."),
+    ("perk", "string", "none", "`settings|pseudo_order|quic_transport_parameters`; expands into `http3_settings`, "
+     "`http3_pseudo_order` and `quic_transport_parameters`. An empty part keeps that setting, and an explicit field wins."),
 ]
 
 # The two callback types, which a wrapper must marshal.

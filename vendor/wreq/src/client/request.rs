@@ -25,7 +25,7 @@ use super::{
     Body, Client, IntoEmulation, Response,
     future::Pending,
     layer::{
-        config::{DefaultHeaders, RequestOptions},
+        config::{DefaultHeaders, RemovedHeaders, RequestOptions},
         timeout::TimeoutOptions,
     },
 };
@@ -39,6 +39,7 @@ use crate::{
     header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, OrigHeaderMap},
     redirect,
 };
+use crate::redirect::{FollowMethod, FollowMethodMethod};
 
 /// A request which can be executed with [`Client::execute()`].
 #[derive(Debug)]
@@ -236,6 +237,10 @@ impl RequestBuilder {
                         if sensitive {
                             value.set_sensitive(true);
                         }
+                        // A later add for a removed name wins over the removal.
+                        if let Some(removed) = req.extensions_mut().get_mut::<RemovedHeaders>() {
+                            removed.0.retain(|name| name != &key);
+                        }
                         req.headers_mut().append(key, value);
                     }
                     Err(e) => error = Some(Error::builder(e.into())),
@@ -261,6 +266,34 @@ impl RequestBuilder {
         <HeaderValue as TryFrom<V>>::Error: Into<http::Error>,
     {
         self.header_sensitive(key, value, false)
+    }
+
+    /// Remove a header from this Request.
+    ///
+    /// The removal also hides a header the client would otherwise add as a
+    /// default: the name is recorded and stripped after the client's headers
+    /// are merged. curl_cffi spells this `headers={"Name": None}`.
+    /// A later [`RequestBuilder::header`] call for the same name cancels it.
+    pub fn remove_header<K>(mut self, key: K) -> RequestBuilder
+    where
+        HeaderName: TryFrom<K>,
+        <HeaderName as TryFrom<K>>::Error: Into<http::Error>,
+    {
+        if let Ok(ref mut req) = self.request {
+            match <HeaderName as TryFrom<K>>::try_from(key) {
+                Ok(key) => {
+                    req.headers_mut().remove(&key);
+                    match req.extensions_mut().get_mut::<RemovedHeaders>() {
+                        Some(removed) => removed.0.push(key),
+                        None => {
+                            req.extensions_mut().insert(RemovedHeaders(vec![key]));
+                        }
+                    }
+                }
+                Err(e) => self.request = Err(Error::builder(e.into())),
+            }
+        }
+        self
     }
 
     /// Add a set of Headers to the existing ones on this Request.
@@ -381,6 +414,10 @@ impl RequestBuilder {
     pub fn set_version(mut self, version: Version) -> RequestBuilder {
         if let Ok(ref mut req) = self.request {
             *req.version_mut() = Some(version);
+            // The connection descriptor reads the version from the request's
+            // config, and the request copy is what reaches the HTTP/1 encoder:
+            // set both so a per-request 1.0 is not silently negotiated as 1.1.
+            *req.0.version_mut() = version;
         }
         self
     }
@@ -586,6 +623,17 @@ impl RequestBuilder {
     pub fn redirect(mut self, policy: redirect::Policy) -> RequestBuilder {
         if let Ok(ref mut req) = self.request {
             req.config_mut::<redirect::Policy>().replace(policy);
+        }
+        self
+    }
+
+    /// Set how the custom method survives a followed redirect (curl's
+    /// `CURLFOLLOW_*`): [`FollowMethod::ObeyCode`] (the default, curl's own
+    /// status-driven rewrite) or [`FollowMethod::FirstOnly`] (curl's
+    /// `CURLFOLLOW_FIRSTONLY`, where a followed 301/302 drops the method).
+    pub fn follow_method(mut self, method: FollowMethod) -> RequestBuilder {
+        if let Ok(ref mut req) = self.request {
+            req.config_mut::<FollowMethodMethod>().replace(method);
         }
         self
     }
@@ -914,6 +962,16 @@ impl<T: Into<Body>> From<http::Request<T>> for Request {
 impl From<Request> for http::Request<Body> {
     #[inline]
     fn from(req: Request) -> http::Request<Body> {
-        req.0.map(|body| body.unwrap_or_else(Body::empty))
+        // `Request::new` leaves the underlying `http::Request` at its default
+        // HTTP/1.1; the version a caller set lives in the request options, so
+        // copy it over. Without this, `set_version(HTTP_10)` was honoured for
+        // connection selection but the HTTP/1 encoder still wrote `HTTP/1.1`,
+        // and `try_send_request`'s HTTP/2-vs-HTTP/1 check never fired.
+        let version = req.version();
+        let mut out = req.0.map(|body| body.unwrap_or_else(Body::empty));
+        if let Some(version) = version {
+            *out.version_mut() = version;
+        }
+        out
     }
 }

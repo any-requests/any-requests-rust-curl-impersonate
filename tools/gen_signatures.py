@@ -45,7 +45,13 @@ def parse_header(text):
 JAVA_SCALARS = {
     "uint32_t": "int",
     "uint16_t": "short",
+    "unsigned short": "short",
     "int": "int",
+    "int64_t": "long",
+    # `uint64_t`/`unsigned long long` has no unsigned Java type; JNA marshals it
+    # as a `long` (the value range a timeout/size uses fits).
+    "uint64_t": "long",
+    "unsigned long long": "long",
     "size_t": "long",
     "bool": "boolean",
     "void": "void",
@@ -60,6 +66,13 @@ def java_type(spelling, is_result):
     # raw address, which is also what a JNA Callback marshals to.
     if spelling in ("RciHeadCallback", "RciChunkCallback"):
         return "Pointer"
+    # A JNA callback interface is a typed declaration, so rci_request_upload's
+    # body source is generated as `Read` rather than a raw address.
+    if spelling == "RciReadCallback":
+        return "Read"
+    # The WebSocket events are JNA callback interfaces too (see RciLibrary).
+    if spelling in ("RciEventCallback", "RciMessageCallback", "RciTextCallback", "RciCloseCallback"):
+        return spelling
     if spelling.startswith("const ") and spelling.endswith("*"):
         inner = spelling[len("const "): -1].strip()
         if inner == "char":
@@ -67,7 +80,7 @@ def java_type(spelling, is_result):
             # a Java String and converts it to UTF-8. As a result it is the
             # caller's to free, so the same spelling becomes String.
             return "String"
-        if inner == "uint8_t":
+        if inner in ("uint8_t", "unsigned char"):
             return "byte[]"
         return "Pointer"
     if spelling.endswith("*"):

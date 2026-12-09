@@ -3,6 +3,7 @@
 //! - Various parts of TLS can also be configured or even disabled on the `ClientBuilder`.
 
 pub(super) mod conn;
+pub mod raw;
 
 pub mod compress;
 pub mod keylog;
@@ -71,6 +72,20 @@ impl AlpnProtocol {
 
     /// Prefer HTTP/3
     pub const HTTP3: AlpnProtocol = AlpnProtocol(b"h3");
+
+    /// A protocol name of the caller's choosing (FTP, SMTP, a custom one).
+    /// The name must be a static byte string, since the ClientHello is built
+    /// from `Cow<'static, [AlpnProtocol]>`.
+    #[inline]
+    pub const fn new(name: &'static [u8]) -> AlpnProtocol {
+        AlpnProtocol(name)
+    }
+
+    /// The protocol name bytes.
+    #[inline]
+    pub const fn as_bytes(&self) -> &'static [u8] {
+        self.0
+    }
 
     #[inline]
     fn encode(self) -> Bytes {
@@ -185,6 +200,17 @@ pub struct TlsOptions {
     ///
     /// **Default:** `false`
     pub pre_shared_key: bool,
+
+    /// A serialized `ECHConfigList` ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180))
+    /// offered with Encrypted ClientHello.
+    ///
+    /// Installed with `SSL_set1_ech_config_list`, so the handshake carries a
+    /// real ECH extension: the outer ClientHello uses the config's public
+    /// name as SNI and the real name travels encrypted. Without it the
+    /// handshake only sends ECH grease (`enable_ech_grease`).
+    ///
+    /// **Default:** `None`
+    pub ech_config_list: Option<Cow<'static, [u8]>>,
 
     /// Controls whether to send a GREASE Encrypted ClientHello (ECH) extension
     /// when no supported ECH configuration is available.
@@ -396,6 +422,20 @@ impl TlsOptionsBuilder {
     #[inline]
     pub fn enable_ech_grease(mut self, enabled: bool) -> Self {
         self.config.enable_ech_grease = enabled;
+        self
+    }
+
+    /// Sets a serialized `ECHConfigList` to offer with Encrypted ClientHello.
+    ///
+    /// The bytes are the wire form a DNS `HTTPS` record carries in `ech=`,
+    /// base64-decoded. They are validated by BoringSSL when the handshake
+    /// starts; an unusable list fails the connection.
+    #[inline]
+    pub fn ech_config_list<T>(mut self, list: T) -> Self
+    where
+        T: Into<Option<Cow<'static, [u8]>>>,
+    {
+        self.config.ech_config_list = list.into();
         self
     }
 
@@ -656,6 +696,7 @@ impl Default for TlsOptions {
             min_tls_version: None,
             max_tls_version: None,
             pre_shared_key: false,
+            ech_config_list: None,
             enable_ech_grease: false,
             permute_extensions: None,
             grease_enabled: None,

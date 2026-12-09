@@ -9,24 +9,26 @@
 //! preparation step as HTTP/2.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use wreq::cookie::CookieStore;
 use wreq::dns::Resolve;
 use wreq::multipart::Form;
 use wreq::{Client as WreqClient, IntoUri, Method, Proxy, RequestBuilder};
 
-use crate::cookies::{ChangeLog, StoredCookie};
-use crate::dns::PolicyResolver;
+use crate::cookies::ChangeLog;
+use crate::dns::{proxy_host_name, PolicyResolver};
 use crate::policy::{self, CookieProtocol};
 use crate::prepare::{Overrides, Prepared};
 use crate::profile::Profile;
-use crate::quic::endpoint::{H3Bind, H3Endpoint, H3Response};
+use crate::quic::endpoint::{H3Bind, H3Endpoint};
+use crate::redirects::ClientShares;
 use crate::session::IsolatingSessionCache;
-use crate::socks;
 use crate::ws::{self, WebSocketUpgrade, WsError};
+
+mod http3;
+mod jar;
 
 /// A client bound to one [`Profile`].
 pub struct Client {
@@ -39,8 +41,8 @@ pub struct Client {
     generation: Arc<AtomicU64>,
     last_credentials: Mutex<Option<String>>,
     verifies: bool,
-    cookies: Arc<ChangeLog>,
-    redirects: Arc<Mutex<Vec<String>>>,
+    pub(crate) cookies: Arc<ChangeLog>,
+    pub(crate) redirects: Arc<Mutex<Vec<String>>>,
 }
 
 impl Client {
@@ -88,6 +90,11 @@ impl Client {
             identity: None,
             retry_policy: None,
             cert_store: None,
+            dns_servers: Vec::new(),
+            doh_url: None,
+            follow_max_redirects: None,
+            shares: None,
+            https_only: false,
         }
     }
 
@@ -211,12 +218,8 @@ impl Client {
         )
     }
 
-    /// Headers after protocol selection.
-    ///
-    /// `negotiated_http3` is true only after HTTP/3 was selected. That uses the
-    /// profile's HTTP/3 headers, or fails when the preset has no HTTP/3
-    /// fingerprint. Fallback (`false`) always uses the regular defaults, even
-    /// when the preset also has an HTTP/3 fingerprint.
+    /// Headers after protocol selection. `negotiated_http3` picks the preset's
+    /// HTTP/3 headers (an error when it has none); otherwise the regular ones.
     pub fn headers_after_negotiation(&self, negotiated_http3: bool) -> Result<Vec<(String, String)>, String> {
         if !negotiated_http3 {
             return Ok(self.prepared.headers_for(false));
@@ -225,28 +228,6 @@ impl Client {
             return Err("HTTP/3 is unavailable".to_string());
         }
         Ok(self.prepared.headers_for(true))
-    }
-
-    /// Send one HTTP/3 GET with this preset's QUIC profile.
-    pub async fn http3_get(&self, addr: SocketAddr, host: &str, path: &str) -> Result<H3Response, String> {
-        if self.prepared.http3().is_none() {
-            return Err("HTTP/3 is unavailable".to_string());
-        }
-        if self.prepared.uses_udp_associate() {
-            let proxy = self.prepared.proxy_url().ok_or_else(|| "missing proxy url".to_string())?;
-            let proxy_addr = socks::socket_addr(proxy).ok_or_else(|| format!("SOCKS5 proxy {proxy} needs an IP host"))?;
-            let relay = socks::udp_associate(proxy_addr).await?;
-            let gateway = tokio::net::UdpSocket::bind("127.0.0.1:0").await.map_err(|error| error.to_string())?;
-            let gateway_addr = gateway.local_addr().map_err(|error| error.to_string())?;
-            let forward = socks::forward_quic(gateway, relay.address, host.to_string(), addr.port());
-            let endpoint = self.http3_endpoint()?;
-            let result = endpoint.get(gateway_addr, host, path).await;
-            forward.abort();
-            drop(relay);
-            return result;
-        }
-        let endpoint = self.http3_endpoint()?;
-        endpoint.get(addr, host, path).await
     }
 
     /// Resolve `host` with the resolver this client installed, and return the
@@ -278,59 +259,19 @@ impl Client {
         self.resolver.direct_queries()
     }
 
-    /// Cookie store installed on this client. wreq calls [`CookieStore::cookies`]
-    /// with the request's HTTP version when it builds the `Cookie` header.
-    pub fn cookie_store(&self) -> &dyn CookieStore {
-        self.cookies.as_ref()
-    }
-
-    /// Remember proxy credentials. A later different pair bumps the session
-    /// generation when credential reuse is disabled, so the cache the handshake
-    /// consults will not return the earlier session.
-    pub fn proxy_credentials(&self, user: &str, password: &str) {
-        if !self.prepared.proxy_credential_no_reuse() {
-            return;
+    /// The cookie jar and redirect log this client owns, for a derived client
+    /// built with [`ClientBuilder::shares`].
+    pub fn shares(&self) -> ClientShares {
+        ClientShares {
+            cookies: Arc::clone(&self.cookies),
+            redirects: Arc::clone(&self.redirects),
         }
-        let key = format!("{user}:{password}");
-        let mut last = self.last_credentials.lock().expect("proxy credentials");
-        if last.as_ref() == Some(&key) {
-            return;
-        }
-        if last.is_some() {
-            self.generation.fetch_add(1, Ordering::Relaxed);
-        }
-        *last = Some(key);
     }
 
-    /// Generation the installed session cache compares against.
-    pub fn session_generation(&self) -> u64 {
-        self.generation.load(Ordering::Relaxed)
-    }
-
-    /// Whether a session stored at `stored` can be resumed for the current
-    /// credential generation. This is the predicate the installed session
-    /// cache uses in `pop`.
-    pub fn session_accepts(&self, stored: u64) -> bool {
-        self.sessions.as_ref().map(|cache| cache.accepts(stored)).unwrap_or(true)
-    }
-
-    /// `CURLINFO_COOKIECHANGES` lines recorded by the installed cookie store.
-    pub fn cookie_changes(&self) -> Vec<String> {
-        self.cookies.lines()
-    }
-
-    /// The cookies this handle currently holds, with their attributes.
-    ///
-    /// This is the replacement for `CURLINFO_COOKIELIST`: it is what a binding
-    /// shows as the session's cookie jar, and it keeps `secure`, `path`,
-    /// `HttpOnly`, `expires` and `Domain` that the change lines do not carry.
-    pub fn cookie_jar(&self) -> Vec<StoredCookie> {
-        self.cookies.jar()
-    }
-
-    /// Put a name/value cookie in the jar before the first request.
-    pub fn seed_cookie(&self, name: &str, value: &str) {
-        self.cookies.seed(name, value);
+    /// The redirect log a policy can append to, so a per-request redirect
+    /// policy keeps the same `rci_client_activity` history.
+    pub fn redirect_log(&self) -> Arc<Mutex<Vec<String>>> {
+        Arc::clone(&self.redirects)
     }
 
     /// `CURLINFO_REDIRECT_HISTORY` lines recorded by the installed redirect policy.
@@ -367,6 +308,15 @@ pub struct ClientBuilder {
     retry_policy: Option<wreq::retry::Policy>,
     /// A replacement certificate store, if the caller set one.
     cert_store: Option<wreq::tls::trust::CertStore>,
+    dns_servers: Vec<SocketAddr>,
+    doh_url: Option<String>,
+    /// Redirect chain limit when a follow policy is installed (30 default).
+    follow_max_redirects: Option<usize>,
+    /// Jar and redirect log to share with the handle a derived client is made
+    /// from, so per-request connector overrides keep the session's cookies.
+    shares: Option<ClientShares>,
+    /// Reject cleartext `http://` requests (curl_cffi's `V2TLS`).
+    https_only: bool,
 }
 
 impl ClientBuilder {
@@ -385,6 +335,33 @@ impl ClientBuilder {
     /// equivalent of curl's ``CURLOPT_INTERFACE``.
     pub fn interface(mut self, name: impl Into<String>) -> Self {
         self.interface = Some(name.into());
+        self
+    }
+
+    /// Resolve names with these DNS servers instead of the system resolver
+    /// (curl_cffi `dns=`); the proxy host is resolved here too.
+    pub fn dns_servers(mut self, servers: impl IntoIterator<Item = SocketAddr>) -> Self {
+        self.dns_servers = servers.into_iter().collect();
+        self
+    }
+
+    /// Resolve through this DNS-over-HTTPS endpoint (curl_cffi `doh_url=`);
+    /// it must be `https://` and wins over [`Self::dns_servers`].
+    pub fn doh_url(mut self, url: impl Into<String>) -> Self {
+        self.doh_url = Some(url.into());
+        self
+    }
+
+    /// Cap a followed redirect chain at `limit` hops (curl's `MAXREDIRS`).
+    pub fn follow_max_redirects(mut self, limit: usize) -> Self {
+        self.follow_max_redirects = Some(limit);
+        self
+    }
+
+    /// Keep the cookies and redirect log of the client this one is derived
+    /// from, as [`Client::shares`] returns them.
+    pub fn shares(mut self, shares: ClientShares) -> Self {
+        self.shares = Some(shares);
         self
     }
 
@@ -467,6 +444,13 @@ impl ClientBuilder {
         self
     }
 
+    /// The weight of the outgoing HEADERS stream (`1..=256`), curl_cffi's
+    /// `extra_fp.http2_stream_weight`.
+    pub fn stream_weight(mut self, weight: u16) -> Self {
+        self.overrides.stream_weight = Some(weight);
+        self
+    }
+
     pub fn target_name(mut self, name: impl Into<String>) -> Self {
         self.overrides.name = Some(name.into());
         self
@@ -536,6 +520,14 @@ impl ClientBuilder {
 
     pub fn grease(mut self, enabled: bool) -> Self {
         self.overrides.grease = Some(enabled);
+        self
+    }
+
+    /// Offer a real Encrypted ClientHello with this serialized `ECHConfigList`
+    /// (the `ech=` value of an HTTPS DNS record, base64-decoded). Without it
+    /// the handshake only sends ECH grease.
+    pub fn ech_config(mut self, list: impl Into<Vec<u8>>) -> Self {
+        self.overrides.ech_config = Some(list.into());
         self
     }
 
@@ -697,9 +689,28 @@ impl ClientBuilder {
         self
     }
 
+    /// Force HTTP/2: ALPN `h2` over TLS, h2c prior knowledge over cleartext.
+    pub fn http2_only(mut self, enabled: bool) -> Self {
+        self.overrides.http2_only = Some(enabled);
+        self
+    }
+
+    /// Refuse `http://` requests, so only TLS connections are made.
+    pub fn https_only(mut self, enabled: bool) -> Self {
+        self.https_only = enabled;
+        self
+    }
+
     /// A retry policy for transient protocol errors.
     pub fn retry(mut self, policy: wreq::retry::Policy) -> Self {
         self.retry_policy = Some(policy);
+        self
+    }
+
+    /// The lowest TLS version the handshake may negotiate (`"1.2"`, `"1.3"`),
+    /// curl_cffi's `extra_fp.tls_min_version`.
+    pub fn min_tls_version(mut self, version: impl Into<String>) -> Self {
+        self.overrides.min_tls_version = Some(version.into());
         self
     }
 
@@ -725,13 +736,25 @@ impl ClientBuilder {
     /// client sends, so skipping the checks changes no fingerprint.
     fn build_with(self, insecure: bool) -> crate::Result<Client> {
         let prepared = Prepared::prepare(self.profile, &self.overrides).map_err(arg_error)?;
-        let resolver = Arc::new(PolicyResolver::new(
+        if self.doh_url.as_deref().is_some_and(|url| !url.starts_with("https://")) {
+            return Err(arg_error("doh_url must be an https:// URL"));
+        }
+        let resolver = Arc::new(PolicyResolver::with_dns(
             policy::delegates_origin_dns(prepared.proxy_url()),
-            proxy_host(prepared.proxy_url()),
+            proxy_host_name(prepared.proxy_url()),
+            self.dns_servers,
+            self.doh_url,
+            insecure,
+            self.cert_store.clone(),
         ));
         let generation = Arc::new(AtomicU64::new(1));
-        let cookies = Arc::new(ChangeLog::with_discard(prepared.splits_cookies(), prepared.discards_cookies()));
-        let redirects = Arc::new(Mutex::new(Vec::new()));
+        let (cookies, redirects) = match self.shares {
+            Some(shares) => (shares.cookies, shares.redirects),
+            None => (
+                Arc::new(ChangeLog::with_discard(prepared.splits_cookies(), prepared.discards_cookies())),
+                Arc::new(Mutex::new(Vec::new())),
+            ),
+        };
 
         let emulation = prepared.emulation().clone();
         // When the emulated client sends no accept-encoding, the decompression
@@ -749,8 +772,13 @@ impl ClientBuilder {
         if !advertises_encoding {
             builder = builder.no_gzip().no_brotli().no_zstd().no_deflate();
         }
-        if prepared.http1_only() {
+        if prepared.http2_only() {
+            builder = builder.http2_only();
+        } else if prepared.http1_only() {
             builder = builder.http1_only();
+        }
+        if self.https_only {
+            builder = builder.https_only(true);
         }
         if let Some(timeout) = self.timeout {
             builder = builder.timeout(timeout);
@@ -786,22 +814,9 @@ impl ClientBuilder {
             builder = builder.pool_max_idle_per_host(max);
         }
         if prepared.follow_safe().is_some() {
-            let log = Arc::clone(&redirects);
             let safe = prepared.follow_safe() == Some(true);
-            builder = builder.redirect(wreq::redirect::Policy::custom(move |attempt| {
-                if let Some(previous) = attempt.previous.last() {
-                    log.lock()
-                        .expect("redirect history")
-                        .push(policy::redirect_history_line(attempt.status.as_u16(), &previous.to_string()));
-                }
-                if attempt.previous.len() > 10 {
-                    return attempt.error("too many redirects");
-                }
-                if safe && redirect_target_blocked(&attempt.uri) {
-                    return attempt.error("redirect address is blocked");
-                }
-                attempt.follow()
-            }));
+            let limit = self.follow_max_redirects.unwrap_or(30);
+            builder = builder.redirect(crate::redirects::policy(Arc::clone(&redirects), limit, safe));
         }
 
         let ws_inner = match prepared.websocket_emulation() {
@@ -831,40 +846,14 @@ impl ClientBuilder {
     }
 }
 
-/// Host the connector resolves before it can open the proxy connection.
-///
-/// Brackets around an IPv6 address are removed so the name matches the one
-/// `HttpConnector` passes to the resolver.
-fn proxy_host(url: Option<&str>) -> Option<String> {
-    let uri = wreq::Uri::try_from(url?).ok()?;
-    let host = uri.host()?;
-    let host = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
-    Some(host.to_string())
-}
-
 fn arg_error(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> crate::Error {
     wreq::Error::builder(error)
 }
 
-fn redirect_target_blocked(uri: &wreq::Uri) -> bool {
-    let Some(host) = uri.host() else {
-        return false;
-    };
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return policy::redirect_address_blocked(ip);
-    }
-    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
-    match (host, port).to_socket_addrs() {
-        Ok(addresses) => addresses.map(|address| address.ip()).any(policy::redirect_address_blocked),
-        Err(_) => false,
-    }
-}
-
-use std::net::ToSocketAddrs;
-
 #[cfg(test)]
 mod more_tests {
     use super::*;
+    use crate::redirects::redirect_target_blocked;
     use wreq::Proxy;
 
     fn client(target: &str) -> Client {
@@ -1026,10 +1015,10 @@ mod more_tests {
 
     #[test]
     fn proxy_host_strips_ipv6_brackets_and_ignores_bad_urls() {
-        assert_eq!(proxy_host(Some("socks5://[::1]:1080")), Some("::1".to_string()));
-        assert_eq!(proxy_host(Some("http://p.example:8080")), Some("p.example".to_string()));
-        assert_eq!(proxy_host(None), None);
-        assert_eq!(proxy_host(Some("not a url")), None);
+        assert_eq!(proxy_host_name(Some("socks5://[::1]:1080")), Some("::1".to_string()));
+        assert_eq!(proxy_host_name(Some("http://p.example:8080")), Some("p.example".to_string()));
+        assert_eq!(proxy_host_name(None), None);
+        assert_eq!(proxy_host_name(Some("not a url")), None);
     }
 
     #[test]
@@ -1060,6 +1049,7 @@ mod more_tests {
 #[cfg(test)]
 mod redirect_tests {
     use super::*;
+    use crate::redirects::redirect_target_blocked;
 
     async fn redirect_once(mut socket: tokio::net::TcpStream, port: u16) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1086,10 +1076,10 @@ mod redirect_tests {
     }
 
     #[tokio::test]
-    async fn a_redirect_loop_past_ten_attempts_is_an_error() {
+    async fn a_redirect_loop_past_thirty_attempts_is_an_error() {
         // A server that always redirects to itself drives the policy past the
-        // ten-hop limit, so the "too many redirects" and "blocked address"
-        // arms of the custom policy both run.
+        // thirty-hop limit (curl_cffi's default), so the "too many redirects"
+        // and "blocked address" arms of the custom policy both run.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -1103,6 +1093,161 @@ mod redirect_tests {
         let result = client.get(format!("http://127.0.0.1:{port}/loop")).send().await;
         server.abort();
         assert!(result.is_err(), "a redirect loop is an error");
-        assert!(client.redirect_history().len() > 10, "the policy saw more than ten hops");
+        assert!(
+            client.redirect_history().len() > 10,
+            "the policy saw more than ten hops, up to thirty"
+        );
+    }
+}
+
+#[cfg(test)]
+mod ech_live_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    /// BoringSSL's own ECH test fixture: one ECHConfig whose public name is
+    /// `ech.com`.
+    const CONFIG_LIST: &[u8] = include_bytes!("../vendor/btls/test/echconfiglist");
+    /// The matching ECHConfig and its private key, for the server side.
+    const ECH_CONFIG: &[u8] = include_bytes!("../vendor/btls/test/echconfig");
+    const ECH_KEY: &[u8] = include_bytes!("../vendor/btls/test/echkey");
+
+    /// Read the first TLS record (the ClientHello) and close the socket.
+    fn capture_client_hello() -> (u16, Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&captured);
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("one connection");
+            let mut record = [0u8; 5];
+            if socket.read_exact(&mut record).is_err() {
+                return;
+            }
+            let len = u16::from_be_bytes([record[3], record[4]]) as usize;
+            let mut body = vec![0u8; len];
+            let _ = socket.read_exact(&mut body);
+            let mut hello = record.to_vec();
+            hello.extend_from_slice(&body);
+            *sink.lock().unwrap() = hello;
+        });
+        (port, captured, handle)
+    }
+
+    /// Every ClientHello extension as `(type, value)`.
+    fn extensions(hello: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        // record header (5) + handshake header (4) + legacy version (2) +
+        // random (32).
+        let mut offset = 43;
+        offset += 1 + hello[offset] as usize; // session id
+        offset += 2 + u16::from_be_bytes([hello[offset], hello[offset + 1]]) as usize; // ciphers
+        offset += 1 + hello[offset] as usize; // compression
+        let total = u16::from_be_bytes([hello[offset], hello[offset + 1]]) as usize;
+        offset += 2;
+        let end = (offset + total).min(hello.len());
+        let mut found = Vec::new();
+        while offset + 4 <= end {
+            let kind = u16::from_be_bytes([hello[offset], hello[offset + 1]]);
+            let len = u16::from_be_bytes([hello[offset + 2], hello[offset + 3]]) as usize;
+            offset += 4;
+            if offset + len > hello.len() {
+                break;
+            }
+            found.push((kind, hello[offset..offset + len].to_vec()));
+            offset += len;
+        }
+        found
+    }
+
+    fn server_name(extension: &[u8]) -> String {
+        let len = u16::from_be_bytes([extension[3], extension[4]]) as usize;
+        String::from_utf8_lossy(&extension[5..5 + len]).into_owned()
+    }
+
+    fn sni(found: &[(u16, Vec<u8>)]) -> String {
+        let (_, value) = found.iter().find(|(kind, _)| *kind == 0).expect("SNI is always offered");
+        server_name(value)
+    }
+
+    fn capture(client: &Client, emulation: Option<wreq::Emulation>) -> Vec<(u16, Vec<u8>)> {
+        let (port, captured, server) = capture_client_hello();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut request = client.get(format!("https://localhost:{port}/"));
+        if let Some(emulation) = emulation {
+            request = request.emulation(emulation);
+        }
+        let _ = runtime.block_on(request.send());
+        server.join().unwrap();
+        let hello = captured.lock().unwrap().clone();
+        extensions(&hello)
+    }
+
+    #[test]
+    fn a_real_ech_config_sends_its_public_name_as_the_outer_sni() {
+        let client = Client::builder(Profile::find("chrome150").unwrap()).insecure(true).build().unwrap();
+
+        // Control: without a config the ClientHello keeps the request host
+        // (grease may add an ECH-shaped extension, but not the encrypted
+        // handshake a config selects).
+        let plain = capture(&client, None);
+        assert_eq!(sni(&plain), "localhost");
+
+        // With the config list, BoringSSL offers real ECH: the outer SNI is
+        // the config's public name, not the request host.
+        let secured = Client::builder(Profile::find("chrome150").unwrap()).insecure(true).ech_config(CONFIG_LIST).build().unwrap();
+        let found = capture(&secured, None);
+        let ech = found.iter().find(|(kind, _)| *kind == 0xfe0d).expect("an ECH extension is offered");
+        assert!(ech.1.len() > 2, "the extension carries a real ECHClientHello, not grease");
+        assert_eq!(sni(&found), "ech.com");
+
+        // The request-level form reaches the same wire: a client without a
+        // config, one request with the ECH override.
+        let overrides = crate::prepare::Overrides {
+            ech_config: Some(CONFIG_LIST.to_vec()),
+            ..Default::default()
+        };
+        let emulation = client.request_emulation_over(&overrides).unwrap();
+        let per_request = capture(&client, Some(emulation));
+        assert_eq!(sni(&per_request), "ech.com");
+    }
+
+    #[test]
+    fn a_server_with_the_matching_key_accepts_ech() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (cert, key) = crate::quic::testserver::certificate_pair();
+        let hpke = btls::hpke::HpkeKey::dhkem_p256_sha256(ECH_KEY).unwrap();
+        let mut keys = btls::ssl::ech::SslEchKeys::builder().unwrap();
+        keys.add_key(true, ECH_CONFIG, hpke).unwrap();
+        let keys = keys.build();
+
+        let mut acceptor = btls::ssl::SslAcceptor::mozilla_intermediate_v5(btls::ssl::SslMethod::tls()).unwrap();
+        acceptor.set_certificate(&cert).unwrap();
+        acceptor.set_private_key(&key).unwrap();
+        acceptor.check_private_key().unwrap();
+        acceptor.set_ech_keys(&keys).unwrap();
+        let acceptor = acceptor.build();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&accepted);
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().expect("one connection");
+            let ssl = btls::ssl::Ssl::new(acceptor.context()).unwrap();
+            let Ok(mut stream) = ssl.accept(socket) else { return };
+            seen.store(stream.ssl().ech_accepted(), Ordering::Relaxed);
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+        });
+
+        let client = Client::builder(Profile::find("chrome150").unwrap()).insecure(true).ech_config(CONFIG_LIST).build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let response = runtime.block_on(client.get(format!("https://localhost:{port}/")).send());
+        server.join().unwrap();
+        assert!(response.is_ok(), "the ECH handshake completes: {response:?}");
+        assert!(accepted.load(Ordering::Relaxed), "the server decrypted the inner ClientHello");
     }
 }

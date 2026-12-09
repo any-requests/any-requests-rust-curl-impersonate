@@ -120,7 +120,7 @@ mod callbacks;
 mod connector;
 #[cfg(feature = "credential")]
 mod credential;
-mod ech;
+pub mod ech;
 mod error;
 mod mut_only;
 // btls's own test module needs dev-dependencies (brotli) that the vendored

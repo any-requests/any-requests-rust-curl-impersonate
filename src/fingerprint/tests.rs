@@ -166,11 +166,19 @@ mod emulation_tests {
         // `Padding::Omit` maps to the sentinel that suppresses the extension.
         assert_eq!(tls.force_padding_len, Some(usize::MAX - 1));
 
-        // Raw signature codepoints win over the name list.
+        // Raw signature codepoints win over the name list. On a stock BoringSSL
+        // the unknown ML-DSA code point is filtered out, because the raw call
+        // rejects it and would fail the whole handle; a patched build keeps it.
         let mut codes = record("lab-tls-codes", |_| {});
         codes.tls.sigalg_codes = Some(vec![0x0904, 0x0403]);
         let tls = codes.emulation().unwrap().tls_options.unwrap();
-        assert_eq!(tls.sigalgs_raw.as_deref(), Some(&[0x0904u16, 0x0403][..]));
+        let installed = tls.sigalgs_raw.as_deref().unwrap();
+        assert!(installed.contains(&0x0403), "the stock-known code must survive: {installed:?}");
+        if crate::policy::linked_boringssl_keeps_unknown_sigalgs() {
+            assert_eq!(installed, &[0x0904u16, 0x0403][..], "a patched build keeps the capture");
+        } else {
+            assert!(!installed.contains(&0x0904), "a stock build drops ML-DSA");
+        }
         assert!(tls.sigalgs_list.is_none());
     }
 

@@ -20,6 +20,8 @@ use crate::quic;
 use crate::quic::spec::QuicTls;
 use crate::socks::{self, SocksChoice};
 
+mod quic_tls;
+
 /// The wire options a built client will use.
 pub struct Prepared {
     name: String,
@@ -29,6 +31,8 @@ pub struct Prepared {
     fidelity: Option<crate::fingerprint::Fidelity>,
     deviation: Option<&'static str>,
     http1_only: bool,
+    /// Force HTTP/2 (ALPN h2, or h2c prior knowledge over cleartext).
+    http2_only: bool,
     emulation: Emulation,
     http3: Option<Http3Profile>,
     quic_tls: Option<Arc<QuicTls>>,
@@ -81,10 +85,15 @@ pub struct Overrides {
     pub http2_no_priority: Option<bool>,
     /// Force HTTP/1.1 even when the profile would negotiate `h2`.
     pub http1_only: Option<bool>,
+    /// Force HTTP/2: ALPN `h2` over TLS, h2c prior knowledge over cleartext.
+    pub http2_only: Option<bool>,
     /// Pseudo-header letters `m`, `a`, `s`, `p`.
     pub http2_pseudo_order: Option<String>,
     /// `STREAM_EXCLUSIVE`, `0` or `1`.
     pub stream_exclusive: Option<i64>,
+    /// `STREAM_WEIGHT` (1..=256): the weight of the outgoing HEADERS stream,
+    /// curl_cffi's `extra_fp.http2_stream_weight`.
+    pub stream_weight: Option<u16>,
     /// Proxy URL, `http://`, `https://`, or `socks5://`.
     pub proxy_url: Option<String>,
     pub sigalgs: Option<String>,
@@ -95,6 +104,9 @@ pub struct Overrides {
     pub pre_shared_key: Option<bool>,
     pub permute_extensions: Option<bool>,
     pub grease: Option<bool>,
+    /// A serialized `ECHConfigList` (DNS `HTTPS` record `ech=`, base64-decoded)
+    /// sent with a real Encrypted ClientHello, not just ECH grease.
+    pub ech_config: Option<Vec<u8>>,
     pub extension_order: Option<String>,
     pub key_usage_no_check: Option<bool>,
     pub signed_cert_timestamps: Option<bool>,
@@ -103,6 +115,9 @@ pub struct Overrides {
     pub trust_anchors: Option<String>,
     pub record_size_limit: Option<u16>,
     pub key_shares_limit: Option<usize>,
+    /// TLS version floor (`"1.2"`, `"1.3"`), curl_cffi's
+    /// `extra_fp.tls_min_version`.
+    pub min_tls_version: Option<String>,
     pub http3_pseudo_order: Option<String>,
     pub http3_settings: Option<String>,
     pub http3_curves: Option<String>,
@@ -142,7 +157,7 @@ impl Prepared {
         let status_request = profile.http3_status_request().unwrap_or(true);
         let mut quic_tls = http3.map(|h3| QuicTls::from_profile(&h3, status_request));
         if let Some(tls) = quic_tls.as_mut() {
-            apply_quic_tls(tls, overrides)?;
+            quic_tls::apply_quic_tls(tls, overrides)?;
         }
         let quic_tls = quic_tls.map(QuicTls::shared);
 
@@ -184,6 +199,7 @@ impl Prepared {
             fidelity: profile.fidelity(),
             deviation: profile.deviation_note().or_else(|| profile::deviation(base)),
             http1_only: overrides.http1_only.unwrap_or_else(|| profile.http1_only()),
+            http2_only: overrides.http2_only.unwrap_or(false),
             emulation,
             http3,
             quic_tls,
@@ -402,6 +418,11 @@ impl Prepared {
         self.http1_only
     }
 
+    /// True when the client must use HTTP/2 only.
+    pub fn http2_only(&self) -> bool {
+        self.http2_only
+    }
+
     /// Captured fields the transport cannot send.
     pub fn deviation(&self) -> Option<&'static str> {
         self.deviation
@@ -460,6 +481,9 @@ fn apply_http2(emulation: &mut Emulation, overrides: &Overrides) -> Result<(), S
             return Err("stream exclusive must be 0 or 1".to_string());
         }
         apply_exclusive(http2, exclusive == 1);
+    }
+    if let Some(weight) = overrides.stream_weight {
+        apply_stream_weight(http2, weight)?;
     }
     Ok(())
 }
@@ -571,6 +595,28 @@ fn apply_exclusive(http2: &mut wreq::http2::Http2Options, exclusive: bool) {
     http2.headers_stream_dependency = Some(StreamDependency::new(id, weight, exclusive));
 }
 
+/// Set the outgoing HEADERS stream's weight, keeping its dependency and
+/// exclusivity. curl's `STREAM_WEIGHT` is 1..=256; the transport stores it as
+/// `0..=255`, so `256` maps to `255` and every other value maps to itself
+/// minus one.
+fn apply_stream_weight(http2: &mut wreq::http2::Http2Options, weight: u16) -> Result<(), String> {
+    if !(1..=256).contains(&weight) {
+        return Err(format!("stream weight must be 1..=256, got {weight}"));
+    }
+    let (id, exclusive) = match http2.headers_stream_dependency {
+        Some(dependency) => (dependency.dependency_id(), {
+            let mut encoded = Vec::new();
+            dependency.encode(&mut encoded);
+            encoded.first().map(|first| first & 0x80 != 0).unwrap_or(false)
+        }),
+        None => (StreamId::zero(), false),
+    };
+    // The transport's weight is the RFC 7540 value minus one, so `1` (the
+    // wire minimum) is stored as `0`.
+    http2.headers_stream_dependency = Some(StreamDependency::new(id, (weight - 1) as u8, exclusive));
+    Ok(())
+}
+
 /// Replace an emulation's cipher list, curves and extension order, keeping
 /// everything else. Shared by a record that extends a preset and a client
 /// builder that applies a per-request override.
@@ -588,6 +634,10 @@ pub fn apply_overrides(emulation: &mut wreq::Emulation, overrides: &Overrides) -
         overrides.curves.as_deref(),
         overrides.extension_order.as_deref(),
     );
+    // TLS knobs that are not just a cipher/groups/extension list: the same
+    // `apply_tls` the build path uses, so a per-request `record_size_limit`
+    // or `tls_min_version` reaches the wire instead of being silently dropped.
+    apply_tls(emulation.tls_options.as_mut(), overrides)?;
     // The HTTP/2 knobs reuse the same function the client build uses, so a
     // request-level SETTINGS list cannot drift from a build-time one.
     apply_http2(emulation, overrides)?;
@@ -662,6 +712,9 @@ fn apply_tls(tls: Option<&mut wreq::tls::TlsOptions>, overrides: &Overrides) -> 
     if let Some(enabled) = overrides.grease {
         tls.grease_enabled = Some(enabled);
     }
+    if let Some(list) = overrides.ech_config.as_ref() {
+        tls.ech_config_list = Some(Cow::Owned(list.clone()));
+    }
     if let Some(list) = overrides.cipher_list.as_deref() {
         tls.cipher_list = Some(Cow::Owned(list.to_string()));
     }
@@ -695,75 +748,10 @@ fn apply_tls(tls: Option<&mut wreq::tls::TlsOptions>, overrides: &Overrides) -> 
         owned.truncate(limit);
         *shares = Cow::Owned(owned);
     }
-    Ok(())
-}
-
-fn apply_quic_tls(tls: &mut QuicTls, overrides: &Overrides) -> Result<(), String> {
-    // `sigalgs` applies to both handshakes unless `http3_sigalgs` overrides it;
-    // `apply_tls` has already validated that list, because it runs first and
-    // fails the whole prepare on an unmapped name. Only the HTTP/3-specific
-    // list needs the same check here.
-    if let Some(list) = overrides.sigalgs.as_deref() {
-        tls.sigalgs_codes = policy::sigalg_codes(&policy::install_sigalgs(list));
-        tls.sigalgs = policy::install_sigalgs(list);
-    }
-    if let Some(enabled) = overrides.enable_alps {
-        tls.alps = enabled;
-        tls.new_alps &= enabled;
-    }
-    if let Some(enabled) = overrides.new_alps_codepoint {
-        tls.new_alps = enabled;
-    }
-    if let Some(spec) = overrides.cert_compression.as_deref() {
-        tls.cert_compression = policy::cert_compression_names(spec)?;
-    }
-    if let Some(enabled) = overrides.session_ticket {
-        tls.session_ticket = enabled;
-    }
-    if let Some(enabled) = overrides.permute_extensions {
-        tls.permute_extensions = enabled;
-    }
-    if let Some(enabled) = overrides.grease {
-        tls.grease = enabled;
-    }
-    if let Some(spec) = overrides.extension_order.as_deref() {
-        tls.extension_permutation = policy::extension_types(spec)?;
-    }
-    if let Some(no_check) = overrides.key_usage_no_check {
-        tls.enforce_rsa_key_usage = Some(!no_check);
-    }
-    if let Some(enabled) = overrides.signed_cert_timestamps {
-        tls.signed_cert_timestamps = enabled;
-    }
-    if let Some(enabled) = overrides.status_request {
-        tls.status_request = enabled;
-    }
-    if let Some(creds) = overrides.delegated_credentials.as_deref() {
-        tls.delegated_credentials = Some(creds.to_string());
-    }
-    if let Some(spec) = overrides.trust_anchors.as_deref() {
-        tls.trust_anchors = Some(policy::trust_anchors(spec)?.wire);
-    }
-    if let Some(limit) = overrides.record_size_limit {
-        tls.record_size_limit = Some(limit);
-    }
-    if let Some(limit) = overrides.key_shares_limit {
-        tls.limit_key_shares(limit);
-    }
-    // HTTP/3-only inputs replace the TCP values on this path.
-    if let Some(curves) = overrides.http3_curves.as_deref() {
-        tls.curves = curves.to_string();
-    }
-    if let Some(list) = overrides.http3_sigalgs.as_deref() {
-        let installed = policy::install_sigalgs(list);
-        if policy::sigalg_codes(&installed).is_none() {
-            return Err(policy::unknown_sigalgs_message(&installed));
-        }
-        tls.sigalgs_codes = policy::sigalg_codes(&installed);
-        tls.sigalgs = installed;
-    }
-    if let Some(spec) = overrides.http3_extension_order.as_deref() {
-        tls.extension_permutation = policy::extension_types(spec)?;
+    // curl_cffi's `extra_fp.tls_min_version`: the lowest version the handshake
+    // may negotiate.
+    if let Some(version) = overrides.min_tls_version.as_deref() {
+        tls.min_tls_version = Some(crate::fingerprint::parse::parse_version(quic_tls::strip_tls_prefix(version)?)?);
     }
     Ok(())
 }

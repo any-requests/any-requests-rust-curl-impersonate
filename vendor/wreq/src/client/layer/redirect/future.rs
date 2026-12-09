@@ -18,7 +18,7 @@ use super::{
     BodyRepr,
     policy::{Action, Attempt},
 };
-use crate::{Body, ext::RequestUri, into_uri::IntoUriSealed, redirect::FollowRedirectPolicy};
+use crate::{Body, ext::RequestUri, into_uri::IntoUriSealed, redirect::{FollowMethod, FollowRedirectPolicy}};
 
 /// Pending future state for handling redirects.
 pub struct Pending<Response> {
@@ -105,11 +105,12 @@ where
                 };
 
                 // Determine if the response is a redirect
+                let first_only = policy.follow_method() == FollowMethod::FirstOnly;
                 match res.status() {
                     StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND => {
                         // User agents MAY change the request method from POST to GET
                         // (RFC 7231 section 6.4.2. and 6.4.3.).
-                        if request.method() == Method::POST {
+                        if first_only || request.method() == Method::POST {
                             *request.method_mut() = Method::GET;
                             *body_repr = BodyRepr::Empty;
                             drop_payload_headers(request.headers_mut());
@@ -130,7 +131,6 @@ where
                         return Poll::Ready(Ok(res));
                     }
                 };
-
                 // Extract the request body for potential reuse
                 let Some(body) = body_repr.take() else {
                     return Poll::Ready(Ok(res));

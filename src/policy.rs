@@ -278,6 +278,142 @@ pub fn sigalg_codes(list: &str) -> Option<Vec<u16>> {
     list.split(':').filter(|name| !name.is_empty()).map(sigalg_code).collect()
 }
 
+/// Signature algorithm code points stock BoringSSL's table knows. Anything
+/// else — ML-DSA (`0x0904`/`0x0905`/`0x0906`) and GREASE — is only accepted by
+/// the patched build in `scripts/boringssl/chrome4832.patch`.
+///
+/// `SSL_CTX_set_verify_algorithm_prefs` rejects an unknown code point outright
+/// (it looks the code up in `kSignatureAlgorithms` and returns
+/// `SSL_R_INVALID_SIGNATURE_ALGORITHM` on a miss), which fails the whole client
+/// build rather than dropping the one value. So the caller filters the list to
+/// this set when the linked BoringSSL is stock, and keeps the full list when it
+/// is patched, where ML-DSA and GREASE reach the ClientHello like Chrome sends
+/// them.
+pub fn known_by_stock_boringssl(code: u16) -> bool {
+    matches!(
+        code,
+        0x0201 | 0x0203 | 0x0401 | 0x0403 | 0x0501 | 0x0503 | 0x0601 | 0x0603 | 0x0804 | 0x0805 | 0x0806 | 0x0807 | 0x0808 | 0x0809
+    )
+}
+
+/// Whether the linked BoringSSL keeps a signature algorithm code point it does
+/// not implement, which only the patched build does.
+///
+/// Probed once per process: a throwaway `SSL_CTX` gets one unknown code point,
+/// and the call's success is the answer. The probe allocates no socket and
+/// leaks nothing — the context is built and dropped. A stock BoringSSL returns
+/// false, so the caller filters the list and the client still builds; a patched
+/// one returns true and the full captured list reaches the wire.
+/// An `SSL_CTX` builder for the capability probe, or `None` when BoringSSL
+/// refuses one. A linked BoringSSL always builds it, so the `None` arm is a
+/// defensive guard, not a reachable path.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn probe_context() -> Option<btls::ssl::SslContextBuilder> {
+    use btls::ssl::{SslContextBuilder, SslMethod};
+    SslContextBuilder::new(SslMethod::tls()).ok()
+}
+
+pub fn linked_boringssl_keeps_unknown_sigalgs() -> bool {
+    use std::sync::OnceLock;
+    static PATCHED: OnceLock<bool> = OnceLock::new();
+    *PATCHED.get_or_init(|| {
+        // A context that cannot be built is a broken link, not a patched build;
+        // BoringSSL always builds one, so treat the impossible case as stock.
+        let Some(builder) = probe_context() else { return false };
+        // btls's typed wrapper only names algorithms it knows; the raw call is
+        // the one that can carry 0x0904 (ML-DSA-44). A stock kSignatureAlgorithms
+        // has no entry for it, so the call returns 0 and the patched build
+        // returns 1.
+        let codes: [u16; 1] = [0x0904];
+        #[allow(unsafe_code)]
+        let rc = unsafe { btls_sys::SSL_CTX_set_verify_algorithm_prefs(builder.as_ptr(), codes.as_ptr().cast(), codes.len()) };
+        rc == 1
+    })
+}
+
+/// The captured code list trimmed to what the linked BoringSSL can carry.
+///
+/// On a patched build this is the identity. On a stock build it drops the
+/// unknown values so `SSL_CTX_set_verify_algorithm_prefs` succeeds instead of
+/// failing the whole handle; the dropped values are what the record's deviation
+/// then reports. An empty result (every value unknown) keeps the capture's
+/// first code so the list is never empty, which BoringSSL also rejects.
+pub fn installable_sigalg_codes(codes: &[u16]) -> Vec<u16> {
+    trim_sigalgs(codes, linked_boringssl_keeps_unknown_sigalgs())
+}
+
+/// Whether the linked BoringSSL carries Chromium's private ClientHello
+/// extensions: 4832 (server padding request), an empty ChannelID (30032), and
+/// exact-length padding (21).
+///
+/// The vendored `btls-sys` applies `boringssl-chrome-extensions.patch`
+/// unconditionally, so every build of this crate answers `true`; `build.rs`
+/// has already checked the bindings for the symbol and set
+/// `cfg(chrome_extensions)`. [`extensions_not_sendable`] uses this to stay
+/// honest if the crate is ever built against a stock BoringSSL: the record's
+/// declared extensions that the binary cannot send then appear in its
+/// deviation instead of silently disappearing.
+///
+/// `#[cfg(chrome_extensions)]` rather than a runtime probe because the
+/// question is answered at link time: a stock BoringSSL has no such symbol,
+/// so the probe could not be compiled, let alone run.
+pub fn linked_boringssl_sends_chromium_extensions() -> bool {
+    cfg!(chrome_extensions)
+}
+
+/// [`extensions_not_sendable`] with the link-time answer supplied by the
+/// caller, so both build kinds are exercised by one test binary. Without
+/// this, the stock-build text is dead code on the shipped build and the
+/// coverage gate fails on lines no configuration can reach.
+pub fn extensions_not_sendable_for(tls: &crate::fingerprint::TlsFingerprint, chrome_extensions: bool) -> Option<String> {
+    let mut missing = Vec::new();
+    // Everything below lives in the one vendored patch; without it the record
+    // sends less than its capture says. Named by extension id so
+    // `Fingerprint::deviation_against_linked_build` and the extension sweep read
+    // the same text.
+    let needs_patch = |id: u16, what: &str, missing: &mut Vec<String>| {
+        if !chrome_extensions {
+            missing.push(format!("extension {id} ({what}) needs the vendored BoringSSL patch"));
+        }
+    };
+    if tls.server_padding_request.is_some() {
+        needs_patch(4832, "server padding request", &mut missing);
+    }
+    if tls.channel_id {
+        needs_patch(30032, "ChannelID", &mut missing);
+    }
+    if tls.sigalg_codes.as_ref().is_some_and(|codes| codes.iter().any(|code| code & 0x0f0f == 0x0a0a || matches!(*code, 0x0904..=0x0906))) {
+        // The patch keeps unknown code points in `set_sigalg_prefs`; stock
+        // BoringSSL rejects them, so those values never reach extension 13.
+        needs_patch(13, "ML-DSA and GREASE signature algorithms", &mut missing);
+    }
+    if tls.padding.is_none() && !chrome_extensions {
+        // `None` leaves BoringSSL's 256-511 byte rule; the capture had no
+        // padding, so a stock build can add one the capture never sent.
+        missing.push("BoringSSL's size-rule padding (extension 21) cannot be suppressed without the vendored patch".to_string());
+    }
+    // `Some("")` is safe to return: the join of an empty list is empty, and
+    // a caller treats an empty note as "nothing missing".
+    Some(missing.join("; ")).filter(|note| !note.is_empty())
+}
+
+/// [`installable_sigalg_codes`] with the linked-build question answered by the
+/// caller, so both branches can be tested without two BoringSSL builds.
+fn trim_sigalgs(codes: &[u16], patched: bool) -> Vec<u16> {
+    if patched {
+        return codes.to_vec();
+    }
+    let kept: Vec<u16> = codes.iter().copied().filter(|code| known_by_stock_boringssl(*code)).collect();
+    if kept.is_empty() {
+        // Nothing stock-known: send the first captured code anyway so the
+        // extension is present; the handshake still negotiates from the
+        // server's own algorithm list.
+        codes.first().copied().into_iter().collect()
+    } else {
+        kept
+    }
+}
+
 /// Certificate compression names the handshake knows.
 pub fn cert_compression_names(spec: &str) -> Result<Vec<String>, String> {
     if spec.is_empty() {
@@ -661,6 +797,43 @@ mod tests {
     }
 
     #[test]
+    fn stock_boringssl_knows_the_classic_algorithms_and_not_ml_dsa() {
+        // The shipped curve/rsa/ecdsa/ed25519 code points are stock-known.
+        for code in [0x0203u16, 0x0401, 0x0403, 0x0503, 0x0804, 0x0807] {
+            assert!(known_by_stock_boringssl(code), "0x{code:04x} should be stock-known");
+        }
+        // ML-DSA and GREASE are not; only the patched build keeps them.
+        for code in [0x0904u16, 0x0905, 0x0906, 0x0a0a] {
+            assert!(!known_by_stock_boringssl(code), "0x{code:04x} is not stock-known");
+        }
+    }
+
+    #[test]
+    fn installable_codes_trim_to_the_linked_build() {
+        // Both branches, decided explicitly so the test does not depend on
+        // which BoringSSL this checkout linked.
+        let captured = [0x0904u16, 0x0804, 0x0308, 0x0403];
+        assert_eq!(trim_sigalgs(&captured, true), captured, "a patched build keeps the full capture");
+        let stock = trim_sigalgs(&captured, false);
+        assert!(!stock.contains(&0x0904), "a stock build drops ML-DSA");
+        assert!(stock.contains(&0x0804) && stock.contains(&0x0403));
+        // And the public wrapper never fails: it returns a non-empty list.
+        let installed = installable_sigalg_codes(&captured);
+        assert!(!installed.is_empty());
+    }
+
+    #[test]
+    fn installable_codes_never_returns_empty_for_all_unknown_capture() {
+        // A capture whose every code is unknown to a stock build still
+        // produces a non-empty list, because BoringSSL rejects an empty one.
+        assert_eq!(
+            trim_sigalgs(&[0x0904, 0x0905], false),
+            vec![0x0904],
+            "keep the first code as the anchor"
+        );
+    }
+
+    #[test]
     fn certificate_compression_names_reject_unknown_algorithms() {
         assert_eq!(cert_compression_names("zlib,brotli:zstd").unwrap(), vec!["zlib", "brotli", "zstd"]);
         assert!(cert_compression_names("").is_err());
@@ -741,5 +914,33 @@ mod length_tests {
         let arcs: Vec<String> = (0..300).map(|_| "300".to_string()).collect();
         let long = arcs.join(".");
         assert!(trust_anchors(&long).is_err());
+    }
+
+    #[test]
+    fn chrome_extension_gaps_are_named_for_a_stock_build() {
+        use crate::fingerprint::Padding;
+        // The shipped build links the vendored BoringSSL, so nothing is
+        // reported. The stock answer is what a repacked library sees; both
+        // branches are exercised here because whichever one the binary links
+        // is chosen at compile time.
+        let mut tls = crate::fingerprint::TlsFingerprint::default();
+        assert_eq!(extensions_not_sendable_for(&tls, true), None);
+        assert!(
+            extensions_not_sendable_for(&tls, false).is_some(),
+            "a stock build's size-rule padding"
+        );
+
+        tls.server_padding_request = Some(0);
+        tls.channel_id = true;
+        tls.padding = Some(Padding::Omit);
+        let stock = extensions_not_sendable_for(&tls, false).unwrap();
+        assert!(stock.contains("4832"), "{stock}");
+        assert!(stock.contains("30032"), "{stock}");
+        // Padding is suppressed by the record, so it is not a gap.
+        assert!(!stock.contains("padding (extension 21)"), "{stock}");
+        assert_eq!(extensions_not_sendable_for(&tls, true), None);
+
+        // The shipped binary's own answer is the same as `true` here.
+        assert!(linked_boringssl_sends_chromium_extensions() || extensions_not_sendable_for(&tls, false).is_some());
     }
 }

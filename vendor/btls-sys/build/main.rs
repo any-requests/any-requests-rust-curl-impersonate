@@ -492,7 +492,7 @@ fn ensure_patches_applied(config: &Config) -> io::Result<()> {
     // Chrome 156+ sends. `scripts/boringssl/chrome4832.patch` is the
     // standalone copy of the same diff for an external BoringSSL build.
     println!("cargo:warning=applying Chromium ClientHello extension patch to boringssl");
-    if std::env::var_os("RCI_UNPATCHED").is_none() { apply_patch(config, "boringssl-chrome-extensions.patch")?; }
+    apply_patch(config, "boringssl-chrome-extensions.patch")?;
 
     Ok(())
 }

@@ -290,7 +290,22 @@ fn http2_overrides_keep_unset_fields() {
     assert_eq!(encoded[0] & 0x80, 0);
     assert_eq!(encoded[4], 255);
 
-    assert!(Client::builder(profile).build().unwrap().prepared().pseudo_order().is_none());
+    // The chrome150 preset carries Chrome's `m,a,s,p` pseudo order (upstream
+    // leaves the field unset, and curl's built-in order is exactly that):
+    // the capture shows JA4 `t13d1516h2`, not `t13d1515h2`. The builder pads
+    // the four request pseudo headers with the response ones, which is how
+    // the preset's order comes back out of `prepared()`.
+    assert_eq!(
+        Client::builder(profile).build().unwrap().prepared().pseudo_order(),
+        Some(vec![
+            PseudoId::Method,
+            PseudoId::Authority,
+            PseudoId::Scheme,
+            PseudoId::Path,
+            PseudoId::Protocol,
+            PseudoId::Status,
+        ])
+    );
     assert!(expect_builder_error(Client::builder(profile).http2_pseudo_order("mpasd").build()).is_builder());
     assert!(expect_builder_error(Client::builder(profile).stream_exclusive(2).build()).is_builder());
     assert!(expect_builder_error(Client::builder(profile).initial_packet_number(-2).build()).is_builder());
