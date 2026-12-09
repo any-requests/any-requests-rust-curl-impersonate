@@ -39,3 +39,6 @@ server-url.txt
 /package-lock.json
 /src/App.tsx
 /src/main.tsx
+
+# upstream source the profile generator reads (curl-impersonate patches/curl.patch)
+/patches/curl.patch
