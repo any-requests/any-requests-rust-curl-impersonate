@@ -793,6 +793,8 @@ pub struct BoringClientConfig {
     /// ClientHello inputs. `configure` and `apply_connection_settings` read
     /// this value; the endpoint holds the same `Arc`.
     tls: Arc<QuicTls>,
+    /// The mode the chain and hostname checks use.
+    insecure: bool,
 }
 
 impl BoringClientConfig {
@@ -801,15 +803,24 @@ impl BoringClientConfig {
     /// `transport_params` is the already encoded parameter block. Parameter
     /// `0x0f` is rewritten per connection to the Source Connection ID quinn
     /// actually puts on that connection's first Initial.
+    #[allow(dead_code)]
     pub fn new(tls: Arc<QuicTls>, transport_params: Vec<u8>) -> Result<Self, String> {
         Self::with_extra_roots(tls, transport_params, &[])
     }
 
     /// [`Self::new`] with additional DER roots, so a test can trust a
     /// self-signed peer without a CA.
+    #[allow(dead_code)]
     pub fn with_extra_roots(tls: Arc<QuicTls>, transport_params: Vec<u8>, extra_roots: &[&[u8]]) -> Result<Self, String> {
+        Self::with_options(tls, transport_params, extra_roots, false)
+    }
+
+    /// Build the configuration with every verification input the TCP path has:
+    /// `insecure` skips the chain and the hostname check (curl's `-k`),
+    /// `extra_roots` are DER certificates added on top of the built-in roots.
+    pub fn with_options(tls: Arc<QuicTls>, transport_params: Vec<u8>, extra_roots: &[&[u8]], insecure: bool) -> Result<Self, String> {
         let mut builder = SslContextBuilder::new(SslMethod::tls()).map_err(|error| error.to_string())?;
-        configure(&mut builder, &tls)?;
+        configure(&mut builder, &tls, insecure)?;
         install_roots(&mut builder, extra_roots)?;
         let rc = unsafe { btls_sys::SSL_CTX_set_quic_method(builder.as_ptr(), &QUIC_METHOD) };
         // A TLS context always accepts the QUIC method; a rejection is fatal.
@@ -818,6 +829,7 @@ impl BoringClientConfig {
             context: builder.build(),
             transport_params,
             tls,
+            insecure,
         })
     }
 
@@ -847,8 +859,12 @@ impl BoringClientConfig {
 }
 
 /// Apply the QUIC ClientHello settings to a BoringSSL context.
-fn configure(builder: &mut SslContextBuilder, tls: &QuicTls) -> Result<(), String> {
-    builder.set_verify(SslVerifyMode::PEER);
+///
+/// `insecure` is curl's `-k` / requests' `verify=False`: the chain check is
+/// turned off here, and the hostname check is skipped in `start_session`. The
+/// ClientHello is identical either way.
+fn configure(builder: &mut SslContextBuilder, tls: &QuicTls, insecure: bool) -> Result<(), String> {
+    builder.set_verify(if insecure { SslVerifyMode::NONE } else { SslVerifyMode::PEER });
     // BoringSSL reads the cipher list in the order given only when this is set
     // first, which is what keeps the TLS 1.3 cipher order stable.
     builder.set_preserve_tls13_cipher_list(true);
@@ -1020,14 +1036,15 @@ impl CertificateCompressor for ZstdCert {
 }
 
 /// Extra roots a test asks the handshake to trust, so a self-signed peer needs
-/// no CA. Only compiled under `cfg(test)`.
-#[cfg(test)]
+/// no CA. Compiled for this crate's own tests and for a external test crate
+/// (the C ABI's) that enables `test-support`.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) static TEST_ROOTS: std::sync::LazyLock<std::sync::Mutex<Vec<Vec<u8>>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
 
 fn install_roots(builder: &mut SslContextBuilder, extra: &[&[u8]]) -> Result<(), String> {
     let mut store = X509StoreBuilder::new().map_err(|error| error.to_string())?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     {
         let roots = TEST_ROOTS.lock().unwrap().clone();
         for der in &roots {
@@ -1064,6 +1081,17 @@ impl crypto::ClientConfig for BoringClientConfig {
         }
         let mut ssl = Ssl::new(&self.context).map_err(|_| ConnectError::InvalidServerName("".into()))?;
         ssl.set_hostname(server_name).map_err(|_| ConnectError::InvalidServerName(server_name.into()))?;
+        // The hostname is only checked when the peer is trusted: `set_verify`
+        // turned the chain check off for `insecure`, and BoringSSL's
+        // `X509_VERIFY_PARAM` host check rides on the same verify mode.
+        if !self.insecure {
+            let param = ssl.param_mut();
+            param.set_hostflags(btls::x509::verify::X509CheckFlags::NO_PARTIAL_WILDCARDS);
+            match server_name.parse() {
+                Ok(ip) => param.set_ip(ip).map_err(|_| ConnectError::InvalidServerName(server_name.into()))?,
+                Err(_) => param.set_host(server_name).map_err(|_| ConnectError::InvalidServerName(server_name.into()))?,
+            }
+        }
         apply_connection_settings(&mut ssl, &self.tls).map_err(|_| ConnectError::InvalidServerName(server_name.into()))?;
 
         let transport_params = match params.initial_src_cid {

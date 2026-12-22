@@ -18,9 +18,9 @@ import json
 import os
 import sys
 
-# The 36 exports of ABI v5. A library that reports ABI 3 has the first 22 and
-# ABI 4 the first 27; the calls of a newer ABI are checked only when the
-# library advertises them.
+# Every export, grouped by the ABI that introduced it. A library that reports an
+# older ABI is checked against the groups up to its own version; the calls of a
+# newer ABI are checked only when the library advertises them.
 ABI3_EXPORTS = {
     "rci_version", "rci_targets", "rci_profiles", "rci_profile_info",
     "rci_client_new", "rci_client_new_with_options", "rci_client_free",
@@ -46,7 +46,15 @@ ABI6_EXPORTS = {
     "rci_tls_write", "rci_tls_shutdown", "rci_tls_free", "rci_ftp_get",
     "rci_protocol_run",
 }
-EXPECTED_EXPORTS = ABI3_EXPORTS | ABI4_EXPORTS | ABI5_EXPORTS | ABI6_EXPORTS
+ABI7_EXPORTS = {"rci_request_stream_with_options"}
+ABI8_EXPORTS = {"rci_cookie_header"}
+ABI9_EXPORTS = {"rci_form_boundary"}
+ABI10_EXPORTS = {"rci_request_wait"}
+ABI11_EXPORTS = {"rci_option_keys"}
+EXPECTED_EXPORTS = (
+    ABI3_EXPORTS | ABI4_EXPORTS | ABI5_EXPORTS | ABI6_EXPORTS
+    | ABI7_EXPORTS | ABI8_EXPORTS | ABI9_EXPORTS | ABI10_EXPORTS | ABI11_EXPORTS
+)
 
 # Reference fingerprints for chrome150, from a capture; a wrapper whose profile
 # does not take effect will not reproduce them.
@@ -108,6 +116,9 @@ def load(path):
         "rci_client_activity": ([P], P),
         "rci_client_options": ([P], P),
         "rci_client_cookies": ([P], P),
+        "rci_cookie_header": ([P, ctypes.c_char_p, ctypes.c_char_p], P),
+        "rci_form_boundary": ([ctypes.c_char_p, ctypes.c_char_p], P),
+        "rci_option_keys": ([], P),
         "rci_last_error": ([], ctypes.c_char_p),
         "rci_load_fingerprints": ([ctypes.c_char_p], P),
         "rci_string_free": ([P], None),
@@ -166,12 +177,15 @@ def main():
     if version < 3:
         sys.exit("this library predates the ABI 3 release; fetch a newer release")
 
-    required = (
-        EXPECTED_EXPORTS if version >= 6
-        else ABI3_EXPORTS | ABI4_EXPORTS | ABI5_EXPORTS if version >= 5
-        else ABI3_EXPORTS | ABI4_EXPORTS if version >= 4
-        else ABI3_EXPORTS
+    groups = (
+        (3, ABI3_EXPORTS), (4, ABI4_EXPORTS), (5, ABI5_EXPORTS), (6, ABI6_EXPORTS),
+        (7, ABI7_EXPORTS), (8, ABI8_EXPORTS), (9, ABI9_EXPORTS),
+        (10, ABI10_EXPORTS), (11, ABI11_EXPORTS),
     )
+    required = set()
+    for introduced, exports in groups:
+        if version >= introduced:
+            required |= exports
     lacking = sorted(required & missing)
     # A library that lacks most exports is not worth 15 lines of failures.
     if lacking:
@@ -180,10 +194,11 @@ def main():
         sys.exit(1)
     check("library loads", True)
     check(f"every export of ABI {version} present", True)
-    if version >= 4 and missing:
-        check("ABI 4 exports all present", False, ", ".join(sorted(missing)))
-    if version >= 5 and missing:
-        check("ABI 5 exports all present", False, ", ".join(sorted(missing)))
+    # Any export the library reports beyond what `load()` drives is still a
+    # symbol this script should know; a later ABI adds one and this file only
+    # checks the groups above, so a new function without a group here would be
+    # silently unverified. `EXPECTED_EXPORTS` is the full set, so the missing
+    # list is empty for a complete library and names the gap otherwise.
 
     # Profile queries.
     targets = take(lib, lib.rci_targets())

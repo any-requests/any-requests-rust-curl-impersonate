@@ -150,9 +150,42 @@ def check_local():
     print(f"every published file agent.md links exists ({len(os.listdir(MIRROR))} entries in the mirror)")
 
 
+def check_sync_without_skills_repo():
+    """Documents mirrored into the site must equal their repository source.
+
+    The CI job runs without the sibling skills checkout, so `check_mirror`
+    skips. The document copies (`DOCS` in sync_agent_mirror) and the plugin
+    archive have no such excuse: they are generated from this repository alone,
+    and a stale one is exactly what the site shows a downloader. This compares
+    them here, so the check runs in CI as well as locally.
+    """
+    import filecmp
+    published = os.path.join(ROOT, "website", "public")
+    sync = os.path.join(ROOT, "scripts", "sync_agent_mirror.py")
+    namespace = {"__file__": sync, "__name__": "sync_agent_mirror"}
+    with open(sync, encoding="utf-8") as handle:
+        exec(compile(handle.read(), sync, "exec"), namespace)
+    stale = []
+    for source, target in namespace["doc_pairs"]():
+        if not os.path.exists(target):
+            stale.append(f"missing: {os.path.relpath(target, ROOT)}")
+        elif not filecmp.cmp(source, target, shallow=False):
+            stale.append(f"differs: {os.path.relpath(target, ROOT)}")
+    if stale:
+        for line in stale:
+            print(line)
+        print("the published documents are out of step with their source; run "
+              "scripts/sync_agent_mirror.py --from <skills-repo>")
+        sys.exit(1)
+    print(f"{len(list(namespace['doc_pairs']()))} published documents match their source")
+
+
 def check_mirror():
+    # The document copies and the archive come from this repository alone, so
+    # they are checked whether or not the sibling skills checkout exists.
+    check_sync_without_skills_repo()
     if not os.path.isdir(os.path.join(SKILLS_REPO, "skills")):
-        print("no sibling skills checkout; skipping the source comparison")
+        print("no sibling skills checkout; skipping the skills-source comparison")
         return
     result = subprocess.run(
         [sys.executable, "-I", os.path.join(ROOT, "scripts", "sync_agent_mirror.py"),

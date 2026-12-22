@@ -39,6 +39,8 @@ PUBLIC = os.path.join(ROOT, "website", "public", "docs", "native-api.md")
 # shapes file lists but this table does not is printed as `-` and reported by
 # the script, so the table cannot silently fall behind a new key.
 KEY_MEANING = {
+    "handle": '`rci_option_keys` only: the option keys `rci_client_new_with_options` reads.',
+    "request": '`rci_option_keys` only: the option keys the options-carrying request entries read.',
     "status": "HTTP status code (number). HTTP/3 reads it from the `:status` pseudo-header.",
     "version": '`"HTTP/0.9"`, `"HTTP/1.0"`, `"HTTP/1.1"`, `"HTTP/2.0"` or `"HTTP/3.0"`; `"unknown"` otherwise.',
     "url": "final URL after redirects.",
@@ -60,6 +62,7 @@ KEY_MEANING = {
     "removed": "how many cookies `rci_client_delete_cookies` took out of the jar.",
     "redirects": 'one `status\\turl` line per followed redirect.',
     "aborted": "true only when a chunk callback returned non-zero.",
+    "trailers": "response trailer fields (an HTTP/2- or HTTP/3-HEADERS block after the body) as `[name, value]` rows; `[]` when the peer sent none.",
     "kind": '"text", "binary", "ping", "pong" or "close".',
     "ok": "true when `200 <= status < 400` (curl_cffi's `Response.ok`), on every response.",
     "reason": 'the canonical reason phrase for `status` (`"OK"`, `"Not Found"`, ...); `""` for a code this table does not know.',

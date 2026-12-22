@@ -30,5 +30,5 @@ pub(crate) fn resolve_initial_packet_number(preset: Option<i64>) -> Result<Optio
     Ok(Some(params::initial_packet_number(value, &mut rng)))
 }
 
-#[cfg(test)]
-pub(crate) mod testserver;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testserver;

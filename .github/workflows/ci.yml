@@ -41,6 +41,15 @@ jobs:
         run: rustfmt --edition 2021 --check $(git ls-files 'src/*.rs' 'src/**/*.rs' 'bindings/ffi/src/*.rs' 'bindings/ffi/tests/*.rs' 'tests/*.rs' 'examples/*.rs')
       - name: Layout rules
         run: python3 -I scripts/check_structure.py
+      # The published site is generated from the doc comments, so a broken
+      # intra-doc link is a dead link on the site. This was documented as a
+      # gate in docs/architecture.md but never run by CI; it had been failing
+      # on `main` (a duplicated outer `///` on a `pub mod` line moved every
+      # link in that module's own docs into the crate root's scope).
+      - name: Doc comments resolve
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --workspace
       # The C ABI is append-only: once a function ships it keeps its signature
       # and its JSON shape. This fails when a shipped signature moves or a new
       # function arrives without being frozen in abi-lock.json and carrying its
@@ -86,41 +95,14 @@ jobs:
         run: python3 -I tools/audit_provenance.py
 
       # The agent entry point is a published URL other agents read, so what it
-      # links must exist in the build: the skill mirror, the plugin archive, and
-      # the two manifests that have to agree. `--live` is left to the release
-      # checklist; here the files are checked without network access.
+      # links must exist in the build: the skill mirror, the plugin archive, the
+      # documents published next to it (which must equal their source, not just
+      # exist), and the two manifests that have to agree. The script is the one
+      # definition of that check; the inline block this replaced drifted from it
+      # and missed the document comparison. `--live` is left to the release
+      # checklist, where the published site is reachable.
       - name: Agent entry point is complete
-        run: |
-          python3 -I - <<'PY'
-          import glob, json, os, zipfile
-          mirror = "website/public/skills/rust-curl-impersonate-native"
-          assert os.path.isfile(f"{mirror}/SKILL.md"), "SKILL.md"
-          assert os.path.isfile(f"{mirror}/.claude-plugin/plugin.json"), "plugin.json"
-          for needed in ("references/api.md", "scripts/fetch_library.py",
-                         "assets/python/rci_bindings.py", "assets/java/pom.xml"):
-              assert os.path.isfile(os.path.join(mirror, needed)), needed
-          # The entry point links repository documents by their published copy,
-          # so an agent never needs raw.githubusercontent.com.
-          for doc in ("README.md", "rci.h", "docs/embedding.md",
-                      "docs/wrapper-guide.md", "docs/provider-protocol.md",
-                      "docs/architecture.md", "docs/testing.md",
-                      "docs/abi-timeline.md", "docs/native-api.md",
-                      "README.zh-CN.md", "bindings/README.md"):
-              assert os.path.isfile(os.path.join("website/public", doc)), doc
-          manifest = json.load(open("website/public/.claude-plugin/marketplace.json"))
-          entry = manifest["plugins"][0]
-          assert entry["source"]["source"] == "archive", entry["source"]
-          assert entry["source"]["url"].startswith("https://"), entry["source"]
-          archive = "website/public/rust-curl-impersonate-native.zip"
-          names = zipfile.ZipFile(archive).namelist()
-          for needed in (".claude-plugin/plugin.json", "SKILL.md"):
-              assert needed in names, f"archive lacks {needed}"
-          agent = open("website/public/agent.md").read()
-          for url in ("agent.openapi.yaml", ".claude-plugin/marketplace.json",
-                      "rust-curl-impersonate-native.zip"):
-              assert url in agent, f"agent.md does not link {url}"
-          print(f"{len(names)} files in the plugin archive, manifests agree")
-          PY
+        run: python3 -I scripts/check_agent_entry.py
 
       - name: Check the library is not empty
         run: |
@@ -156,6 +138,46 @@ jobs:
           shared-key: ci-coverage
       - name: Coverage gate
         run: bash scripts/coverage.sh
+
+  # Every job above builds on Linux, so a `#[cfg]` that only compiles on Unix
+  # reaches a downloader as a failed Windows release. The v0.5.0 release failed
+  # all three Windows jobs because of exactly that, and the option's error arms
+  # had never been compiled anywhere else. This check builds every target for
+  # Windows, so a platform-specific call site fails here rather than at a tag.
+  windows:
+    name: builds for Windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-windows-check
+      - name: Windows target std
+        run: rustup target add x86_64-pc-windows-gnu
+      - name: Every target compiles for Windows
+        run: cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
+      # A warning that only appears on another platform is a portability bug
+      # nobody sees. Clippy for that target makes it fail the same way the
+      # host's `-D warnings` does.
+      - name: No warnings on the Windows target
+        run: cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+
+  # `Cargo.toml` promises `rust-version = "1.88"`, but nothing ever built the
+  # crate on that toolchain. This compiles the library and the FFI crate on
+  # exactly 1.88, so a language feature that needs a newer compiler fails here
+  # rather than when a consumer on 1.88 tries to build it.
+  msrv:
+    name: builds on the minimum supported Rust (1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-msrv
+      - name: The workspace builds on 1.88
+        run: cargo check --workspace --all-targets
 
   consumer:
     name: downstream consumer without patches

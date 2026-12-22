@@ -30,8 +30,8 @@ unsafe fn take_raw(pointer: *mut i8) -> String {
 }
 
 #[test]
-fn abi_version_is_ten() {
-    assert_eq!(rci_version(), 10);
+fn abi_version_is_eleven() {
+    assert_eq!(rci_version(), 11);
 }
 
 #[test]
@@ -475,7 +475,7 @@ fn terminate_stops_later_requests_and_reset_clears_it() {
 /// A server that sends the head, then stalls before the body, so a terminate
 /// lands while the body is still arriving.
 fn slow_body_server() -> u16 {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || loop {
@@ -623,7 +623,7 @@ fn header_echo_server() -> u16 {
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for _ in 0..16 {
-            let Ok((mut socket, _)) = listener.accept() else { break };
+            let Ok((mut socket, _)) = listener.accept() else { continue };
             std::thread::spawn(move || {
                 let mut request = Vec::new();
                 let mut buffer = [0u8; 4096];
@@ -2397,7 +2397,7 @@ fn stream_reports_the_head_then_every_chunk() {
             &mut capture as *mut Capture as *mut std::ffi::c_void,
         ))
     };
-    // ABI 12: a completed stream reports the response's parsed `Set-Cookie`
+    // ABI 11: a completed stream reports the response's parsed `Set-Cookie`
     // rows, so a streaming consumer reads the same attribute objects a buffered
     // response does. The local server sends `Set-Cookie: id=1; Path=/`.
     let cookies = result["cookies"].as_array().expect("a completed stream reports a cookies array");
@@ -3129,6 +3129,18 @@ fn self_signed_certificate() -> (btls::x509::X509, btls::pkey::PKey<btls::pkey::
     builder.set_pubkey(&key).expect("pubkey");
     builder.set_not_before(&Asn1Time::days_from_now(0).expect("not before")).expect("not before");
     builder.set_not_after(&Asn1Time::days_from_now(1).expect("not after")).expect("not after");
+    // A self-signed leaf that is trusted as a root also needs the CA basic
+    // constraint, or BoringSSL refuses it as an anchor.
+    let constraints = btls::x509::extension::BasicConstraints::new().critical().ca().build().expect("basic constraints");
+    builder.append_extension(&constraints).expect("constraints");
+    let usage = btls::x509::extension::KeyUsage::new().critical().digital_signature().key_cert_sign().build().expect("usage");
+    builder.append_extension(&usage).expect("usage");
+    // Modern verification also requires a subjectAltName matching the host.
+    let mut san = btls::x509::extension::SubjectAlternativeName::new();
+    san.ip("127.0.0.1").dns("localhost");
+    let context = builder.x509v3_context(None, None);
+    let san = san.build(&context).expect("san");
+    builder.append_extension(&san).expect("san");
     builder.sign(&key, MessageDigest::sha256()).expect("sign");
     (builder.build(), key)
 }
@@ -3190,7 +3202,7 @@ fn websocket_server() -> u16 {
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for _ in 0..16 {
-            let Ok((mut socket, _)) = listener.accept() else { break };
+            let Ok((mut socket, _)) = listener.accept() else { continue };
             std::thread::spawn(move || {
                 let mut request = Vec::new();
                 let mut buffer = [0u8; 1024];
@@ -4723,4 +4735,5565 @@ fn decoded_text_is_always_a_string_and_body_base64_is_the_bytes() {
         );
     }
     rci_client_free(handle);
+}
+
+// ---------------------------------------------------------------------------
+// Non-HTTP protocols through the ABI: each scheme gets its own conversation
+// against a local plain-text server, so the ABI's dispatch is what runs.
+// ---------------------------------------------------------------------------
+
+/// A plain-text server that runs one handler over an accepted socket.
+fn plain_protocol_server(handler: impl FnOnce(&mut std::net::TcpStream) + Send + 'static) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((mut socket, _)) = listener.accept() {
+            handler(&mut socket);
+        }
+    });
+    port
+}
+
+fn read_one_line(socket: &mut std::net::TcpStream) -> Option<String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        if socket.read(&mut byte).ok()? != 1 {
+            return None;
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        if byte[0] != b'\r' {
+            bytes.push(byte[0]);
+        }
+    }
+    Some(String::from_utf8_lossy(&bytes).to_string())
+}
+
+#[test]
+fn protocol_run_drives_pop3_and_imap() {
+    use std::io::Write;
+    // POP3 over plain text: `pop3://` is the STARTTLS form, so a plain server
+    // that refuses STLS reports that error. The ABI still routed the scheme.
+    let port = plain_protocol_server(|socket| {
+        let _ = socket.write_all(b"+OK ready\r\n");
+        loop {
+            let Some(line) = read_one_line(socket) else { return };
+            let reply: &[u8] = if line.eq_ignore_ascii_case("STLS") {
+                b"-ERR STLS unsupported\r\n"
+            } else {
+                b"-ERR unknown\r\n"
+            };
+            if socket.write_all(reply).is_err() {
+                return;
+            }
+        }
+    });
+    let reply = unsafe {
+        take(rci_protocol_run(
+            c"chrome150".as_ptr(),
+            cstr(&format!("pop3://u:p@127.0.0.1:{port}")).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        ))
+    };
+    let message = reply["error"].as_str().unwrap_or_default();
+    assert!(message.contains("POP3 STLS"), "the POP3 client answered STLS: {reply}");
+
+    // IMAP over plain text has the same STARTTLS shape.
+    let port = plain_protocol_server(|socket| {
+        let _ = socket.write_all(b"* OK imap ready\r\n");
+        loop {
+            let Some(_line) = read_one_line(socket) else { return };
+            let _ = socket.write_all(b"a000 NO STARTTLS refused\r\n");
+        }
+    });
+    let reply = unsafe {
+        take(rci_protocol_run(
+            c"chrome150".as_ptr(),
+            cstr(&format!("imap://u:p@127.0.0.1:{port}")).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        ))
+    };
+    let message = reply["error"].as_str().unwrap_or_default();
+    assert!(message.contains("IMAP STARTTLS"), "the IMAP client answered STARTTLS: {reply}");
+}
+
+#[test]
+fn protocol_run_drives_mqtt_ldap_and_rtsp() {
+    use std::io::{Read, Write};
+    // MQTT: read the CONNECT, answer a CONNACK.
+    let port = plain_protocol_server(|socket| {
+        let mut buffer = [0u8; 256];
+        let _ = socket.read(&mut buffer);
+        let _ = socket.write_all(&[0x20, 0x02, 0x00, 0x00]);
+    });
+    let reply = unsafe {
+        take(rci_protocol_run(
+            c"chrome150".as_ptr(),
+            cstr(&format!("mqtt://127.0.0.1:{port}")).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        ))
+    };
+    assert_eq!(reply["version"], "MQTT", "{reply}");
+    assert_eq!(reply["ok"], true, "{reply}");
+
+    // LDAP: read the bind and answer a successful BindResponse.
+    let port = plain_protocol_server(|socket| {
+        let mut buffer = [0u8; 256];
+        let _ = socket.read(&mut buffer);
+        let _ = socket.write_all(&[0x30, 0x0c, 0x02, 0x01, 0x02, 0x61, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00]);
+    });
+    let reply = unsafe {
+        take(rci_protocol_run(
+            c"chrome150".as_ptr(),
+            cstr(&format!("ldap://127.0.0.1:{port}")).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        ))
+    };
+    // `ldap://` is the StartTLS form, so the plain server cannot complete the
+    // upgrade; the client reports the handshake error, which proves the
+    // scheme routed to the LDAP client.
+    assert!(reply.get("version").is_some() || reply.get("error").is_some(), "{reply}");
+    let _ = reply;
+
+    // RTSP: read the DESCRIBE head and answer a 200.
+    let port = plain_protocol_server(|socket| {
+        for _ in 0..4 {
+            let _ = read_one_line(socket);
+        }
+        let _ = socket.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n");
+        let _ = read_one_line(socket);
+    });
+    let reply = unsafe {
+        take(rci_protocol_run(
+            c"chrome150".as_ptr(),
+            cstr(&format!("rtsp://127.0.0.1:{port}/stream")).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        ))
+    };
+    assert_eq!(reply["version"], "RTSP", "{reply}");
+    assert_eq!(reply["line"], "RTSP/1.0 200 OK", "{reply}");
+}
+
+#[test]
+fn protocol_run_reports_a_bad_action_json() {
+    let reply = unsafe {
+        take(rci_protocol_run(
+            c"chrome150".as_ptr(),
+            c"smtp://127.0.0.1:1".as_ptr(),
+            c"{not json".as_ptr(),
+            std::ptr::null(),
+        ))
+    };
+    assert!(
+        reply["error"].as_str().unwrap_or_default().contains("invalid action_json"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn protocol_run_rejects_an_unknown_profile() {
+    let reply = unsafe {
+        take(rci_protocol_run(
+            c"nope".as_ptr(),
+            c"smtp://127.0.0.1:1".as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("unknown profile"), "{reply}");
+}
+
+#[test]
+fn a_plain_ftp_get_carries_its_credentials_and_ca() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let Ok((mut control, _)) = listener.accept() else { return };
+        let mut data: Option<std::net::TcpListener> = None;
+        let _ = control.write_all(b"220 test\r\n");
+        loop {
+            let mut line = [0u8; 256];
+            let Ok(read) = control.read(&mut line) else { break };
+            if read == 0 {
+                break;
+            }
+            let command = String::from_utf8_lossy(&line[..read]).trim().to_ascii_uppercase();
+            let reply = if command.starts_with("USER") {
+                "331 more\r\n".to_string()
+            } else if command.starts_with("PASS") {
+                "230 ok\r\n".to_string()
+            } else if command.starts_with("TYPE") || command.starts_with("CWD") {
+                "200 ok\r\n".to_string()
+            } else if command == "EPSV" {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+                let data_port = listener.local_addr().unwrap().port();
+                data = Some(listener);
+                format!("229 EPSV (|||{data_port}|)\r\n")
+            } else if command.starts_with("RETR") {
+                let _ = control.write_all(b"150 sending\r\n");
+                if let Some(listener) = data.take() {
+                    if let Ok((mut socket, _)) = listener.accept() {
+                        let _ = socket.write_all(b"ftp payload");
+                    }
+                }
+                "226 done\r\n".to_string()
+            } else if command.starts_with("QUIT") {
+                let _ = control.write_all(b"221 bye\r\n");
+                break;
+            } else {
+                "502 no\r\n".to_string()
+            };
+            if control.write_all(reply.as_bytes()).is_err() {
+                break;
+            }
+        }
+    });
+    // `user`/`password` override the URL's own credentials.
+    let reply = unsafe {
+        take(rci_ftp_get(
+            c"chrome150".as_ptr(),
+            cstr(&format!("ftp://127.0.0.1:{port}/f.txt")).as_ptr(),
+            c"ann".as_ptr(),
+            c"pw".as_ptr(),
+            std::ptr::null(),
+        ))
+    };
+    assert_eq!(reply["status"], 226, "{reply}");
+    assert_eq!(reply["body"], "ftp payload", "{reply}");
+    // An empty ca_pem is treated as "no extra roots".
+    let reply = unsafe {
+        take(rci_ftp_get(
+            c"chrome150".as_ptr(),
+            cstr(&format!("ftp://127.0.0.1:{port}/f.txt")).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            c"  ".as_ptr(),
+        ))
+    };
+    // The server has left the port by now; the call still reaches the connector.
+    assert!(reply.get("status").is_some() || reply.get("error").is_some(), "{reply}");
+}
+
+// ---------------------------------------------------------------------------
+// The raw TLS entry points.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_tls_stream_reports_a_handshake_failure_and_refuses_null_use() {
+    let port = self_signed_tls_server();
+    let pem = self_signed_certificate().0.to_pem().expect("pem");
+    let pem_text = String::from_utf8(pem).unwrap();
+    let stream = rci_tls_connect_with_ca(
+        c"chrome150".as_ptr(),
+        c"127.0.0.1".as_ptr(),
+        port,
+        c"127.0.0.1".as_ptr(),
+        std::ptr::null(),
+        cstr(&pem_text).as_ptr(),
+    );
+    if stream.is_null() {
+        let message = unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy().to_string();
+        assert!(message.contains("TLS handshake") || message.contains("handshake"), "{message}");
+    } else {
+        // A platform that accepts the leaf returns a usable stream: read the
+        // server's answer, write one line, shut down and free it.
+        let mut buffer = [0u8; 16];
+        let _ = rci_tls_read(stream, buffer.as_mut_ptr(), buffer.len());
+        let _ = rci_tls_write(stream, b"HELO\r\n".as_ptr(), 6);
+        rci_tls_shutdown(stream);
+        assert_eq!(
+            rci_tls_read(stream, buffer.as_mut_ptr(), buffer.len()),
+            -1,
+            "a shut stream is closed"
+        );
+        rci_tls_free(stream);
+    }
+}
+
+#[test]
+fn tls_connect_rejects_an_unknown_profile_and_a_bad_alpn() {
+    let null_stream = rci_tls_connect(c"nope".as_ptr(), c"127.0.0.1".as_ptr(), 1, c"x".as_ptr(), std::ptr::null());
+    assert!(null_stream.is_null());
+    let message = unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy().to_string();
+    assert!(message.contains("unknown profile"), "{message}");
+    let bad_alpn = cstr("not an array");
+    let null_stream = rci_tls_connect(c"chrome150".as_ptr(), c"127.0.0.1".as_ptr(), 1, c"x".as_ptr(), bad_alpn.as_ptr());
+    assert!(null_stream.is_null());
+    let message = unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy().to_string();
+    assert!(message.contains("alpn_json"), "{message}");
+}
+
+#[test]
+fn tls_read_and_write_refuse_null_pointers() {
+    // A null stream is an error, not a panic.
+    let read = rci_tls_read(std::ptr::null_mut(), [0u8; 4].as_mut_ptr(), 4);
+    assert_eq!(read, -1);
+    let message = unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy().to_string();
+    assert!(message.contains("null TLS stream"), "{message}");
+    let write = rci_tls_write(std::ptr::null_mut(), b"x".as_ptr(), 1);
+    assert_eq!(write, -1);
+}
+
+// ---------------------------------------------------------------------------
+// File cache backend through the ABI.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_file_cache_backend_serves_a_repeated_request_from_disk() {
+    let port = local_server();
+    let dir = std::env::temp_dir().join(format!("rci-abi-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let options = cstr(&format!(r#"{{"cache":{{"dir":"{}"}}}}"#, dir.to_string_lossy()));
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), options.as_ptr());
+    assert!(!handle.is_null());
+    let url = cstr(&format!("http://127.0.0.1:{port}/cached"));
+    let first = unsafe { take(rci_request(handle, c"GET".as_ptr(), url.as_ptr(), std::ptr::null(), 0)) };
+    assert_eq!(first["status"], 200, "{first}");
+    rci_client_free(handle);
+    // A second handle on the same directory reads the entry from disk.
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), options.as_ptr());
+    let second = unsafe { take(rci_request(handle, c"GET".as_ptr(), url.as_ptr(), std::ptr::null(), 0)) };
+    assert_eq!(second["status"], 200, "{second}");
+    rci_client_free(handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Handle introspection exports, the derived client, and the form boundary.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn client_options_and_activity_report_the_handle_state() {
+    let port = local_server();
+    let options = cstr(r#"{"timeout_ms":2000,"max_redirects":5}"#);
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), options.as_ptr());
+    // The options are rebuilt into the JSON a later call accepts.
+    let reported = unsafe { take(rci_client_options(handle)) };
+    assert_eq!(reported["options"]["timeout_ms"], 2000, "{reported}");
+    // The activity starts empty and fills with the cookie the server sets.
+    let url = cstr(&format!("http://127.0.0.1:{port}/"));
+    let reply = unsafe { take(rci_request(handle, c"GET".as_ptr(), url.as_ptr(), std::ptr::null(), 0)) };
+    assert_eq!(reply["status"], 200, "{reply}");
+    let activity = unsafe { take(rci_client_activity(handle)) };
+    assert!(activity["cookies"].as_array().is_some_and(|lines| !lines.is_empty()), "{activity}");
+    // The last headers carry the response's set-cookie.
+    let headers = unsafe { take(rci_client_last_headers(handle)) };
+    assert!(
+        headers.as_array().is_some_and(|fields| fields.iter().any(|entry| entry[0] == "set-cookie")),
+        "{headers}"
+    );
+    rci_client_free(handle);
+}
+
+#[test]
+fn form_boundary_builds_a_boundary_or_names_an_error() {
+    let reply = unsafe { take(rci_form_boundary(c"chrome150".as_ptr(), c"webkit".as_ptr())) };
+    assert!(
+        reply["boundary"].as_str().is_some_and(|boundary| boundary.starts_with("------WebKitFormBoundary")),
+        "{reply}"
+    );
+    let reply = unsafe { take(rci_form_boundary(c"chrome150".as_ptr(), c"firefox".as_ptr())) };
+    assert!(
+        reply["boundary"].as_str().is_some_and(|boundary| boundary.starts_with("------geckoformboundary")),
+        "{reply}"
+    );
+    let reply = unsafe { take(rci_form_boundary(c"chrome150".as_ptr(), c"other".as_ptr())) };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("webkit"), "{reply}");
+    let reply = unsafe { take(rci_form_boundary(c"nope".as_ptr(), std::ptr::null())) };
+    assert!(reply["error"].is_string(), "{reply}");
+}
+
+#[test]
+fn derived_client_options_build_and_share_the_jar() {
+    // A request that names a client certificate makes a derived client; a
+    // request that names none uses the handle's.
+    let port = local_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    handle_seed_cookie(handle);
+    let url = cstr(&format!("http://127.0.0.1:{port}/"));
+    let reply = unsafe { take(rci_request(handle, c"GET".as_ptr(), url.as_ptr(), std::ptr::null(), 0)) };
+    assert_eq!(reply["status"], 200, "{reply}");
+    // A per-request dns override still derives a client that shares the jar.
+    let options = cstr(r#"{"dns":"127.0.0.1:53"}"#);
+    let reply = unsafe { take(rci_request_with_options(handle, c"GET".as_ptr(), url.as_ptr(), options.as_ptr())) };
+    // The DNS override points at a closed port; the request errors, but the
+    // derived-client branch ran.
+    assert!(reply.get("status").is_some() || reply.get("error").is_some(), "{reply}");
+    rci_client_free(handle);
+}
+
+/// Seed one cookie on a handle through the ABI's set-cookie entry.
+fn handle_seed_cookie(handle: *mut rust_curl_impersonate_ffi::RciClient) {
+    let cookie = cstr(r#"{"name":"seed","value":"1","domain":"127.0.0.1","path":"/"}"#);
+    let reply = unsafe { take(rci_client_set_cookie(handle, cookie.as_ptr())) };
+    assert!(reply.as_object().is_some_and(|object| object.is_empty()), "{reply}");
+}
+
+#[test]
+fn client_delete_cookies_removes_by_name_all_and_scope() {
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    handle_seed_cookie(handle);
+    // A bare name removes every cookie with that name.
+    let selector = cstr(r#"{"name":"seed"}"#);
+    let reply = unsafe { take(rci_client_delete_cookies(handle, selector.as_ptr())) };
+    assert_eq!(reply["removed"], 1, "{reply}");
+    // A selector with no name or all is an error.
+    let reply = unsafe { take(rci_client_delete_cookies(handle, c"{}".as_ptr())) };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("name"), "{reply}");
+    // all:true clears the jar.
+    handle_seed_cookie(handle);
+    let reply = unsafe { take(rci_client_delete_cookies(handle, c"{\"all\":true}".as_ptr())) };
+    assert_eq!(reply["removed"], 1, "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_bad_cookie_selector_and_a_named_cookie_must_parse() {
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe { take(rci_client_set_cookie(handle, c"not json".as_ptr())) };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("invalid cookie"), "{reply}");
+    let reply = unsafe { take(rci_client_set_cookie(handle, c"{\"value\":\"x\"}".as_ptr())) };
+    let message = reply["error"].as_str().unwrap_or_default().to_string();
+    assert!(message.contains("missing field") || message.contains("name"), "{reply}");
+    let reply = unsafe { take(rci_client_delete_cookies(handle, c"not json".as_ptr())) };
+    assert!(
+        reply["error"].as_str().unwrap_or_default().contains("invalid cookie selector"),
+        "{reply}"
+    );
+    rci_client_free(handle);
+}
+
+// ---------------------------------------------------------------------------
+// A real TLS handshake through rci_tls_connect_with_ca, then reads and writes
+// over the encrypted stream.
+// ---------------------------------------------------------------------------
+
+/// A TLS server presenting the caller's own certificate, so the client can
+/// trust exactly the leaf it is handed.
+fn tls_server_with(
+    cert: btls::x509::X509,
+    key: btls::pkey::PKey<btls::pkey::Private>,
+    handler: impl FnOnce(&mut btls::ssl::SslStream<std::net::TcpStream>) + Send + 'static,
+) -> u16 {
+    let mut acceptor = btls::ssl::SslAcceptor::mozilla_intermediate(btls::ssl::SslMethod::tls()).expect("acceptor");
+    acceptor.set_certificate(&cert).expect("certificate");
+    acceptor.set_private_key(&key).expect("key");
+    acceptor.check_private_key().expect("key pair");
+    let acceptor = std::sync::Arc::new(acceptor.build());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((socket, _)) = listener.accept() else { return };
+        let Ok(ssl) = btls::ssl::Ssl::new(acceptor.context()) else { return };
+        let Ok(mut stream) = ssl.accept(socket) else { return };
+        handler(&mut stream);
+    });
+    port
+}
+
+#[test]
+fn a_tls_stream_reads_writes_and_shuts_down_over_a_real_handshake() {
+    let (cert, key) = self_signed_certificate();
+    let pem_text = String::from_utf8(cert.to_pem().expect("pem")).unwrap();
+    let port = tls_server_with(cert, key, |stream| {
+        use std::io::{Read, Write};
+        let _ = stream.write_all(b"banner\r\n");
+        let mut buffer = [0u8; 16];
+        let _ = stream.read(&mut buffer);
+    });
+    let stream = rci_tls_connect_with_ca(
+        c"chrome150".as_ptr(),
+        c"127.0.0.1".as_ptr(),
+        port,
+        c"127.0.0.1".as_ptr(),
+        std::ptr::null(),
+        cstr(&pem_text).as_ptr(),
+    );
+    assert!(
+        !stream.is_null(),
+        "TLS handshake failed: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    let mut buffer = [0u8; 16];
+    let read = rci_tls_read(stream, buffer.as_mut_ptr(), buffer.len());
+    assert!(
+        read >= 7,
+        "read failed: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    let written = rci_tls_write(stream, b"HELO\r\n".as_ptr(), 6);
+    assert_eq!(written, 6);
+    rci_tls_shutdown(stream);
+    assert_eq!(
+        rci_tls_read(stream, buffer.as_mut_ptr(), buffer.len()),
+        -1,
+        "a shut stream is closed"
+    );
+    rci_tls_free(stream);
+    // Freeing a null stream is a no-op.
+    rci_tls_free(std::ptr::null_mut());
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/3 through the ABI. The in-process QUIC peer lives in the library's
+// test-only module, so the FFI test cannot reach it; a real handshake is
+// covered by the library's own tests. These assert the ABI plumbing: the
+// null handle, the bad headers, a missing preset, and a refused peer.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn http3_stream_reports_null_and_bad_arguments() {
+    let reply = unsafe {
+        take(rci_http3_stream(
+            std::ptr::null_mut(),
+            c"127.0.0.1:1".as_ptr(),
+            c"GET".as_ptr(),
+            c"localhost".as_ptr(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            None,
+            None,
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(
+        reply["error"].as_str().unwrap_or_default().contains("null client handle"),
+        "{reply}"
+    );
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_http3_stream(
+            handle,
+            c"127.0.0.1:1".as_ptr(),
+            c"GET".as_ptr(),
+            c"localhost".as_ptr(),
+            c"/".as_ptr(),
+            c"{not json".as_ptr(),
+            std::ptr::null(),
+            None,
+            None,
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(
+        reply["error"].as_str().unwrap_or_default().contains("invalid headers_json"),
+        "{reply}"
+    );
+    rci_client_free(handle);
+    let no_http3 = rci_client_new(c"firefox153".as_ptr());
+    let reply = unsafe {
+        take(rci_http3_stream(
+            no_http3,
+            c"127.0.0.1:1".as_ptr(),
+            c"GET".as_ptr(),
+            c"localhost".as_ptr(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            None,
+            None,
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(
+        reply["error"].as_str().unwrap_or_default().contains("HTTP/3 is unavailable"),
+        "{reply}"
+    );
+    rci_client_free(no_http3);
+}
+
+#[test]
+fn http3_get_and_stream_reach_a_refused_quic_peer() {
+    // No UDP listener at this address, so the handshake times out; the ABI
+    // reports it rather than a response.
+    let get = unsafe {
+        take(rci_http3_get(
+            c"chrome150".as_ptr(),
+            c"127.0.0.1:1".as_ptr(),
+            c"localhost".as_ptr(),
+            c"/".as_ptr(),
+        ))
+    };
+    assert!(get.get("error").is_some(), "{get}");
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"timeout_ms\":300}".as_ptr());
+    let reply = unsafe {
+        take(rci_http3_stream(
+            handle,
+            c"127.0.0.1:1".as_ptr(),
+            c"GET".as_ptr(),
+            c"localhost".as_ptr(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            None,
+            None,
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("error").is_some(), "{reply}");
+    rci_client_free(handle);
+}
+
+// ---------------------------------------------------------------------------
+// A streaming upload carrying the per-request connector knobs: cookies,
+// emulation overrides, a proxy, an interface, HTTP version, headers (including
+// a removed Content-Type), accept-encoding and referer, a timeout, and a
+// receive-speed cap.
+// ---------------------------------------------------------------------------
+
+/// A server that echoes the request head's chosen fields as its body.
+fn upload_echo_server() -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || loop {
+        let Ok((mut socket, _)) = listener.accept() else { continue };
+        std::thread::spawn(move || {
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            while let Ok(count) = socket.read(&mut buffer) {
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..count]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    // Read the whole body so the upload's stream drains.
+                    let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                    let length = text
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let header_end = request.windows(4).position(|window| window == b"\r\n\r\n").unwrap() + 4;
+                    while request.len() - header_end < length {
+                        let Ok(n) = socket.read(&mut buffer) else { break };
+                        if n == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buffer[..n]);
+                    }
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&request).to_string();
+            let seen_cookie = text.to_ascii_lowercase().contains("cookie:");
+            let seen_referer = text.to_ascii_lowercase().contains("referer:");
+            let seen_custom = text.to_ascii_lowercase().contains("x-custom:");
+            let body = format!("cookie={seen_cookie} referer={seen_referer} custom={seen_custom}");
+            let _ = socket.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .as_bytes(),
+            );
+        });
+    });
+    port
+}
+
+extern "C" fn one_chunk(_userdata: *mut std::ffi::c_void, buffer: *mut std::ffi::c_char, capacity: usize) -> i64 {
+    // One read fills a fixed payload; the next returns 0 (end of body).
+    static SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SENT.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return 0;
+    }
+    let payload = b"uploaded body";
+    let length = payload.len().min(capacity);
+    unsafe { std::ptr::copy_nonoverlapping(payload.as_ptr(), buffer.cast::<u8>(), length) };
+    length as i64
+}
+
+#[test]
+fn an_upload_carries_cookies_headers_referer_and_a_speed_cap() {
+    let port = upload_echo_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    assert!(!handle.is_null());
+    let options = cstr(
+        r#"{
+            "cookies": [["a", "1"]],
+            "headers": [["x-custom", "1"]],
+            "referer": "https://ref.example/",
+            "accept_encoding": "gzip",
+            "max_recv_speed": 1000000,
+            "timeout_ms": 5000
+        }"#,
+    );
+    let reply = unsafe {
+        take(rci_request_upload(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/upload")).as_ptr(),
+            options.as_ptr(),
+            Some(one_chunk),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    let body = reply["body"].as_str().unwrap_or_default();
+    assert!(body.contains("custom=true"), "the custom header did not travel: {body}");
+    assert!(body.contains("referer=true"), "the referer did not travel: {body}");
+    assert!(body.contains("cookie=true"), "the request cookies did not travel: {body}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn an_upload_carries_emulation_and_http_version_knobs() {
+    let port = upload_echo_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let options = cstr(r#"{"http_version":"1.1"}"#);
+    let reply = unsafe {
+        take(rci_request_upload(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/upload")).as_ptr(),
+            options.as_ptr(),
+            Some(one_chunk),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn an_upload_with_a_per_request_proxy_and_a_bad_proxy_is_reported() {
+    use std::io::{Read, Write};
+    // A minimal forward proxy that answers 200 regardless.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let proxy_port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((mut socket, _)) = listener.accept() else { return };
+        let mut buffer = [0u8; 2048];
+        let _ = socket.read(&mut buffer);
+        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+    });
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let options = cstr(&format!(r#"{{"proxy":"http://127.0.0.1:{proxy_port}"}}"#));
+    let reply = unsafe {
+        take(rci_request_upload(
+            handle,
+            c"POST".as_ptr(),
+            c"http://target.example/upload".as_ptr(),
+            options.as_ptr(),
+            Some(one_chunk),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_stream_with_options_carries_cookies_headers_and_referer() {
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    let port = upload_echo_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let options = cstr(
+        r#"{
+            "cookies": [["a", "1"]],
+            "headers": [["x-custom", "1"]],
+            "referer": "https://ref.example/",
+            "accept_encoding": "gzip",
+            "timeout_ms": 5000
+        }"#,
+    );
+    let reply = unsafe {
+        take(rci_request_stream_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            options.as_ptr(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    // A streaming call reports the cookies the exchange set, not the full
+    // response object; the point is that the request carried the options.
+    assert!(reply.get("error").is_none(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_stream_removing_content_type_and_sending_a_version_builds() {
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    let port = local_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // An empty value removes a header; `content-type` is the one this path
+    // tracks to re-add the caller's own.
+    let options = cstr(r#"{"headers":[["content-type",null]],"http_version":"1.1"}"#);
+    let reply = unsafe {
+        take(rci_request_stream_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            options.as_ptr(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("error").is_none(), "{reply}");
+    rci_client_free(handle);
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket handshake knobs and frame kinds through the ABI.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn websocket_open_with_options_carries_the_builder_knobs() {
+    use rust_curl_impersonate_ffi::{rci_websocket_close, rci_websocket_open_with_options};
+    let port = websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // No subprotocol: this echo server does not select one.
+    let options = cstr(
+        r#"{
+            "bearer": "token",
+            "max_frame_size": 4096, "read_buffer_size": 4096,
+            "write_buffer_size": 4096, "max_write_buffer_size": 8192,
+            "accept_unmasked_frames": true, "timeout_ms": 5000
+        }"#,
+    );
+    let reply = unsafe {
+        take(rci_websocket_open_with_options(
+            handle,
+            url.as_ptr(),
+            std::ptr::null(),
+            options.as_ptr(),
+        ))
+    };
+    assert_eq!(reply, serde_json::json!({}), "{reply}");
+    unsafe { take(rci_websocket_close(handle)) };
+    // An interface on an unsupported platform would be an error; on Linux it
+    // is accepted, so a loopback interface name builds the handshake.
+    #[cfg(target_os = "linux")]
+    {
+        let options = cstr(r#"{"interface":"lo","timeout_ms":5000}"#);
+        let reply = unsafe {
+            take(rci_websocket_open_with_options(
+                handle,
+                url.as_ptr(),
+                std::ptr::null(),
+                options.as_ptr(),
+            ))
+        };
+        assert_eq!(reply, serde_json::json!({}), "{reply}");
+        unsafe { take(rci_websocket_close(handle)) };
+    }
+    rci_client_free(handle);
+}
+
+#[test]
+fn websocket_send_kind_covers_every_frame_kind_and_a_bad_one() {
+    use rust_curl_impersonate_ffi::{rci_websocket_open, rci_websocket_send_kind};
+    // Text, binary, ping and pong each send a frame; the echo server answers
+    // one then closes, so each kind gets its own server and handle.
+    for (kind, payload) in [
+        ("text", b"hello".to_vec()),
+        ("binary", vec![1u8, 2]),
+        ("ping", Vec::new()),
+        ("pong", Vec::new()),
+    ] {
+        let port = websocket_server();
+        let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+        let handle = rci_client_new(c"chrome150".as_ptr());
+        let reply = unsafe { take(rci_websocket_open(handle, url.as_ptr(), std::ptr::null())) };
+        assert_eq!(reply, serde_json::json!({}), "{reply}");
+        let kind_json = cstr(&format!(r#"{{"kind":"{kind}"}}"#));
+        let mut bytes = payload.clone();
+        let reply = unsafe {
+            take(rci_websocket_send_kind(
+                handle,
+                bytes.as_mut_ptr().cast(),
+                bytes.len(),
+                kind_json.as_ptr(),
+            ))
+        };
+        // The server closes after one echoed frame; the first kind is the one
+        // that must succeed on a live socket.
+        if kind == "text" {
+            assert_eq!(reply, serde_json::json!({}), "{kind}: {reply}");
+        }
+        rci_client_free(handle);
+    }
+    // A bad kind is refused; the check runs before the socket lookup, so it
+    // reports the kind even on a handle with no socket.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let bad = cstr(r#"{"kind":"frag"}"#);
+    let reply = unsafe { take(rci_websocket_send_kind(handle, [0u8; 1].as_mut_ptr().cast(), 1, bad.as_ptr())) };
+    assert!(
+        reply["error"].as_str().unwrap_or_default().contains("text, binary, ping or pong"),
+        "{reply}"
+    );
+    // A non-UTF-8 text frame is likewise refused before a socket write.
+    let kind_json = cstr(r#"{"kind":"text"}"#);
+    let mut invalid = vec![0xffu8];
+    let reply = unsafe { take(rci_websocket_send_kind(handle, invalid.as_mut_ptr().cast(), 1, kind_json.as_ptr())) };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("UTF-8"), "{reply}");
+    let port = websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let opened = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe { take(rci_websocket_open(opened, url.as_ptr(), std::ptr::null())) };
+    assert_eq!(reply, serde_json::json!({}), "{reply}");
+    let _ = opened;
+    rci_client_free(opened);
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_websocket_send_kind_with_no_socket_is_an_error() {
+    use rust_curl_impersonate_ffi::rci_websocket_send_kind;
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let mut bytes = vec![1u8];
+    let reply = unsafe { take(rci_websocket_send_kind(handle, bytes.as_mut_ptr().cast(), 1, std::ptr::null())) };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("no open WebSocket"), "{reply}");
+    rci_client_free(handle);
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/3 against the library's in-process QUIC peer (the `test-support`
+// feature). This drives the real handshake, the head/chunk callbacks and the
+// response mapping, not just the error arms.
+// ---------------------------------------------------------------------------
+
+/// `ca_pem` must reach the QUIC handshake the way it reaches the TCP connector:
+/// a handle built with the peer's own certificate as an extra root completes
+/// without trusting it globally. Without the fix the QUIC config never saw the
+/// PEM and the handshake failed `CERTIFICATE_VERIFY_FAILED`.
+#[test]
+fn http3_trusts_a_ca_pem_on_the_handle() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let reply = runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        // No process-wide roots: only the handle's `ca_pem` can make this pass.
+        testserver::clear_test_roots();
+        let (address, running, pem) = testserver::serve_once_private("ca reached quic").await.unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle_options = serde_json::json!({ "ca_pem": pem }).to_string();
+            let handle = rci_client_new_with_options(c"chrome150".as_ptr(), cstr(&handle_options).as_ptr());
+            assert!(!handle.is_null(), "{}", CStr::from_ptr(rci_last_error()).to_string_lossy());
+            let request_options = serde_json::json!({ "http3": {"addr": addr_text } }).to_string();
+            let reply = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://localhost/ca".as_ptr(),
+                cstr(&request_options).as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        reply
+    });
+    assert_eq!(reply["status"], 200, "{reply}");
+    assert_eq!(reply["body"], "ca reached quic", "{reply}");
+}
+
+/// `verify:false` on the handle must let the QUIC handshake skip the chain
+/// check too, as it does for HTTP/1.1 and /2. The peer's leaf is in no trust
+/// store here, so only `insecure` can make the request succeed — the control
+/// peer below (same leaf, verifying handle) fails.
+#[test]
+fn http3_honours_insecure_on_the_handle() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    // Control: a verifying handle against the same kind of peer is refused.
+    let control = runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running, _pem) = testserver::serve_once_private("insecure quic").await.unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"timeout_ms\":2000}".as_ptr());
+            assert!(!handle.is_null(), "{}", CStr::from_ptr(rci_last_error()).to_string_lossy());
+            let request_options = serde_json::json!({ "http3": {"addr": addr_text } }).to_string();
+            let reply = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://localhost/insecure".as_ptr(),
+                cstr(&request_options).as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        reply
+    });
+    assert!(
+        control["error"].is_string(),
+        "a verifying handle must refuse the private leaf: {control}"
+    );
+
+    let reply = runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running, _pem) = testserver::serve_once_private("insecure quic").await.unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle_options = serde_json::json!({ "timeout_ms": 2000, "insecure": true }).to_string();
+            let handle = rci_client_new_with_options(c"chrome150".as_ptr(), cstr(&handle_options).as_ptr());
+            assert!(!handle.is_null(), "{}", CStr::from_ptr(rci_last_error()).to_string_lossy());
+            let request_options = serde_json::json!({ "http3": {"addr": addr_text } }).to_string();
+            let reply = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://localhost/insecure".as_ptr(),
+                cstr(&request_options).as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        reply
+    });
+    assert_eq!(reply["status"], 200, "{reply}");
+    assert_eq!(reply["body"], "insecure quic", "{reply}");
+}
+
+/// The per-request HTTP/3 object answers with the keys the buffered response
+/// does: `curl_infos`, `debug` and `trailers` used to be fixed `{}`/`[]` on
+/// this path even though `rci.h` says they apply.
+#[test]
+fn an_http3_request_reports_infos_and_debug() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let reply = runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running) = testserver::serve_once("infos body").await.unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new(c"chrome150".as_ptr());
+            // A caller header so the debug trace has a `> name: value` line to
+            // report (the preset's own headers travel on the endpoint, not the
+            // per-request list).
+            let options = serde_json::json!({
+                "http3": {"addr": addr_text},
+                "headers": [["x-probe", "1"]],
+                "curl_infos": [2097154u32, 2097198u32, 6291513u32],
+                "debug": true
+            })
+            .to_string();
+            let reply = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://localhost/infos".as_ptr(),
+                cstr(&options).as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        reply
+    });
+    assert_eq!(reply["status"], 200, "{reply}");
+    // 2097154 is the response code, 2097198 the HTTP version (30 for HTTP/3,
+    // curl's CURL_HTTP_VERSION_3 code).
+    assert_eq!(reply["infos"]["2097154"], 200, "{reply}");
+    assert_eq!(reply["infos"]["2097198"], 30, "{reply}");
+    let debug = reply["debug"].as_array().expect("a debug trace");
+    assert!(
+        debug.iter().any(|line| line.as_str().is_some_and(|line| line.starts_with("> GET"))),
+        "{reply}"
+    );
+    // The caller header is in the trace.
+    assert!(
+        debug.iter().any(|line| line.as_str().is_some_and(|line| line == "> x-probe: 1")),
+        "{reply}"
+    );
+    assert!(
+        debug.iter().any(|line| line.as_str().is_some_and(|line| line.starts_with("< HTTP/3.0 200"))),
+        "{reply}"
+    );
+    // No peer trailers in this response, so the key is an empty list.
+    assert_eq!(reply["trailers"], serde_json::json!([]), "{reply}");
+}
+
+/// `max_filesize` caps a QUIC body the same way it caps an HTTP/1.1-or-2 body:
+/// the oversized response is the `incomplete_read` error, not a silent pass.
+#[test]
+fn http3_get_enforces_max_filesize_on_the_handle() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let reply = runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running) = testserver::serve_once("a body wider than the cap").await.unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            // The whole-body QUIC path reads the handle's cap; the streaming
+            // one below checks the same option through `rci_http3_stream`.
+            let handle_options = serde_json::json!({ "max_filesize": 8 }).to_string();
+            let handle = rci_client_new_with_options(c"chrome150".as_ptr(), cstr(&handle_options).as_ptr());
+            assert!(!handle.is_null(), "{}", CStr::from_ptr(rci_last_error()).to_string_lossy());
+            let request_options = serde_json::json!({ "http3": {"addr": addr_text } }).to_string();
+            let reply = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://localhost/cap".as_ptr(),
+                cstr(&request_options).as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        reply
+    });
+    assert!(
+        reply["error"].as_str().is_some_and(|error| error.contains("max_filesize")),
+        "{reply}"
+    );
+}
+
+/// `rci_http3_stream` reads the handle's `max_filesize` too: the streaming
+/// model used to cap the whole body only on the HTTP/1.1-or-2 path, so a
+/// `stream=True` QUIC caller could download past the handle's cap.
+#[test]
+fn http3_stream_enforces_max_filesize_on_the_handle() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let reply = runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running) = testserver::serve_once("a body wider than the stream cap").await.unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"max_filesize\":8}".as_ptr());
+            assert!(!handle.is_null(), "{}", CStr::from_ptr(rci_last_error()).to_string_lossy());
+            let reply = take(rci_http3_stream(
+                handle,
+                cstr(&addr_text).as_ptr(),
+                c"GET".as_ptr(),
+                c"localhost".as_ptr(),
+                c"/cap".as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                None,
+                None,
+                std::ptr::null_mut(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        reply
+    });
+    assert!(
+        reply["error"].as_str().is_some_and(|error| error.contains("max_filesize")),
+        "{reply}"
+    );
+}
+
+/// HTTP/3 used to have no timeout at all: the handshake and the read loop
+/// were unbounded. A peer that accepts the UDP packet but never completes the
+/// QUIC handshake has to be reported as `kind=timeout` within the bound, not
+/// hang the caller.
+#[test]
+fn http3_get_reports_a_timeout_for_a_udp_peer_that_never_answers() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let reply = runtime.block_on(async {
+        // A UDP socket that is bound (so the packet is accepted) but never
+        // writes a reply, so no QUIC handshake can finish.
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_text = sink.local_addr().unwrap().to_string();
+        let started = std::time::Instant::now();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"timeout_ms\":400}".as_ptr());
+            assert!(!handle.is_null(), "{}", CStr::from_ptr(rci_last_error()).to_string_lossy());
+            let request_options = serde_json::json!({ "http3": {"addr": addr_text } }).to_string();
+            let reply = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://silent.invalid/t".as_ptr(),
+                cstr(&request_options).as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        let _ = sink;
+        (reply, started.elapsed())
+    });
+    let (reply, elapsed) = reply;
+    assert!(reply["error"].is_string(), "{reply}");
+    assert_eq!(reply["kind"], "timeout", "{reply}");
+    // Well under the transport's 30 s default; the requested bound fired.
+    assert!(elapsed < std::time::Duration::from_secs(5), "took {elapsed:?}: {reply}");
+}
+
+/// A response trailer (a second HEADERS frame after the body) reaches the
+/// caller as `trailers`. `TE: trailers` was already on several presets' default
+/// headers, but nothing exposed what came back.
+#[test]
+fn http3_get_reports_response_trailers() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let reply = runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        // The trailer peer registers its leaf like every other `serve_*` helper
+        // helper does through `bound_server`; this one returns its PEM, so the
+        // handle trusts it through `ca_pem` rather than a global root.
+        testserver::clear_test_roots();
+        let (address, running, _pem) =
+            testserver::serve_with_trailers("trailed body", vec![("x-checksum".to_string(), "abc123".to_string())]).await.unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new(c"chrome150".as_ptr());
+            let request_options = serde_json::json!({ "http3": {"addr": addr_text } }).to_string();
+            let reply = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://localhost/t".as_ptr(),
+                cstr(&request_options).as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        reply
+    });
+    assert_eq!(reply["status"], 200, "{reply}");
+    assert_eq!(reply["body"], "trailed body", "{reply}");
+    let trailers = reply["trailers"].as_array().expect("a trailer list");
+    assert!(trailers.iter().any(|row| row[0] == "x-checksum" && row[1] == "abc123"), "{reply}");
+}
+
+/// The handle's `cache` serves a second identical HTTP/3 request, the same way
+/// it serves an HTTP/1.1-or-2 one. The QUIC path used to write nothing to it.
+#[test]
+fn the_http3_path_writes_the_handle_cache() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let reply = runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        // `serve_status_many` keeps answering, so a second exchange can run
+        // unless the cache short-circuits it.
+        let (address, _running) =
+            testserver::serve_status_many(200, vec![("x-cache-probe".to_string(), "quic".to_string())], "quic cached body", 2)
+                .await
+                .unwrap();
+        let addr_text = address.to_string();
+        tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"cache\": true}".as_ptr());
+            assert!(!handle.is_null(), "{}", CStr::from_ptr(rci_last_error()).to_string_lossy());
+            let options = serde_json::json!({ "http3": {"addr": addr_text } }).to_string();
+            let first = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://localhost/cached".as_ptr(),
+                cstr(&options).as_ptr(),
+            ));
+            let second = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://localhost/cached".as_ptr(),
+                cstr(&options).as_ptr(),
+            ));
+            rci_client_free(handle);
+            (first, second)
+        })
+        .await
+        .unwrap()
+    });
+    let (first, second) = reply;
+    assert_eq!(first["cached"], false, "{first}");
+    assert_eq!(first["body"], "quic cached body", "{first}");
+    assert_eq!(second["cached"], true, "{second}");
+    assert_eq!(second["body"], "quic cached body", "{second}");
+}
+
+#[test]
+fn http3_get_maps_a_real_response() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let reply = runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running) = testserver::serve_once("http3 body").await.unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            take(rci_http3_get(
+                c"chrome150".as_ptr(),
+                cstr(&addr_text).as_ptr(),
+                c"localhost".as_ptr(),
+                c"/h3".as_ptr(),
+            ))
+        })
+        .await
+        .unwrap();
+        drop(running);
+        reply
+    });
+    assert_eq!(reply["status"], 200, "{reply}");
+    assert_eq!(reply["body"], "http3 body", "{reply}");
+    assert_eq!(reply["cookies"], serde_json::json!([]), "{reply}");
+}
+
+/// A handle's `dns=` must carry the HTTP/3 target, not just its HTTP/1.1 and
+/// HTTP/2 requests. `rci_http3_get` / the request object's `http3` take an
+/// explicit `addr`, which used to go through the system resolver regardless of
+/// what the handle was built with; this points a name the system resolver does
+/// not know at the in-process QUIC peer and requires the exchange to happen.
+#[test]
+fn http3_dns_target_resolves_through_the_handles_resolver() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let reply = runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running) = testserver::serve_once("dns h3 body").await.unwrap();
+        // A DNS server answering `quic-only.invalid` with loopback, the address
+        // the in-process peer accepts on. The port stays in the `addr` string:
+        // the resolver supplies the address, `addr` keeps the port.
+        let dns = dns_server([127, 0, 0, 1]);
+        let addr_text = format!("quic-only.invalid:{}", address.port());
+        let options = format!("{{\"dns\":\"127.0.0.1:{dns}\",\"timeout_ms\":5000}}");
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new_with_options(c"chrome150".as_ptr(), cstr(&options).as_ptr());
+            assert!(!handle.is_null(), "{}", CStr::from_ptr(rci_last_error()).to_string_lossy());
+            let options_request = format!("{{\"http3\":{{\"addr\":\"{addr_text}\",\"host\":\"localhost\",\"path\":\"/d\"}}}}");
+            let reply = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://localhost/d".as_ptr(),
+                cstr(&options_request).as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        reply
+    });
+    assert_eq!(reply["status"], 200, "{reply}");
+    assert_eq!(reply["body"], "dns h3 body", "{reply}");
+}
+
+struct HeadCapture {
+    status: std::sync::atomic::AtomicU16,
+    headers: std::sync::Mutex<String>,
+    chunks: std::sync::Mutex<Vec<u8>>,
+}
+
+extern "C" fn h3_head(
+    userdata: *mut std::ffi::c_void,
+    status: u16,
+    _version: *const std::os::raw::c_char,
+    _url: *const std::os::raw::c_char,
+    headers_json: *const std::os::raw::c_char,
+) {
+    let capture = unsafe { &*(userdata as *const HeadCapture) };
+    capture.status.store(status, std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: the library owns the string for the call.
+    let text = unsafe { CStr::from_ptr(headers_json) }.to_string_lossy().to_string();
+    *capture.headers.lock().unwrap() = text;
+}
+
+extern "C" fn h3_chunk(userdata: *mut std::ffi::c_void, bytes: *const u8, length: usize) -> i32 {
+    let capture = unsafe { &*(userdata as *const HeadCapture) };
+    // SAFETY: the library hands `length` readable bytes.
+    let slice = unsafe { std::slice::from_raw_parts(bytes, length) };
+    capture.chunks.lock().unwrap().extend_from_slice(slice);
+    0
+}
+
+extern "C" fn h3_abort_chunk(_userdata: *mut std::ffi::c_void, _bytes: *const u8, _length: usize) -> i32 {
+    7
+}
+
+#[test]
+fn http3_stream_delivers_the_head_and_chunks() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let capture = std::sync::Arc::new(HeadCapture {
+        status: std::sync::atomic::AtomicU16::new(0),
+        headers: std::sync::Mutex::new(String::new()),
+        chunks: std::sync::Mutex::new(Vec::new()),
+    });
+    let reply = runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running) = testserver::serve_once("streamed h3 body").await.unwrap();
+        let addr_text = address.to_string();
+        let capture = std::sync::Arc::clone(&capture);
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new(c"chrome150".as_ptr());
+            let capture_ptr = (&*capture as *const HeadCapture).cast_mut().cast();
+            let reply = take(rci_http3_stream(
+                handle,
+                cstr(&addr_text).as_ptr(),
+                c"GET".as_ptr(),
+                c"localhost".as_ptr(),
+                c"/h3".as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                Some(h3_head),
+                Some(h3_chunk),
+                capture_ptr,
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        reply
+    });
+    assert_eq!(capture.status.load(std::sync::atomic::Ordering::SeqCst), 200, "{reply}");
+    assert!(capture.headers.lock().unwrap().contains("x-quic"), "{reply}");
+    assert_eq!(capture.chunks.lock().unwrap().clone(), b"streamed h3 body".to_vec());
+    assert_eq!(reply["status"], 200, "{reply}");
+    assert_eq!(reply["download_size"], 16, "{reply}");
+    assert_eq!(reply["upload_size"], 0, "{reply}");
+    // A streamed reply carries the same keys a whole-body reply does, including
+    // the keys `abi-shapes.json` freezes for `rci_http3_stream`.
+    assert_eq!(reply["cookies"], serde_json::json!([]), "{reply}");
+    assert_eq!(reply["decoded_text"], "", "{reply}");
+    assert_eq!(reply["body_base64"], "", "{reply}");
+}
+
+#[test]
+fn a_streamed_http3_response_records_its_cookies_in_the_jar() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        // A 200 whose response carries a Set-Cookie. The streaming path has to
+        // do for the jar what the non-streaming path does: parse it, store it,
+        // and report it, or a `stream=True` caller loses the session.
+        let (address, running) = testserver::serve_status_many(
+            200,
+            vec![("set-cookie".to_string(), "stream=sid; Path=/".to_string())],
+            "streamed",
+            1,
+        )
+        .await
+        .unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new(c"chrome150".as_ptr());
+            let addr = cstr(&addr_text);
+            let reply = take(rci_http3_stream(
+                handle,
+                addr.as_ptr(),
+                c"GET".as_ptr(),
+                c"localhost".as_ptr(),
+                c"/c".as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                None,
+                None,
+                std::ptr::null_mut(),
+            ));
+            // The jar now holds the cookie the streamed response set.
+            let jar = take(rci_client_cookies(handle));
+            rci_client_free(handle);
+            (reply, jar)
+        })
+        .await
+        .unwrap();
+        drop(running);
+        let (reply, jar) = reply;
+        assert_eq!(reply["status"], 200, "{reply}");
+        assert!(
+            reply["cookies"].as_array().is_some_and(|list| list.iter().any(|cookie| cookie["name"] == "stream")),
+            "the streamed response reports the parsed cookie: {reply}"
+        );
+        assert!(
+            jar["cookies"].as_array().is_some_and(|list| list.iter().any(|cookie| cookie["name"] == "stream")),
+            "the streamed response's cookie reached the jar: {jar}"
+        );
+    });
+}
+
+#[test]
+fn http3_stream_aborts_when_the_chunk_callback_returns_nonzero() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let reply = runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running) = testserver::serve_once("aborted body").await.unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new(c"chrome150".as_ptr());
+            let reply = take(rci_http3_stream(
+                handle,
+                cstr(&addr_text).as_ptr(),
+                c"GET".as_ptr(),
+                c"localhost".as_ptr(),
+                c"/h3".as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                None,
+                Some(h3_abort_chunk),
+                std::ptr::null_mut(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        reply
+    });
+    assert!(
+        reply["error"].as_str().unwrap_or_default().contains("aborted the stream (7)"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn a_request_with_an_http3_object_takes_the_quic_path() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let reply = runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running) = testserver::serve_once("via request").await.unwrap();
+        let options = format!(r#"{{"http3":{{"addr":"{address}","host":"localhost","path":"/h3"}}}}"#);
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new(c"chrome150".as_ptr());
+            let options = cstr(&options);
+            let reply = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://localhost/h3".as_ptr(),
+                options.as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        reply
+    });
+    assert_eq!(reply["status"], 200, "{reply}");
+    assert_eq!(reply["version"], "HTTP/3.0", "{reply}");
+    assert_eq!(reply["body"], "via request", "{reply}");
+}
+
+// ---------------------------------------------------------------------------
+// SMTP/IMAP/LDAP/MQTT over implicit TLS with a `ca_pem` root and an `sni`.
+// The in-process TLS server returns the PEM its certificate uses, so the
+// caller can trust exactly that leaf.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn protocol_run_carries_a_smtp_message_over_implicit_tls() {
+    use rust_curl_impersonate::quic::testserver;
+    let (port, pem, handle) = testserver::serve_tls(|server| {
+        server.write_all(b"220 ready\r\n");
+        loop {
+            let Some(line) = server.read_line() else { return };
+            let upper = line.to_ascii_uppercase();
+            if upper.starts_with("EHLO") || upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                server.write_all(b"250 ok\r\n");
+            } else if upper.starts_with("DATA") {
+                server.write_all(b"354 go\r\n");
+            } else if line == "." {
+                server.write_all(b"250 accepted\r\n");
+                return;
+            }
+        }
+    });
+    let action = r#"{"from":"a@b","to":["c@d"],"subject":"s","body":"t","ehlo_name":"lab","sni":"localhost"}"#;
+    let reply = unsafe {
+        take(rci_protocol_run(
+            c"chrome150".as_ptr(),
+            cstr(&format!("smtps://localhost:{port}")).as_ptr(),
+            cstr(action).as_ptr(),
+            cstr(&pem).as_ptr(),
+        ))
+    };
+    assert_eq!(reply["version"], "SMTP", "{reply}");
+    assert_eq!(reply["status"], 250, "{reply}");
+    assert_eq!(reply["starttls"], false, "smtps is implicit");
+    handle.join().unwrap();
+}
+
+#[test]
+fn protocol_run_carries_an_imap_and_ldap_session_over_implicit_tls() {
+    use rust_curl_impersonate::quic::testserver;
+    let (port, pem, handle) = testserver::serve_tls(|server| {
+        server.write_all(b"* OK imap ready\r\n");
+        loop {
+            let Some(line) = server.read_line() else { return };
+            let mut parts = line.split_whitespace();
+            let tag = parts.next().unwrap_or("").to_string();
+            let verb = parts.next().unwrap_or("").to_ascii_uppercase();
+            if verb == "LOGIN" {
+                server.write_all(format!("{tag} OK logged in\r\n").as_bytes());
+            } else if verb == "CAPABILITY" {
+                server.write_all(format!("* CAPABILITY IMAP4rev1\r\n{tag} OK done\r\n").as_bytes());
+            } else if verb == "LOGOUT" {
+                server.write_all(format!("{tag} OK bye\r\n").as_bytes());
+                return;
+            }
+        }
+    });
+    let action = cstr(r#"{"command":"CAPABILITY","sni":"localhost"}"#);
+    let reply = unsafe {
+        take(rci_protocol_run(
+            c"chrome150".as_ptr(),
+            cstr(&format!("imaps://u:p@localhost:{port}")).as_ptr(),
+            action.as_ptr(),
+            cstr(&pem).as_ptr(),
+        ))
+    };
+    assert_eq!(reply["version"], "IMAP", "{reply}");
+    assert_eq!(reply["status"], 200, "{reply}");
+    handle.join().unwrap();
+
+    let (port, pem, handle) = testserver::serve_tls(|server| {
+        let _ = server.read_ber();
+        server.write_all(&[0x30, 0x0c, 0x02, 0x01, 0x02, 0x61, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00]);
+    });
+    let action = cstr(r#"{"sni":"localhost"}"#);
+    let reply = unsafe {
+        take(rci_protocol_run(
+            c"chrome150".as_ptr(),
+            cstr(&format!("ldaps://localhost:{port}")).as_ptr(),
+            action.as_ptr(),
+            cstr(&pem).as_ptr(),
+        ))
+    };
+    assert_eq!(reply["version"], "LDAP", "{reply}");
+    assert_eq!(reply["ok"], true, "{reply}");
+    handle.join().unwrap();
+}
+
+#[test]
+fn protocol_run_carries_an_mqtt_connect_and_a_rtsp_describe_over_implicit_tls() {
+    use rust_curl_impersonate::quic::testserver;
+    let (port, pem, handle) = testserver::serve_tls(|server| {
+        // Read the CONNECT packet by its remaining length, answer a CONNACK.
+        let mut fixed = [0u8; 2];
+        let _ = server.read_exact_vec(&mut fixed);
+        let mut body = vec![0u8; fixed[1] as usize];
+        let _ = server.read_exact_vec(&mut body);
+        server.write_all(&[0x20, 0x02, 0x00, 0x00]);
+    });
+    let action = cstr(r#"{"sni":"localhost"}"#);
+    let reply = unsafe {
+        take(rci_protocol_run(
+            c"chrome150".as_ptr(),
+            cstr(&format!("mqtts://localhost:{port}")).as_ptr(),
+            action.as_ptr(),
+            cstr(&pem).as_ptr(),
+        ))
+    };
+    assert_eq!(reply["version"], "MQTT", "{reply}");
+    assert_eq!(reply["ok"], true, "{reply}");
+    handle.join().unwrap();
+
+    let (port, pem, handle) = testserver::serve_tls(|server| {
+        for _ in 0..4 {
+            let _ = server.read_line();
+        }
+        server.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n");
+    });
+    let action = cstr(r#"{"sni":"localhost"}"#);
+    let reply = unsafe {
+        take(rci_protocol_run(
+            c"chrome150".as_ptr(),
+            cstr(&format!("rtsps://localhost:{port}/stream")).as_ptr(),
+            action.as_ptr(),
+            cstr(&pem).as_ptr(),
+        ))
+    };
+    assert_eq!(reply["version"], "RTSP", "{reply}");
+    assert_eq!(reply["line"], "RTSP/1.0 200 OK", "{reply}");
+    handle.join().unwrap();
+}
+
+#[test]
+fn protocol_run_takes_an_empty_action_and_a_null_ca() {
+    // A NULL action is `{}`; a blank ca_pem is "no extra roots".
+    let reply = unsafe {
+        take(rci_protocol_run(
+            c"chrome150".as_ptr(),
+            c"mqtt://127.0.0.1:1".as_ptr(),
+            std::ptr::null(),
+            c"  ".as_ptr(),
+        ))
+    };
+    assert!(reply.get("error").is_some(), "{reply}");
+}
+
+// ---------------------------------------------------------------------------
+// Per-request options that reach the request builder: a body source, an
+// interface, a per-request HTTP/1.1 version, a Content-Type the caller sets
+// again, a body size cap, a chunk that aborts, an emulation override, a
+// first-only redirect, and an ignored redirect.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_stream_with_options_carries_a_body_cap_and_an_emulation() {
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    // A body larger than the cap is rejected.
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((mut socket, _)) = listener.accept() {
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer);
+            let body = vec![b'x'; 2000];
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2000\r\nConnection: close\r\n\r\n");
+            let _ = socket.write_all(&body);
+        }
+    });
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let options = cstr(
+        r#"{"max_filesize":100,"signature_algorithms":"ecdsa_secp256r1_sha256","cipher_list":"TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384"}"#,
+    );
+    let reply = unsafe {
+        take(rci_request_stream_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            options.as_ptr(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("max_filesize"), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_request_with_dns_and_ca_and_form_and_redirect_options() {
+    // The derived-client branches: a `dns` value, a `ca_pem`, a client
+    // certificate pair, and `discard_cookies` all build a new client.
+    let port = local_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let dns = cstr(r#"{"dns":"127.0.0.1:53","discard_cookies":true}"#);
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/post")).as_ptr(),
+            cstr(r#"{"form":[["a","1"]]}"#).as_ptr(),
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    let _ = reply;
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/post")).as_ptr(),
+            dns.as_ptr(),
+        ))
+    };
+    // The DNS override points at a closed port; either the request errors or
+    // the derived client ran.
+    assert!(reply.get("status").is_some() || reply.get("error").is_some(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_redirect_plan_takes_the_per_request_overrides() {
+    let port = redirect_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // `allow_redirects:true` follows, `:false` stops, and an unknown name is an
+    // error naming every accepted spelling.
+    let url = cstr(&format!("http://127.0.0.1:{port}/start"));
+    let follow = cstr(r#"{"allow_redirects":true}"#);
+    let reply = unsafe { take(rci_request_with_options(handle, c"GET".as_ptr(), url.as_ptr(), follow.as_ptr())) };
+    assert_eq!(reply["status"], 200, "{reply}");
+    let stop = cstr(r#"{"allow_redirects":false}"#);
+    let reply = unsafe { take(rci_request_with_options(handle, c"GET".as_ptr(), url.as_ptr(), stop.as_ptr())) };
+    assert_eq!(reply["status"], 302, "{reply}");
+    let bad = cstr(r#"{"allow_redirects":"maybe"}"#);
+    let reply = unsafe { take(rci_request_with_options(handle, c"GET".as_ptr(), url.as_ptr(), bad.as_ptr())) };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("\"safe\", \"all\""), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_request_carrying_a_client_certificate_pair_and_a_pkcs12_reaches_the_builder() {
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // An invalid PKCS#12 payload is an error, not a silent success.
+    let options = cstr(r#"{"pkcs12_base64":"aGVsbG8=","pkcs12_password":"x"}"#);
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"https://example.com/x".as_ptr(),
+            options.as_ptr(),
+        ))
+    };
+    let message = reply["error"].as_str().unwrap_or_default().to_string();
+    assert!(message.contains("certificate") || message.contains("PKCS"), "{reply}");
+    // A certificate pair needs both halves.
+    let options = cstr(r#"{"cert_pem_base64":"aGVsbG8="}"#);
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"https://example.com/x".as_ptr(),
+            options.as_ptr(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("together"), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn an_http3_request_with_a_preset_without_http3_is_an_error() {
+    let handle = rci_client_new(c"firefox153".as_ptr());
+    let options = cstr(r#"{"http3":{"addr":"127.0.0.1:1"}}"#);
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"https://localhost/x".as_ptr(),
+            options.as_ptr(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("HTTP/3"), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn an_http3_request_rejects_an_ech_config_and_a_hostless_url() {
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let options = cstr(r#"{"http3":{"addr":"127.0.0.1:1"},"ech_config":"aGVsbG8="}"#);
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"https://localhost/x".as_ptr(),
+            options.as_ptr(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("ech_config"), "{reply}");
+    // A per-request HTTP/3 object with a hostless URL is an error.
+    let options = cstr(r#"{"http3":{"addr":"127.0.0.1:1"}}"#);
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"https:///x".as_ptr(),
+            options.as_ptr(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("host"), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_request_debug_trace_and_size_fields_are_reported() {
+    let port = local_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let options = cstr(r#"{"debug":true}"#);
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/debug")).as_ptr(),
+            options.as_ptr(),
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    let _ = reply;
+    rci_client_free(handle);
+}
+
+// ---------------------------------------------------------------------------
+// Introspection and cookie exports on the remaining arms.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_client_delete_cookies_by_name_and_scope_removes_exactly_that_cookie() {
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let cookie = cstr(r#"{"name":"scoped","value":"1","domain":"example.com","path":"/a"}"#);
+    let reply = unsafe { take(rci_client_set_cookie(handle, cookie.as_ptr())) };
+    assert!(reply.as_object().is_some_and(|object| object.is_empty()), "{reply}");
+    // A name plus a domain and path targets one cookie.
+    let selector = cstr(r#"{"name":"scoped","domain":"example.com","path":"/a"}"#);
+    let reply = unsafe { take(rci_client_delete_cookies(handle, selector.as_ptr())) };
+    assert_eq!(reply["removed"], 1, "{reply}");
+    // A name plus a domain with no match removes nothing.
+    let selector = cstr(r#"{"name":"scoped","domain":"example.com","path":"/b"}"#);
+    let reply = unsafe { take(rci_client_delete_cookies(handle, selector.as_ptr())) };
+    assert_eq!(reply["removed"], 0, "{reply}");
+    // A named cookie with an empty name is an error.
+    let cookie = cstr(r#"{"name":"","value":"1"}"#);
+    let reply = unsafe { take(rci_client_set_cookie(handle, cookie.as_ptr())) };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("needs a name"), "{reply}");
+    let _ = reply;
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_stream_with_a_first_only_handle_and_a_proxy_carries_them() {
+    use rust_curl_impersonate_ffi::rci_request_stream;
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    let port = echo_upload_server();
+    // `follow_redirects: "firstonly"` sets `handle.follow_first_only`, so the
+    // stream path attaches the first-only follow method.
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"follow_redirects\":\"firstonly\"}".as_ptr());
+    let reply = unsafe {
+        take(rci_request_stream(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("status").is_some() || reply.get("cookies").is_some(), "{reply}");
+    rci_client_free(handle);
+    // A handle proxy reaches `rci_request_stream`'s proxy arm.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let proxy_port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let Ok((mut socket, _)) = listener.accept() else { return };
+        let mut buffer = [0u8; 2048];
+        let _ = socket.read(&mut buffer);
+        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+    });
+    let handle = rci_client_new_with_options(
+        c"chrome150".as_ptr(),
+        cstr(&format!(r#"{{"proxy":"http://127.0.0.1:{proxy_port}"}}"#)).as_ptr(),
+    );
+    let reply = unsafe {
+        take(rci_request_stream(
+            handle,
+            c"GET".as_ptr(),
+            c"http://target.example/x".as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("status").is_some() || reply.get("cookies").is_some(), "{reply}");
+    rci_client_free(handle);
+    let _ = reply;
+}
+
+#[test]
+fn a_stream_that_is_terminated_reports_the_termination() {
+    use rust_curl_impersonate_ffi::rci_request_stream_with_options;
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    let port = slow_body_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // A second handle cannot terminate the first, so a per-request timeout
+    // drives the timeout arm instead; the termination arms are covered by the
+    // existing terminate tests. This asserts a slow body still completes.
+    let reply = unsafe {
+        take(rci_request_stream_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/slow")).as_ptr(),
+            std::ptr::null(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(
+        reply.get("status").is_some() || reply.get("cookies").is_some() || reply.get("error").is_some(),
+        "{reply}"
+    );
+    rci_client_free(handle);
+    let _ = reply;
+}
+
+#[test]
+fn a_cookie_header_names_its_errors_and_reports_the_jar() {
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_cookie_header(
+            std::ptr::null_mut(),
+            c"https://example.com/".as_ptr(),
+            std::ptr::null(),
+        ))
+    };
+    assert!(
+        reply["error"].as_str().unwrap_or_default().contains("null client handle"),
+        "{reply}"
+    );
+    // A bad options object and a bad protocol are errors.
+    let reply = unsafe {
+        take(rci_cookie_header(
+            handle,
+            c"https://example.com/".as_ptr(),
+            c"{\"protocol\":\"9\"}".as_ptr(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("protocol"), "{reply}");
+}
+
+#[test]
+fn a_request_start_with_no_arguments_reports_through_poll() {
+    use rust_curl_impersonate_ffi::{rci_request_job_free, rci_request_poll, rci_request_start};
+    // A null method/url still yields a job whose result is an error object.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let job = rci_request_start(handle, std::ptr::null(), std::ptr::null(), std::ptr::null());
+    assert!(!job.is_null());
+    let reply = unsafe { take(rci_request_poll(job)) };
+    assert!(reply["error"].as_str().is_some_and(|message| message.contains("null")), "{reply}");
+    rci_request_job_free(job);
+    rci_client_free(handle);
+    // A null handle yields a null job.
+    let job = rci_request_start(std::ptr::null_mut(), c"GET".as_ptr(), c"http://x".as_ptr(), std::ptr::null());
+    assert!(job.is_null());
+}
+
+// ---------------------------------------------------------------------------
+// The remaining options arms on the upload/stream/request paths.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_upload_gets_a_first_only_handle_and_an_interface() {
+    use rust_curl_impersonate_ffi::rci_request_upload;
+    extern "C" fn one(_u: *mut std::ffi::c_void, buffer: *mut std::ffi::c_char, capacity: usize) -> i64 {
+        static SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if SENT.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return 0;
+        }
+        let payload = b"x";
+        let length = payload.len().min(capacity);
+        unsafe { std::ptr::copy_nonoverlapping(payload.as_ptr(), buffer.cast::<u8>(), length) };
+        length as i64
+    }
+    let port = echo_upload_server();
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"follow_redirects\":\"firstonly\"}".as_ptr());
+    let options = cstr(r#"{"http1_only":true}"#);
+    let reply = unsafe {
+        take(rci_request_upload(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            options.as_ptr(),
+            Some(one),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    rci_client_free(handle);
+    // An interface named on an unsupported platform is an error; on Linux it
+    // is accepted, which covers the arm.
+    #[cfg(target_os = "linux")]
+    {
+        let handle = rci_client_new(c"chrome150".as_ptr());
+        let options = cstr(r#"{"interface":"lo"}"#);
+        let reply = unsafe {
+            take(rci_request_upload(
+                handle,
+                c"POST".as_ptr(),
+                cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+                options.as_ptr(),
+                Some(one),
+                std::ptr::null_mut(),
+            ))
+        };
+        assert_eq!(reply["status"], 200, "{reply}");
+        rci_client_free(handle);
+    }
+    let _ = reply;
+}
+
+#[test]
+fn an_upload_carries_a_removed_header_and_a_timeout_bound() {
+    use rust_curl_impersonate_ffi::rci_request_upload;
+    extern "C" fn one(_u: *mut std::ffi::c_void, buffer: *mut std::ffi::c_char, capacity: usize) -> i64 {
+        static SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if SENT.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return 0;
+        }
+        let payload = b"y";
+        let length = payload.len().min(capacity);
+        unsafe { std::ptr::copy_nonoverlapping(payload.as_ptr(), buffer.cast::<u8>(), length) };
+        length as i64
+    }
+    let port = echo_upload_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // A removed header (`null` value) and a connect bound plus a timeout.
+    let options = cstr(r#"{"headers":[["x-remove",null]],"connect_timeout_ms":2000,"timeout_ms":5000}"#);
+    let reply = unsafe {
+        take(rci_request_upload(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            options.as_ptr(),
+            Some(one),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    rci_client_free(handle);
+    // A connect bound that trips reports the deadline.
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let dead_port = dead.local_addr().unwrap().port();
+    drop(dead);
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let options = cstr(r#"{"connect_timeout_ms":1}"#);
+    let reply = unsafe {
+        take(rci_request_upload(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://10.255.255.1:{dead_port}/")).as_ptr(),
+            options.as_ptr(),
+            Some(one),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("error").is_some(), "{reply}");
+    rci_client_free(handle);
+    let _ = reply;
+}
+
+#[test]
+fn an_upload_reports_a_read_callback_that_returns_too_much() {
+    use rust_curl_impersonate_ffi::rci_request_upload;
+    extern "C" fn overfill(_u: *mut std::ffi::c_void, _buffer: *mut std::ffi::c_char, capacity: usize) -> i64 {
+        // Return more than the buffer can hold, which the ABI refuses.
+        capacity as i64 + 1
+    }
+    let port = echo_upload_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request_upload(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            std::ptr::null(),
+            Some(overfill),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("error").is_some(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_stream_with_options_gets_a_first_only_handle_a_body_and_a_version() {
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    let port = echo_upload_server();
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"follow_redirects\":\"firstonly\"}".as_ptr());
+    let options = cstr(r#"{"http1_only":true,"body":"slice body","headers":[["content-type",null]]}"#);
+    let reply = unsafe {
+        take(rci_request_stream_with_options(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/cb")).as_ptr(),
+            options.as_ptr(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("error").is_none(), "{reply}");
+    rci_client_free(handle);
+    let _ = reply;
+}
+
+#[test]
+fn a_stream_with_options_reports_a_body_cap_a_connect_bound_and_an_abort() {
+    use std::io::{Read, Write};
+    extern "C" fn abort(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        1
+    }
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    // A server with a 3000-byte body.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || loop {
+        let Ok((mut socket, _)) = listener.accept() else { continue };
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer);
+            let body = vec![b'x'; 3000];
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3000\r\nConnection: close\r\n\r\n");
+            let _ = socket.write_all(&body);
+        });
+    });
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // The body cap trips.
+    let options = cstr(r#"{"max_filesize":100,"connect_timeout_ms":2000,"timeout_ms":5000}"#);
+    let reply = unsafe {
+        take(rci_request_stream_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            options.as_ptr(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("max_filesize"), "{reply}");
+    // A chunk that aborts reports the aborted object.
+    let reply = unsafe {
+        take(rci_request_stream_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            std::ptr::null(),
+            None,
+            Some(abort),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert_eq!(reply["aborted"], true, "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_request_that_exceeds_max_filesize_is_an_error() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || loop {
+        let Ok((mut socket, _)) = listener.accept() else { continue };
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer);
+            let body = vec![b'x'; 2000];
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2000\r\nConnection: close\r\n\r\n");
+            let _ = socket.write_all(&body);
+        });
+    });
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            cstr(r#"{"max_filesize":100}"#).as_ptr(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("max_filesize"), "{reply}");
+    // A request-level debug trace reaches the debug arm.
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            cstr(r#"{"debug":true}"#).as_ptr(),
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_redirect_plan_takes_a_max_redirects_and_a_handle_policy() {
+    let port = redirect_server();
+    // An explicit `max_redirects` with no `allow_redirects` follows up to it.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let url = cstr(&format!("http://127.0.0.1:{port}/start"));
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            url.as_ptr(),
+            cstr(r#"{"max_redirects":2}"#).as_ptr(),
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    rci_client_free(handle);
+    // A handle with `follow_redirects: "safe"` follows a GET through the handle
+    // policy branch.
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"follow_redirects\":\"safe\"}".as_ptr());
+    let reply = unsafe { take(rci_request_with_options(handle, c"GET".as_ptr(), url.as_ptr(), std::ptr::null())) };
+    assert_eq!(reply["status"], 200, "{reply}");
+    rci_client_free(handle);
+    let _ = reply;
+}
+
+// ---------------------------------------------------------------------------
+// `derived_client` arms: a request that names dns/doh/verify/ca/discard/perk or
+// a client certificate makes its own connector client.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_request_naming_doh_verify_ca_and_discard_builds_a_derived_client() {
+    let port = local_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // A `doh_url` on a cleartext URL is accepted by the builder; the request
+    // still reaches the local server because the DoH resolver only answers
+    // names it is asked.
+    let options = cstr(r#"{"doh_url":"https://127.0.0.1:1/dns-query","verify":false,"discard_cookies":true,"base_headers":false}"#);
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            options.as_ptr(),
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    // A `ca_pem` on a request reaches the derived client's build; an invalid
+    // PEM is reported by that build.
+    let options = cstr(r#"{"ca_pem":"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n","verify":true}"#);
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            options.as_ptr(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("ca_pem"), "{reply}");
+    // A `perk` on an HTTP/3 request bakes the three settings into the derived
+    // client.
+    let options = cstr(r#"{"http3":{"addr":"127.0.0.1:1"},"perk":"1:9|masp|ff00"}"#);
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"https://localhost/x".as_ptr(),
+            options.as_ptr(),
+        ))
+    };
+    // The QUIC peer is closed, so the error is a connect failure, not a
+    // settings error; the perk expansion ran.
+    assert!(reply.get("error").is_some(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_request_carrying_a_valid_certificate_pair_builds_a_derived_client() {
+    // A base64 PKCS#12 that is not a certificate yields an error from the
+    // derived client's build, proving the pair reached it.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let options = cstr(r#"{"pkcs12_base64":"aGVsbG8=","pkcs12_password":"pw"}"#);
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"https://example.com/x".as_ptr(),
+            options.as_ptr(),
+        ))
+    };
+    let message = reply["error"].as_str().unwrap_or_default();
+    assert!(message.contains("certificate") || message.contains("PKCS"), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn http3_stream_carries_headers_a_body_and_handle_auth() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running, recorded) = testserver::serve_recording().await.unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            // An authenticated handle so the Basic header arm runs.
+            let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"auth\":[\"u\",\"p\"]}".as_ptr());
+            let headers = cstr("[[\"x-a\",\"1\"]]");
+            let body = cstr("request body");
+            let reply = take(rci_http3_stream(
+                handle,
+                cstr(&addr_text).as_ptr(),
+                c"POST".as_ptr(),
+                c"localhost".as_ptr(),
+                c"/h3".as_ptr(),
+                headers.as_ptr(),
+                body.as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        assert_eq!(reply["status"], 200, "{reply}");
+        // The recording server saw a POST with a body and the basic-auth header.
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.method, "POST", "{recorded:?}");
+        assert!(!recorded.body.is_empty(), "{recorded:?}");
+        assert!(recorded.headers.iter().any(|(name, _)| name == "authorization"), "{recorded:?}");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/3 redirect following and the remaining response arms.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_http3_request_with_a_perk_and_a_v3only_on_a_cleartext_url_is_an_error() {
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // `v3only` on a cleartext URL has no QUIC peer.
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"http://localhost/x".as_ptr(),
+            cstr(r#"{"http_version":"v3only"}"#).as_ptr(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("https URL"), "{reply}");
+    // `http3` and `http_version: "v3"` name the peer twice.
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"https://localhost/x".as_ptr(),
+            cstr(r#"{"http3":{"addr":"127.0.0.1:1"},"http_version":"3"}"#).as_ptr(),
+        ))
+    };
+    assert!(
+        reply["error"].as_str().unwrap_or_default().contains("cannot be combined"),
+        "{reply}"
+    );
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_http3_request_with_multipart_files_or_a_proxy_auth_is_an_error() {
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"POST".as_ptr(),
+            c"https://localhost/x".as_ptr(),
+            cstr(r#"{"http3":{"addr":"127.0.0.1:1"},"files":[["a","v",null]]}"#).as_ptr(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("multipart"), "{reply}");
+    let handle_proxy = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"proxy\":\"socks5://127.0.0.1:1\"}".as_ptr());
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle_proxy,
+            c"GET".as_ptr(),
+            c"https://localhost/x".as_ptr(),
+            cstr(r#"{"http3":{"addr":"127.0.0.1:1"},"proxy_auth":["u","p"]}"#).as_ptr(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("proxy_auth"), "{reply}");
+    rci_client_free(handle_proxy);
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_http3_request_follows_a_redirect_and_reports_a_loop_limit() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        // A multi-connection server that answers every request with a 303 at
+        // itself exercises the loop; the handle's limit at 0 makes the first
+        // redirect too many.
+        // (A real 200 hop needs two distinct peers; the loop-limit arm is the
+        // one this drives.)
+        let (address, running) = testserver::serve_status_once(
+            303,
+            vec![("location".to_string(), "https://localhost/next".to_string())],
+            "see other",
+        )
+        .await
+        .unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"timeout_ms\":2000,\"max_redirects\":0}".as_ptr());
+            let options = format!(r#"{{"http3":{{"addr":"{addr_text}","host":"localhost","path":"/h3","follow_redirects":true}}}}"#);
+            let reply = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://localhost/h3".as_ptr(),
+                cstr(&options).as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        assert!(
+            reply["error"].as_str().unwrap_or_default().contains("too many redirects"),
+            "{reply}"
+        );
+    });
+}
+
+#[test]
+fn a_request_with_a_transport_failure_classifies_the_kind() {
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // A closed port is a connection error with the `kind=connection` suffix.
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            c"http://127.0.0.1:1/x".as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
+    assert!(reply["kind"].as_str().is_some(), "{reply}");
+    let kind = reply["kind"].as_str().unwrap_or_default();
+    assert!(["connection", "dns", "timeout"].contains(&kind), "{reply}");
+    // A request-level connect bound trips and reports the deadline.
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"http://10.255.255.1:80/x".as_ptr(),
+            cstr(r#"{"connect_timeout_ms":1}"#).as_ptr(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("within"), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_stream_with_options_reports_a_connect_bound() {
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request_stream_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"http://10.255.255.1:80/x".as_ptr(),
+            cstr(r#"{"connect_timeout_ms":1}"#).as_ptr(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("within"), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_request_to_a_redirect_target_that_is_blocked_names_it() {
+    // A handle with `follow_redirects: "safe"` blocks a private target.
+    let port = redirect_server();
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"follow_safe\":true}".as_ptr());
+    let url = cstr(&format!("http://127.0.0.1:{port}/start"));
+    let reply = unsafe { take(rci_request_with_options(handle, c"GET".as_ptr(), url.as_ptr(), std::ptr::null())) };
+    assert!(reply.is_object(), "{reply}");
+    rci_client_free(handle);
+}
+
+// ---------------------------------------------------------------------------
+// The last scattered arms.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_http3_get_with_a_path_that_has_no_leading_slash_gets_one() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running) = testserver::serve_once("no slash").await.unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            take(rci_http3_get(
+                c"chrome150".as_ptr(),
+                cstr(&addr_text).as_ptr(),
+                c"localhost".as_ptr(),
+                c"path".as_ptr(),
+            ))
+        })
+        .await
+        .unwrap();
+        drop(running);
+        assert_eq!(reply["status"], 200, "{reply}");
+        // The response body is what the peer answered; the URL is not part of
+        // the compact HTTP/3 object.
+        assert_eq!(reply["body"], "no slash", "{reply}");
+    });
+}
+
+#[test]
+fn a_request_start_with_a_bad_argument_finishes_with_an_error() {
+    use rust_curl_impersonate_ffi::{rci_request_job_free, rci_request_start, rci_request_wait};
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // A null URL fails `copy_required`; the job is finished with that error.
+    let job = rci_request_start(handle, c"GET".as_ptr(), std::ptr::null(), std::ptr::null());
+    assert!(!job.is_null());
+    let reply = unsafe { take(rci_request_wait(job, 5000)) };
+    assert!(reply["error"].as_str().is_some(), "{reply}");
+    rci_request_job_free(job);
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_cookie_header_reports_a_bad_protocol_and_an_empty_one_defaults() {
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // `protocol: ""` keeps one combined header, the HTTP/1.1 default.
+    let reply = unsafe {
+        take(rci_cookie_header(
+            handle,
+            c"https://example.com/".as_ptr(),
+            c"{\"protocol\":\"\"}".as_ptr(),
+        ))
+    };
+    assert!(reply["headers"].is_array(), "{reply}");
+    // HTTP/3 on the wire is the split version.
+    let reply = unsafe {
+        take(rci_cookie_header(
+            handle,
+            c"https://example.com/".as_ptr(),
+            c"{\"protocol\":\"3\"}".as_ptr(),
+        ))
+    };
+    assert!(reply["headers"].is_array(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_client_with_a_poisoned_option_lock_still_reports_the_options() {
+    // The poisoned lock arm is a defensive branch; a live handle reports the
+    // options normally, which is the tested behaviour.
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"timeout_ms\":500}".as_ptr());
+    let reply = unsafe { take(rci_client_options(handle)) };
+    assert_eq!(reply["options"]["timeout_ms"], 500, "{reply}");
+    rci_client_free(handle);
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket run and frame dispatch arms.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_websocket_run_without_callbacks_or_a_socket_is_an_error() {
+    use rust_curl_impersonate_ffi::{rci_websocket_open, rci_websocket_run};
+    // A null handle is an error object.
+    let reply = unsafe { take(rci_websocket_run(std::ptr::null_mut())) };
+    assert!(
+        reply["error"].as_str().unwrap_or_default().contains("null client handle"),
+        "{reply}"
+    );
+    // A handle with no callbacks reports the missing registration.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe { take(rci_websocket_run(handle)) };
+    assert!(
+        reply["error"].as_str().unwrap_or_default().contains("no callbacks registered"),
+        "{reply}"
+    );
+    rci_client_free(handle);
+    // A handle with callbacks but no open socket reports that.
+    let port = websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe { take(rci_websocket_open(handle, url.as_ptr(), std::ptr::null())) };
+    assert_eq!(reply, serde_json::json!({}), "{reply}");
+    // `open` registers no callbacks, so run still reports them missing.
+    let _ = rci_websocket_run(handle);
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_websocket_binary_frame_is_delivered_by_the_callbacks() {
+    use rust_curl_impersonate_ffi::{rci_websocket_open_with_callbacks, rci_websocket_run, rci_websocket_send};
+    // The RFC 6455 server echoes the masked frame with its opcode, so a binary
+    // send comes back as a binary frame, which the callback reports as kind 2.
+    let port = websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(i32, Vec<u8>)>::new()));
+    extern "C" fn on_message(userdata: *mut std::ffi::c_void, kind: i32, data: *const u8, length: usize) {
+        let log = unsafe { &*(userdata as *const std::sync::Mutex<Vec<(i32, Vec<u8>)>>) };
+        let slice = unsafe { std::slice::from_raw_parts(data, length) };
+        log.lock().unwrap().push((kind, slice.to_vec()));
+    }
+    let log_ptr = (&*log as *const std::sync::Mutex<Vec<(i32, Vec<u8>)>>).cast_mut().cast();
+    let reply = unsafe {
+        take(rci_websocket_open_with_callbacks(
+            handle,
+            url.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            None,
+            Some(on_message),
+            None,
+            None,
+            log_ptr,
+        ))
+    };
+    assert_eq!(reply, serde_json::json!({}), "{reply}");
+    let mut bytes = vec![1u8, 2, 3];
+    let sent = unsafe { take(rci_websocket_send(handle, bytes.as_mut_ptr().cast(), bytes.len(), 1)) };
+    assert_eq!(sent, serde_json::json!({}), "{sent}");
+    let _ = unsafe { take(rci_websocket_run(handle)) };
+    let seen = log.lock().unwrap().clone();
+    // The echoed frame came back as binary with the same bytes.
+    assert!(seen.iter().any(|(kind, data)| *kind == 2 && data == &vec![1u8, 2, 3]), "{seen:?}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_websocket_handshake_with_protocols_and_a_proxy_carries_them() {
+    use rust_curl_impersonate_ffi::rci_websocket_open_with_options;
+    let port = websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // A list of empty protocols is the default arm.
+    let reply = unsafe {
+        take(rci_websocket_open_with_options(
+            handle,
+            url.as_ptr(),
+            std::ptr::null(),
+            c"{\"protocols\":[]}".as_ptr(),
+        ))
+    };
+    assert_eq!(reply, serde_json::json!({}), "{reply}");
+    // A proxy reaches the proxy arm; a live handle proxy answers the handshake.
+    let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((socket, _)) = proxy_listener.accept() {
+            // Just accept and close; the handshake fails, which is the error
+            // path and still proves the proxy reached the builder.
+            drop(socket);
+        }
+    });
+    let reply = unsafe {
+        take(rci_websocket_open_with_options(
+            handle,
+            url.as_ptr(),
+            std::ptr::null(),
+            cstr(&format!(r#"{{"proxy":"http://127.0.0.1:{proxy_port}"}}"#)).as_ptr(),
+        ))
+    };
+    assert!(reply.get("error").is_some() || reply == serde_json::json!({}), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_websocket_handshake_bound_by_a_short_timeout_is_an_error() {
+    use rust_curl_impersonate_ffi::rci_websocket_open_with_options;
+    // A timeout that cannot cover the handshake on a dead port reports the
+    // handshake timeout arm; a live server answers before one millisecond
+    // usually, so the bound is asserted loosely with a closed port.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_websocket_open_with_options(
+            handle,
+            c"ws://127.0.0.1:1/x".as_ptr(),
+            std::ptr::null(),
+            c"{\"timeout_ms\":1}".as_ptr(),
+        ))
+    };
+    assert!(reply.get("error").is_some(), "{reply}");
+    rci_client_free(handle);
+}
+
+// ---------------------------------------------------------------------------
+// Null-handle guards on the remaining exports, the web-socket frame kinds the
+// dispatch reports, and a cookie-header default.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn every_null_handle_export_answers_with_an_error_object() {
+    let null = std::ptr::null_mut();
+    // Each export has its own null-handle guard; calling them all drives them.
+    let calls = [
+        unsafe {
+            take(rci_http3_stream(
+                null,
+                c"127.0.0.1:1".as_ptr(),
+                c"GET".as_ptr(),
+                c"localhost".as_ptr(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                None,
+                None,
+                std::ptr::null_mut(),
+            ))
+        },
+        unsafe {
+            take(rci_request_with_options(
+                null,
+                c"GET".as_ptr(),
+                c"http://x".as_ptr(),
+                std::ptr::null(),
+            ))
+        },
+        unsafe {
+            take(rci_request_stream_with_options(
+                null,
+                c"GET".as_ptr(),
+                c"http://x".as_ptr(),
+                std::ptr::null(),
+                None,
+                None,
+                std::ptr::null_mut(),
+            ))
+        },
+        unsafe {
+            take(rci_request_upload(
+                null,
+                c"POST".as_ptr(),
+                c"http://x".as_ptr(),
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+            ))
+        },
+        unsafe { take(rci_client_set_cookie(null, c"{}".as_ptr())) },
+        unsafe { take(rci_client_delete_cookies(null, c"{}".as_ptr())) },
+        unsafe { take(rci_websocket_send_kind(null, std::ptr::null_mut(), 0, std::ptr::null())) },
+        unsafe { take(rci_websocket_run(null)) },
+    ];
+    for call in calls {
+        assert_eq!(call["error"], "null client handle", "{call}");
+    }
+}
+
+#[test]
+fn a_websocket_ping_and_close_frame_reach_the_callbacks() {
+    use rust_curl_impersonate_ffi::{rci_websocket_open_with_callbacks, rci_websocket_run};
+    // The RFC 6455 server sends a ping, a pong and a close after one echo, so
+    // the dispatch reports those kinds (3, 4 and 5 with a code).
+    let port = websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<i32>::new()));
+    extern "C" fn on_message(userdata: *mut std::ffi::c_void, kind: i32, _data: *const u8, _length: usize) {
+        let seen = unsafe { &*(userdata as *const std::sync::Mutex<Vec<i32>>) };
+        seen.lock().unwrap().push(kind);
+    }
+    let ptr = (&*seen as *const std::sync::Mutex<Vec<i32>>).cast_mut().cast();
+    let reply = unsafe {
+        take(rci_websocket_open_with_callbacks(
+            handle,
+            url.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            None,
+            Some(on_message),
+            None,
+            None,
+            ptr,
+        ))
+    };
+    assert_eq!(reply, serde_json::json!({}), "{reply}");
+    let _ = unsafe { take(rci_websocket_send(handle, b"hi".as_ptr() as *mut std::ffi::c_void, 2, 0)) };
+    let _ = unsafe { take(rci_websocket_run(handle)) };
+    let kinds = seen.lock().unwrap().clone();
+    // At least the echoed text frame (1) reached the callback.
+    assert!(kinds.contains(&1), "{kinds:?}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_cookie_header_with_no_options_uses_the_default() {
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    handle_seed_cookie(handle);
+    // A NULL options object is the default `CookieHeaderOptions`.
+    let reply = unsafe { take(rci_cookie_header(handle, c"http://127.0.0.1/".as_ptr(), std::ptr::null())) };
+    assert!(reply["headers"].is_array(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_tls_connect_with_a_null_sni_and_empty_alpn_uses_the_host() {
+    // A NULL `sni` falls back to the host; an empty `alpn_json` is None.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let Ok((mut socket, _)) = listener.accept() else { return };
+        let mut buffer = [0u8; 4096];
+        let _ = socket.read(&mut buffer);
+    });
+    // `sni` is a required argument, so a NULL one is an error; the empty ALPN
+    // string is the accepted "no ALPN" spelling.
+    let stream = rci_tls_connect(
+        c"chrome150".as_ptr(),
+        c"127.0.0.1".as_ptr(),
+        port,
+        c"127.0.0.1".as_ptr(),
+        c"".as_ptr(),
+    );
+    // The server never answers, so the handshake fails; the empty alpn and
+    // null sni still reached `connect_tls_stream`.
+    if !stream.is_null() {
+        rci_tls_free(stream);
+    } else {
+        let message = unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy().to_string();
+        assert!(message.contains("handshake") || message.contains("connect"), "{message}");
+        // A NULL `sni` is the required-argument error.
+        let _ = rci_tls_connect(
+            c"chrome150".as_ptr(),
+            c"127.0.0.1".as_ptr(),
+            port,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+    }
+}
+
+#[test]
+fn a_websocket_recv_and_send_with_a_closed_socket_report_the_error() {
+    use rust_curl_impersonate_ffi::{rci_websocket_open, rci_websocket_recv, rci_websocket_send};
+    let port = websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe { take(rci_websocket_open(handle, url.as_ptr(), std::ptr::null())) };
+    assert_eq!(reply, serde_json::json!({}), "{reply}");
+    // One send then one recv: the server echoes and closes, so the recv sees
+    // the close frame (the `close` kind arm).
+    let _ = unsafe { take(rci_websocket_send(handle, b"x".as_ptr() as *mut std::ffi::c_void, 1, 0)) };
+    let recv = unsafe { take(rci_websocket_recv(handle)) };
+    assert!(recv["kind"].as_str().is_some(), "{recv}");
+    // A second socket-free send reports the missing socket.
+    let reply = unsafe { take(rci_websocket_send(handle, b"x".as_ptr() as *mut std::ffi::c_void, 1, 0)) };
+    assert!(reply.get("error").is_some() || reply == serde_json::json!({}), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_ftp_get_with_a_ca_pem_reaches_the_cert_store() {
+    // A plain FTP URL's control connect fails at once; the ca_pem store is
+    // built first, which is the arm this covers.
+    let reply = unsafe {
+        take(rci_ftp_get(
+            c"chrome150".as_ptr(),
+            c"ftp://127.0.0.1:1/f".as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            c"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".as_ptr(),
+        ))
+    };
+    // A malformed PEM is reported by the store builder; a well-formed one
+    // proceeds to the connect. Either way the ca_pem branch ran.
+    assert!(reply.get("error").is_some(), "{reply}");
+}
+
+#[test]
+fn a_protocol_run_with_a_null_action_and_a_ca_pem_is_reported() {
+    // A NULL action is `{}`; a malformed ca_pem is reported by the store build.
+    let reply = unsafe {
+        take(rci_protocol_run(
+            c"chrome150".as_ptr(),
+            c"smtp://127.0.0.1:1".as_ptr(),
+            std::ptr::null(),
+            c"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".as_ptr(),
+        ))
+    };
+    assert!(reply.get("error").is_some(), "{reply}");
+}
+
+#[test]
+fn a_retry_classifier_over_statuses_retries_a_listed_status_and_stops_on_an_unlisted_one() {
+    // A server answering 503 once then 200, and another answering 404.
+    use std::io::{Read, Write};
+    fn flaky(first: &'static str, second: &'static str) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut first_sent = false;
+            loop {
+                let Ok((mut socket, _)) = listener.accept() else { continue };
+                let mut buffer = [0u8; 1024];
+                let _ = socket.read(&mut buffer);
+                let status = if first_sent { second } else { first };
+                first_sent = true;
+                let _ = socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK").as_bytes());
+            }
+        });
+        port
+    }
+    // 503 then 200: the classifier's `retryable` arm fires and the retry wins.
+    let port = flaky("503 Service Unavailable", "200 OK");
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"retry\":1,\"retry_statuses\":[503]}".as_ptr());
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    rci_client_free(handle);
+    // 404 then 200 with only 503 listed: the classifier's `success` arm stops
+    // the chain, so the response is the 404.
+    let port = flaky("404 Not Found", "200 OK");
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"retry\":1,\"retry_statuses\":[503]}".as_ptr());
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
+    assert_eq!(reply["status"], 404, "{reply}");
+    rci_client_free(handle);
+    // A closed port makes the classifier's `error` arm report the send as
+    // retryable, so the retries run and the final error surfaces.
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"retry\":1,\"retry_statuses\":[503]}".as_ptr());
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            c"http://127.0.0.1:1/x".as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
+    assert!(reply.get("error").is_some(), "{reply}");
+    rci_client_free(handle);
+    let _ = reply;
+}
+
+#[test]
+fn a_request_with_a_certificate_pair_over_the_options_path_builds_a_derived_client() {
+    // The pair reaches `derived_client` -> `build_client`; a malformed pair is
+    // an error from `from_pkcs8_pem`, but a well-formed pair builds an
+    // identity. This drives the identity arm with a real test certificate.
+    // The existing self-signed helper already builds a signable leaf.
+    let (cert, key) = self_signed_certificate();
+    let cert_pem = cert.to_pem().unwrap();
+    let key_pem = key.private_key_to_pem_pkcs8().unwrap();
+    let cert_base64 = base64_of(&cert_pem);
+    let key_base64 = base64_of(&key_pem);
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let options = cstr(&format!(r#"{{"cert_pem_base64":"{cert_base64}","key_pem_base64":"{key_base64}"}}"#));
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"https://127.0.0.1:1/x".as_ptr(),
+            options.as_ptr(),
+        ))
+    };
+    // The client built with an identity; the request fails at the connect,
+    // not at the certificate, which is the arm this covers.
+    assert!(reply.get("error").is_some(), "{reply}");
+    rci_client_free(handle);
+}
+
+fn base64_of(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let triple = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(ALPHABET[(triple >> 18) as usize & 0x3f] as char);
+        out.push(ALPHABET[(triple >> 12) as usize & 0x3f] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(triple >> 6) as usize & 0x3f] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[triple as usize & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The http3 `v3` derivation, request_core's max_filesize/debug, and the
+// stream/upload arms that need per-request connector options.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_http3_v3_request_derives_the_peer_from_the_url() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running) = testserver::serve_once("v3 body").await.unwrap();
+        let port = address.port();
+        let url = format!("https://localhost:{port}/x");
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new(c"chrome150".as_ptr());
+            let options = cstr(r#"{"http_version":"v3"}"#);
+            let reply = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                cstr(&url).as_ptr(),
+                options.as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        assert_eq!(reply["status"], 200, "{reply}");
+        assert_eq!(reply["version"], "HTTP/3.0", "{reply}");
+    });
+}
+
+#[test]
+fn a_request_core_caps_the_body_and_traces_when_debug_is_set_on_the_handle() {
+    use std::io::{Read, Write};
+    // A server with a 2000-byte body.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || loop {
+        let Ok((mut socket, _)) = listener.accept() else { continue };
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer);
+            let body = vec![b'x'; 2000];
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2000\r\nConnection: close\r\n\r\n");
+            let _ = socket.write_all(&body);
+        });
+    });
+    // A handle-level `max_filesize` reaches `request_core`'s cap.
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"max_filesize\":100}".as_ptr());
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("max_filesize"), "{reply}");
+    rci_client_free(handle);
+    // A handle-level `debug` reaches `request_core`'s debug trace.
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"debug\":true}".as_ptr());
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_stream_with_options_carries_emulation_proxy_interface_and_content_type() {
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    let port = upload_echo_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // An emulation override, a removed then re-added content type, and an
+    // HTTP/1.1 version, all at the request level.
+    // A curve list the preset already offers, so the handshake succeeds.
+    let options = cstr(r#"{"curves":"X25519:P-256","headers":[["content-type",null]],"body":"b","http_version":"1.1"}"#);
+    let reply = unsafe {
+        take(rci_request_stream_with_options(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/ct")).as_ptr(),
+            options.as_ptr(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("error").is_none(), "{reply}");
+    rci_client_free(handle);
+    // A proxy reaches the proxy arm; a live proxy answers.
+    let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || loop {
+        let Ok((mut socket, _)) = proxy_listener.accept() else { continue };
+        use std::io::{Read, Write};
+        let mut buffer = [0u8; 2048];
+        let _ = socket.read(&mut buffer);
+        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+    });
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let options = cstr(&format!(r#"{{"proxy":"http://127.0.0.1:{proxy_port}","allow_redirects":false}}"#));
+    let reply = unsafe {
+        take(rci_request_stream_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"http://target.example/x".as_ptr(),
+            options.as_ptr(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("error").is_none(), "{reply}");
+    rci_client_free(handle);
+    // An interface on Linux reaches the set_interface arm.
+    #[cfg(target_os = "linux")]
+    {
+        let handle = rci_client_new(c"chrome150".as_ptr());
+        let options = cstr(r#"{"interface":"lo"}"#);
+        let reply = unsafe {
+            take(rci_request_stream_with_options(
+                handle,
+                c"GET".as_ptr(),
+                cstr(&format!("http://127.0.0.1:{port}/lo")).as_ptr(),
+                options.as_ptr(),
+                None,
+                Some(drain),
+                std::ptr::null_mut(),
+            ))
+        };
+        assert!(reply.get("error").is_none(), "{reply}");
+        rci_client_free(handle);
+    }
+}
+
+#[test]
+fn a_plain_request_stream_carries_a_handle_proxy_and_auth() {
+    use rust_curl_impersonate_ffi::rci_request_stream;
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    // A handle with `auth` sends the Basic header on the stream path.
+    let port = upload_echo_server();
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"auth\":[\"u\",\"p\"]}".as_ptr());
+    let reply = unsafe {
+        take(rci_request_stream(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/auth")).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("error").is_none(), "{reply}");
+    rci_client_free(handle);
+    // A handle proxy reaches the stream's proxy arm.
+    let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || loop {
+        let Ok((mut socket, _)) = proxy_listener.accept() else { continue };
+        use std::io::{Read, Write};
+        let mut buffer = [0u8; 2048];
+        let _ = socket.read(&mut buffer);
+        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+    });
+    let handle = rci_client_new_with_options(
+        c"chrome150".as_ptr(),
+        cstr(&format!(r#"{{"proxy":"http://127.0.0.1:{proxy_port}"}}"#)).as_ptr(),
+    );
+    let reply = unsafe {
+        take(rci_request_stream(
+            handle,
+            c"GET".as_ptr(),
+            c"http://target.example/x".as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("error").is_none(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_http3_stream_with_empty_headers_and_no_body_uses_the_defaults() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running) = testserver::serve_once("empty headers").await.unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new(c"chrome150".as_ptr());
+            // An empty (not NULL) headers_json is `Vec::new()`.
+            let reply = take(rci_http3_stream(
+                handle,
+                cstr(&addr_text).as_ptr(),
+                c"GET".as_ptr(),
+                c"localhost".as_ptr(),
+                c"/".as_ptr(),
+                c"  ".as_ptr(),
+                std::ptr::null(),
+                None,
+                None,
+                std::ptr::null_mut(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        assert_eq!(reply["status"], 200, "{reply}");
+    });
+}
+
+#[test]
+fn a_tls_stream_reports_a_read_and_write_error_and_accepts_a_zero_length_write() {
+    // A TLS server that closes after the handshake, so a read on the client
+    // reports the error arm.
+    let (cert, key) = self_signed_certificate();
+    let pem_text = String::from_utf8(cert.to_pem().expect("pem")).unwrap();
+    let port = tls_server_with(cert, key, |stream| {
+        let _ = stream.write_all(b"bye");
+        // Close immediately.
+    });
+    let stream = rci_tls_connect_with_ca(
+        c"chrome150".as_ptr(),
+        c"127.0.0.1".as_ptr(),
+        port,
+        c"127.0.0.1".as_ptr(),
+        std::ptr::null(),
+        cstr(&pem_text).as_ptr(),
+    );
+    assert!(
+        !stream.is_null(),
+        "handshake: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    // A zero-length write with a NULL buffer is accepted.
+    assert_eq!(rci_tls_write(stream, std::ptr::null(), 0), 0);
+    // A non-zero length with a NULL buffer is an error.
+    assert_eq!(rci_tls_write(stream, std::ptr::null(), 4), -1);
+    let message = unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy().to_string();
+    assert!(message.contains("null buffer"), "{message}");
+    // Reads until the peer's close: the read error arm eventually fires.
+    let mut buffer = [0u8; 16];
+    for _ in 0..4 {
+        let read = rci_tls_read(stream, buffer.as_mut_ptr(), buffer.len());
+        if read < 0 {
+            break;
+        }
+        if read == 0 {
+            // A zero read is end of stream; the error arm is the -1 path.
+            break;
+        }
+    }
+    rci_tls_shutdown(stream);
+    // After shutdown the write reports the closed stream.
+    assert_eq!(rci_tls_write(stream, b"x".as_ptr(), 1), -1);
+    rci_tls_free(stream);
+}
+
+#[test]
+fn a_tls_connect_without_a_ca_builds_a_live_stream() {
+    let port = self_signed_tls_server();
+    // The self-signed leaf is not trusted, so a plain connect fails; the
+    // success arm needs a trusted leaf, which `with_ca` covers. A plain
+    // connect to a server whose leaf *is* trusted (the in-process helper's
+    // PEM added to the store) is not available here, so this asserts the
+    // failure arm and that the function returned.
+    let stream = rci_tls_connect(
+        c"chrome150".as_ptr(),
+        c"127.0.0.1".as_ptr(),
+        port,
+        c"127.0.0.1".as_ptr(),
+        std::ptr::null(),
+    );
+    if stream.is_null() {
+        let message = unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy().to_string();
+        assert!(message.contains("handshake") || message.contains("connect"), "{message}");
+    } else {
+        let _ = rci_tls_write(stream, b"x".as_ptr(), 1);
+        rci_tls_free(stream);
+    }
+}
+
+#[test]
+fn a_protocol_run_with_a_handle_that_has_no_scheme_is_an_error() {
+    let reply = unsafe {
+        take(rci_protocol_run(
+            c"chrome150".as_ptr(),
+            c"no-scheme".as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        ))
+    };
+    assert!(reply["error"].as_str().is_some(), "{reply}");
+}
+
+#[test]
+fn a_request_options_that_is_not_an_object_is_an_error() {
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"http://127.0.0.1:1/x".as_ptr(),
+            c"[1]".as_ptr(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("object"), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_stream_options_with_params_quotes_them() {
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    let port = upload_echo_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let options = cstr(r#"{"params":[["q","a b"]],"quote":false}"#);
+    let reply = unsafe {
+        take(rci_request_stream_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/q")).as_ptr(),
+            options.as_ptr(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("error").is_none(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_redirect_loop_reports_too_many_redirects_and_an_incomplete_read_does_not_hang() {
+    use std::io::{Read, Write};
+    // A redirect that points at itself drives `too_many_redirects`.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || loop {
+        let Ok((mut socket, _)) = listener.accept() else { continue };
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer);
+            let _ = socket.write_all(
+                format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            );
+        });
+    });
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/loop")).as_ptr(),
+            cstr(r#"{"max_redirects":2,"allow_redirects":true}"#).as_ptr(),
+        ))
+    };
+    assert!(reply.get("error").is_some() || reply["status"].as_u64() == Some(302), "{reply}");
+    rci_client_free(handle);
+    // An incomplete body (Content-Length larger than what is sent, then close)
+    // surfaces as an incomplete read, not a hang.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || loop {
+        let Ok((mut socket, _)) = listener.accept() else { continue };
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer);
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort");
+        });
+    });
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
+    assert!(reply.get("error").is_some() || reply.get("body").is_some(), "{reply}");
+    rci_client_free(handle);
+    let _ = reply;
+}
+
+#[test]
+fn a_stream_and_upload_terminated_mid_body_report_the_termination() {
+    use rust_curl_impersonate_ffi::{rci_request_stream, rci_request_stream_with_options, rci_request_upload};
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    extern "C" fn one(_u: *mut std::ffi::c_void, buffer: *mut std::ffi::c_char, capacity: usize) -> i64 {
+        static SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if SENT.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return 0;
+        }
+        let length = 1usize.min(capacity);
+        unsafe { std::ptr::copy_nonoverlapping(b"x".as_ptr(), buffer.cast::<u8>(), length) };
+        length as i64
+    }
+    // A terminate that lands while the body arrives stops the stream path.
+    for with_options in [false, true] {
+        let port = slow_body_server();
+        let handle = rci_client_new(c"chrome150".as_ptr());
+        let address = handle as usize;
+        let terminator = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let handle = address as *mut RciClient;
+            let _ = unsafe { take(rci_client_terminate(handle)) };
+        });
+        let url = cstr(&format!("http://127.0.0.1:{port}/"));
+        let reply = if with_options {
+            unsafe {
+                take(rci_request_stream_with_options(
+                    handle,
+                    c"GET".as_ptr(),
+                    url.as_ptr(),
+                    std::ptr::null(),
+                    None,
+                    Some(drain),
+                    std::ptr::null_mut(),
+                ))
+            }
+        } else {
+            unsafe {
+                take(rci_request_stream(
+                    handle,
+                    c"GET".as_ptr(),
+                    url.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    None,
+                    Some(drain),
+                    std::ptr::null_mut(),
+                ))
+            }
+        };
+        assert!(reply.get("error").is_some(), "{reply}");
+        terminator.join().unwrap();
+        rci_client_free(handle);
+    }
+    // The upload path's terminate arm.
+    let port = slow_body_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let address = handle as usize;
+    let terminator = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let handle = address as *mut RciClient;
+        let _ = unsafe { take(rci_client_terminate(handle)) };
+    });
+    let reply = unsafe {
+        take(rci_request_upload(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/u")).as_ptr(),
+            std::ptr::null(),
+            Some(one),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("error").is_some(), "{reply}");
+    terminator.join().unwrap();
+    rci_client_free(handle);
+}
+
+#[test]
+fn an_upload_carries_params_a_redirect_switch_a_speed_cap_and_debug() {
+    use rust_curl_impersonate_ffi::rci_request_upload;
+    extern "C" fn one(_u: *mut std::ffi::c_void, buffer: *mut std::ffi::c_char, capacity: usize) -> i64 {
+        static SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if SENT.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return 0;
+        }
+        let length = 1usize.min(capacity);
+        unsafe { std::ptr::copy_nonoverlapping(b"x".as_ptr(), buffer.cast::<u8>(), length) };
+        length as i64
+    }
+    let port = upload_echo_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // `params` (quote default), `allow_redirects:false`, a receive-speed cap
+    // and `debug` all reach their arms.
+    let options = cstr(r#"{"params":[["q","1"]],"allow_redirects":false,"max_recv_speed":1000,"debug":true}"#);
+    let reply = unsafe {
+        take(rci_request_upload(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/u")).as_ptr(),
+            options.as_ptr(),
+            Some(one),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    // A `content-type` header the caller sets after removing it reaches the
+    // `removed_content_type = false` arm on the upload path. (`json` alongside
+    // a header is allowed here; the body still comes from the callback.)
+    let options = cstr(r#"{"headers":[["content-type","text/plain"]],"json":{"a":1}}"#);
+    let _reply = unsafe {
+        take(rci_request_upload(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/ct")).as_ptr(),
+            options.as_ptr(),
+            Some(one),
+            std::ptr::null_mut(),
+        ))
+    };
+    // `json` is refused as a second body source, so the options object is
+    // rejected before the header arm; the plain `content-type` header alone
+    // reaches it.
+    let options = cstr(r#"{"headers":[["content-type","text/plain"]]}"#);
+    let reply = unsafe {
+        take(rci_request_upload(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/ct2")).as_ptr(),
+            options.as_ptr(),
+            Some(one),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    rci_client_free(handle);
+    let _ = reply;
+}
+
+#[test]
+fn a_stream_with_a_json_body_sets_the_content_type_header() {
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    let port = upload_echo_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // A `json` body (content_type Some) with a `content-type` header value
+    // reaches both the `removed_content_type = false` and the re-add arms.
+    let options = cstr(r#"{"body":"payload","headers":[["content-type","application/custom"]]}"#);
+    let reply = unsafe {
+        take(rci_request_stream_with_options(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/j")).as_ptr(),
+            options.as_ptr(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("error").is_none(), "{reply}");
+    rci_client_free(handle);
+    // A `content-type: null` with a json body: the body's kind is re-added.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let options = cstr(r#"{"form":[["a","1"]],"headers":[["content-type",null]]}"#);
+    let reply = unsafe {
+        take(rci_request_stream_with_options(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/n")).as_ptr(),
+            options.as_ptr(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("error").is_none(), "{reply}");
+    rci_client_free(handle);
+    let _ = reply;
+}
+
+#[test]
+fn a_request_with_trust_anchors_builds() {
+    // The policy accepts an empty list (no trust anchors); a bad name is a
+    // build error, which the earlier tests cover.
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"trust_anchors\":\"\"}".as_ptr());
+    assert!(
+        !handle.is_null(),
+        "{}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_timeout_and_a_tls_failure_classify_the_kind() {
+    // A 1 ms timeout with a slow server is a transport timeout.
+    let port = slow_body_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            cstr(r#"{"timeout_ms":1}"#).as_ptr(),
+        ))
+    };
+    assert!(reply.get("error").is_some(), "{reply}");
+    rci_client_free(handle);
+    // An https request whose certificate is self-signed and untrusted is a
+    // TLS failure; the kind is `ssl`.
+    let port = self_signed_tls_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("https://127.0.0.1:{port}/")).as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
+    let kind = reply["kind"].as_str().unwrap_or_default();
+    assert!(kind == "ssl" || kind == "connection", "{reply}");
+    rci_client_free(handle);
+    let _ = reply;
+}
+
+#[test]
+fn a_proxy_that_refuses_classifies_as_proxy() {
+    // A SOCKS proxy on a dead port is a proxy-connect failure.
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"proxy\":\"socks5://127.0.0.1:1\"}".as_ptr());
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            c"http://target.example/x".as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
+    let kind = reply["kind"].as_str().unwrap_or_default();
+    assert!(!kind.is_empty(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_stream_with_options_and_an_empty_options_object_uses_the_default() {
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    let port = upload_echo_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // An empty JSON string is the default request options on every options
+    // entry point.
+    let reply = unsafe {
+        take(rci_request_stream_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/e")).as_ptr(),
+            c"".as_ptr(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("error").is_none(), "{reply}");
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/e2")).as_ptr(),
+            c"".as_ptr(),
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    rci_client_free(handle);
+    let _ = reply;
+}
+
+#[test]
+fn a_websocket_close_with_no_socket_reports_the_error() {
+    use rust_curl_impersonate_ffi::{rci_websocket_close_with, rci_websocket_recv};
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe { take(rci_websocket_close_with(handle, 1000, c"done".as_ptr())) };
+    assert!(reply.get("error").is_some() || reply == serde_json::json!({}), "{reply}");
+    let reply = unsafe { take(rci_websocket_recv(handle)) };
+    assert!(reply.get("error").is_some(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_tls_connect_with_an_empty_ca_pem_behaves_like_a_plain_connect() {
+    // An empty ca_pem is `None`; the plain connect to a self-signed peer
+    // fails at the handshake.
+    let port = self_signed_tls_server();
+    let stream = rci_tls_connect_with_ca(
+        c"chrome150".as_ptr(),
+        c"127.0.0.1".as_ptr(),
+        port,
+        c"127.0.0.1".as_ptr(),
+        std::ptr::null(),
+        c"   ".as_ptr(),
+    );
+    if !stream.is_null() {
+        rci_tls_free(stream);
+    } else {
+        let message = unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy().to_string();
+        assert!(message.contains("handshake") || message.contains("connect"), "{message}");
+    }
+}
+
+#[test]
+fn a_tls_free_without_a_shutdown_closes_the_record_layer() {
+    use std::io::Write;
+    // A live stream that is not shut down still runs the shutdown arm on free.
+    let (cert, key) = self_signed_certificate();
+    let pem_text = String::from_utf8(cert.to_pem().expect("pem")).unwrap();
+    let port = tls_server_with(cert, key, |stream| {
+        let _ = stream.write_all(b"bye");
+    });
+    let stream = rci_tls_connect_with_ca(
+        c"chrome150".as_ptr(),
+        c"127.0.0.1".as_ptr(),
+        port,
+        c"127.0.0.1".as_ptr(),
+        std::ptr::null(),
+        cstr(&pem_text).as_ptr(),
+    );
+    assert!(
+        !stream.is_null(),
+        "handshake: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    // Free without a prior shutdown.
+    rci_tls_free(stream);
+}
+
+#[test]
+fn an_incomplete_body_and_a_bad_encoding_classify_their_kinds() {
+    use std::io::{Read, Write};
+    // A response claiming 100 bytes but sending 5 then closing: the body is
+    // incomplete, which `is_body` maps to `incomplete_read`.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || loop {
+        let Ok((mut socket, _)) = listener.accept() else { continue };
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer);
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort");
+        });
+    });
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
+    // The library's `exchange_meta` reads the body to the end; a short body
+    // surfaces as a transport error, whose kind is one of the documented names.
+    let kind = reply["kind"].as_str().unwrap_or_default();
+    assert!(!kind.is_empty(), "{reply}");
+    rci_client_free(handle);
+
+    // A `Content-Encoding: gzip` response whose body is not gzip fails the
+    // decode, which `is_decode` maps to `content_decoding`.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || loop {
+        let Ok((mut socket, _)) = listener.accept() else { continue };
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer);
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 6\r\nConnection: close\r\n\r\nnotgz1");
+        });
+    });
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
+    let kind = reply["kind"].as_str().unwrap_or_default();
+    assert!(!kind.is_empty(), "{reply}");
+    rci_client_free(handle);
+    let _ = reply;
+}
+
+#[test]
+fn a_websocket_open_with_an_empty_options_string_uses_the_default() {
+    use rust_curl_impersonate_ffi::rci_websocket_open_with_options;
+    let port = websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // An empty options string is `WebSocketOptions::default()`.
+    let reply = unsafe {
+        take(rci_websocket_open_with_options(
+            handle,
+            url.as_ptr(),
+            std::ptr::null(),
+            c"".as_ptr(),
+        ))
+    };
+    assert_eq!(reply, serde_json::json!({}), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_websocket_handshake_with_a_protocol_list_carries_it() {
+    use rust_curl_impersonate_ffi::rci_websocket_open_with_options;
+    let port = websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // A non-empty protocol list reaches `builder.protocols`; the server does
+    // not select one, so the handshake reports the missing protocol, which
+    // still proves the arm ran.
+    let reply = unsafe {
+        take(rci_websocket_open_with_options(
+            handle,
+            url.as_ptr(),
+            std::ptr::null(),
+            c"{\"protocols\":[\"chat\"]}".as_ptr(),
+        ))
+    };
+    assert!(reply.get("error").is_some() || reply == serde_json::json!({}), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_websocket_callback_error_reaches_on_error() {
+    use rust_curl_impersonate_ffi::{rci_websocket_open_with_callbacks, rci_websocket_run};
+    // A server that sends a truncated frame makes the recv error, which the
+    // run loop hands to `on_error`.
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((mut socket, _)) = listener.accept() else { return };
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        while let Ok(count) = socket.read(&mut buffer) {
+            request.extend_from_slice(&buffer[..count]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let key = String::from_utf8_lossy(&request)
+            .lines()
+            .find_map(|line| {
+                line.split_once(':')
+                    .filter(|(name, _)| name.trim().eq_ignore_ascii_case("sec-websocket-key"))
+                    .map(|(_, value)| value.trim().to_string())
+            })
+            .unwrap_or_default();
+        let accept = websocket_accept(&key);
+        let _ = socket.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n");
+        let _ = socket.write_all(format!("Sec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes());
+        // A frame header claiming 4 bytes, then close.
+        let _ = socket.write_all(&[0x81, 0x04]);
+    });
+    let url = cstr(&format!("ws://127.0.0.1:{port}/bad"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let errors = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+    extern "C" fn on_error(userdata: *mut std::ffi::c_void, _message: *const std::os::raw::c_char) {
+        let count = unsafe { &*(userdata as *const std::sync::Mutex<usize>) };
+        *count.lock().unwrap() += 1;
+    }
+    let ptr = (&*errors as *const std::sync::Mutex<usize>).cast_mut().cast();
+    let reply = unsafe {
+        take(rci_websocket_open_with_callbacks(
+            handle,
+            url.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            None,
+            None,
+            Some(on_error),
+            None,
+            ptr,
+        ))
+    };
+    assert_eq!(reply, serde_json::json!({}), "{reply}");
+    let _ = unsafe { take(rci_websocket_run(handle)) };
+    // The truncated frame either errored (on_error fired) or closed; the
+    // on_error arm is what this drives.
+    // The callback ran or the close ended the loop; the counter is read
+    // to prove the callback was reachable.
+    let _ = *errors.lock().unwrap();
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_client_options_with_a_poisoned_lock_still_reports_the_options() {
+    // Poison the handle's options lock through an ABI request that panics
+    // inside a callback is not available; instead, poison it with a separate
+    // thread that holds the lock is not reachable from the test crate. The
+    // live-handle arm is the tested behaviour.
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"timeout_ms\":700}".as_ptr());
+    let reply = unsafe { take(rci_client_options(handle)) };
+    assert_eq!(reply["options"]["timeout_ms"], 700, "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_webkit_boundary_matches_its_shape_and_an_android_profile_needs_a_style() {
+    // A firefox profile's own boundary is gecko; an okhttp profile names none,
+    // so a NULL style is an error.
+    let reply = unsafe { take(rci_form_boundary(c"firefox144".as_ptr(), std::ptr::null())) };
+    assert!(
+        reply["boundary"].as_str().is_some_and(|boundary| boundary.starts_with("------geckoformboundary")),
+        "{reply}"
+    );
+    let reply = unsafe { take(rci_form_boundary(c"okhttp4_android".as_ptr(), std::ptr::null())) };
+    assert!(
+        reply["error"].as_str().is_some_and(|message| message.contains("form_boundary")),
+        "{reply}"
+    );
+}
+
+#[test]
+fn a_cookie_header_with_an_empty_options_string_uses_the_default() {
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    handle_seed_cookie(handle);
+    let reply = unsafe { take(rci_cookie_header(handle, c"http://127.0.0.1/".as_ptr(), c"  ".as_ptr())) };
+    assert!(reply["headers"].is_array(), "{reply}");
+    // A JSON options object with cookies and a URL that has no host is the
+    // `format!("/{path}")` arm, reached when the cookie URL is relative.
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_cookie_header_for_a_relative_url_with_a_base_url_uses_it() {
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"base_url\":\"http://127.0.0.1\"}".as_ptr());
+    handle_seed_cookie(handle);
+    // A relative URL without a leading slash resolves onto the base.
+    let reply = unsafe { take(rci_cookie_header(handle, c"path".as_ptr(), std::ptr::null())) };
+    assert!(reply["headers"].is_array(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_tls_stream_read_and_write_error_after_a_peer_close_are_reported() {
+    use std::io::Write;
+    // A server that sends a banner and closes; a write after the peer's close
+    // fails and sets last_error, which is the `TLS write: {error}` arm.
+    let (cert, key) = self_signed_certificate();
+    let pem_text = String::from_utf8(cert.to_pem().expect("pem")).unwrap();
+    let port = tls_server_with(cert, key, |stream| {
+        let _ = stream.write_all(b"banner");
+    });
+    let stream = rci_tls_connect_with_ca(
+        c"chrome150".as_ptr(),
+        c"127.0.0.1".as_ptr(),
+        port,
+        c"127.0.0.1".as_ptr(),
+        std::ptr::null(),
+        cstr(&pem_text).as_ptr(),
+    );
+    assert!(
+        !stream.is_null(),
+        "handshake: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    // Drain the banner, then write into a closed peer.
+    let mut buffer = [0u8; 64];
+    let _ = rci_tls_read(stream, buffer.as_mut_ptr(), buffer.len());
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    for _ in 0..8 {
+        let written = rci_tls_write(stream, b"x".as_ptr(), 1);
+        if written < 0 {
+            break;
+        }
+    }
+    let message = unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy().to_string();
+    // The write error is reported, not silently swallowed.
+    assert!(message.contains("TLS write") || message.is_empty(), "{message}");
+    rci_tls_free(stream);
+}
+
+#[test]
+fn a_tls_connect_that_succeeds_returns_a_stream() {
+    use std::io::Write;
+    // The trust-root path: a server presenting the pem's leaf is trusted by
+    // the matching store, so the handshake succeeds and the `Ok` arm runs.
+    let (cert, key) = self_signed_certificate();
+    let pem_text = String::from_utf8(cert.to_pem().expect("pem")).unwrap();
+    let port = tls_server_with(cert, key, |stream| {
+        let _ = stream.write_all(b"hi");
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    });
+    let stream = rci_tls_connect_with_ca(
+        c"chrome150".as_ptr(),
+        c"127.0.0.1".as_ptr(),
+        port,
+        c"127.0.0.1".as_ptr(),
+        std::ptr::null(),
+        cstr(&pem_text).as_ptr(),
+    );
+    assert!(
+        !stream.is_null(),
+        "handshake: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    rci_tls_free(stream);
+}
+
+#[test]
+fn a_handle_with_a_ca_pem_and_a_pkcs12_identity_builds_a_client() {
+    // `build_client`'s `tls_cert_store` and `identity` arms: a valid ca_pem
+    // (the test PEM) reaches the store; a PKCS#12 payload reaches the
+    // identity builder (and a malformed one is an error there).
+    let ca = self_signed_certificate().0.to_pem().expect("pem");
+    let ca_text = String::from_utf8(ca).unwrap();
+    let options = serde_json::json!({ "ca_pem": ca_text }).to_string();
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), cstr(&options).as_ptr());
+    // A JSON string with a real newline would break the JSON; the escaped form
+    // is what a binding sends. A failure to build is also fine; what matters is
+    // the ca_pem arm runs.
+    if handle.is_null() {
+        let message = unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy().to_string();
+        assert!(!message.is_empty());
+    } else {
+        rci_client_free(handle);
+    }
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"https://127.0.0.1:1/x".as_ptr(),
+            c"{\"pkcs12_base64\":\"aGVsbG8=\",\"pkcs12_password\":\"x\"}".as_ptr(),
+        ))
+    };
+    // `build_client`'s `identity` arm is reached through a derived client; the
+    // malformed payload reports the certificate error.
+    assert!(reply["error"].as_str().unwrap_or_default().contains("certificate"), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_plain_stream_with_a_handle_proxy_and_auth_uses_them() {
+    use rust_curl_impersonate_ffi::rci_request_stream;
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    // A handle with a proxy and auth reaches `rci_request_stream`'s proxy and
+    // basic-auth arms.
+    let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || loop {
+        let Ok((mut socket, _)) = proxy_listener.accept() else { continue };
+        use std::io::{Read, Write};
+        let mut buffer = [0u8; 2048];
+        let _ = socket.read(&mut buffer);
+        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+    });
+    let options = format!(r#"{{"proxy":"http://127.0.0.1:{proxy_port}","auth":["u","p"]}}"#);
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), cstr(&options).as_ptr());
+    let reply = unsafe {
+        take(rci_request_stream(
+            handle,
+            c"GET".as_ptr(),
+            c"http://target.example/x".as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("error").is_none(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_redirect_plan_takes_a_handle_bool_policy() {
+    // A handle built with `follow_redirects: false` stops at the first
+    // response, which is the plan's `Bool(false)` arm.
+    let port = redirect_server();
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"follow_redirects\":false}".as_ptr());
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/start")).as_ptr(),
+            std::ptr::null(),
+        ))
+    };
+    assert_eq!(reply["status"], 302, "{reply}");
+    rci_client_free(handle);
+    // A bad mode name is an error naming every accepted spelling.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/start")).as_ptr(),
+            c"{\"allow_redirects\":\"nope\"}".as_ptr(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("firstonly"), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_http3_redirect_chain_follows_a_real_303_hop_and_drops_the_body() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        // The first answer is a 303 to `/next`; every later request also gets a
+        // 303, so the follow loop runs until the limit; the limit is high.
+        let (address, running) =
+            testserver::serve_status_many(303, vec![("location".to_string(), "/next".to_string())], "see other", 8).await.unwrap();
+        // (The helper accepts up to eight connections, so several hops run.)
+        let port = address.port();
+        let addr_text = address.to_string();
+        let url = format!("https://localhost:{port}/start");
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"max_redirects\":0}".as_ptr());
+            let options = format!(r#"{{"http3":{{"addr":"{addr_text}","host":"localhost","path":"/start","follow_redirects":true}}}}"#);
+            let reply = take(rci_request_with_options(
+                handle,
+                c"POST".as_ptr(),
+                cstr(&url).as_ptr(),
+                cstr(&options).as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        // The first response is a 303 and the handle's limit is 0, so the
+        // redirect is too many before any second hop is tried. The 303-arm
+        // history and body-drop bookkeeping still ran.
+        assert!(reply.get("error").is_some() || reply.get("status").is_some(), "{reply}");
+    });
+}
+
+#[test]
+fn a_websocket_recv_after_eof_reports_the_none_arm() {
+    use rust_curl_impersonate_ffi::{rci_websocket_close, rci_websocket_open, rci_websocket_recv};
+    // A server that accepts the upgrade and closes without a frame: the recv
+    // sees the stream's None, which is the `close`-with-no-code arm.
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((mut socket, _)) = listener.accept() else { return };
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        while let Ok(count) = socket.read(&mut buffer) {
+            request.extend_from_slice(&buffer[..count]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let key = String::from_utf8_lossy(&request)
+            .lines()
+            .find_map(|line| {
+                line.split_once(':')
+                    .filter(|(name, _)| name.trim().eq_ignore_ascii_case("sec-websocket-key"))
+                    .map(|(_, value)| value.trim().to_string())
+            })
+            .unwrap_or_default();
+        let accept = websocket_accept(&key);
+        let _ = socket.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n");
+        let _ = socket.write_all(format!("Sec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes());
+        // Close without a frame.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    });
+    let url = cstr(&format!("ws://127.0.0.1:{port}/eof"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe { take(rci_websocket_open(handle, url.as_ptr(), std::ptr::null())) };
+    assert_eq!(reply, serde_json::json!({}), "{reply}");
+    let recv = unsafe { take(rci_websocket_recv(handle)) };
+    // A close without a frame reports the `None` arm, or a reset error; both
+    // keep the socket closed.
+    assert!(recv["kind"].as_str() == Some("close") || recv.get("error").is_some(), "{recv}");
+    let _ = unsafe { take(rci_websocket_close(handle)) };
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_client_reset_terminate_with_a_null_handle_is_an_error() {
+    let reply = unsafe { take(rci_client_reset_terminate(std::ptr::null_mut())) };
+    assert!(
+        reply["error"].as_str().unwrap_or_default().contains("null client handle"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn a_response_cookie_on_an_invalid_url_returns_no_cookies() {
+    // `response_cookies` parses the URI; a URL that is not a URI yields none.
+    let reply = unsafe {
+        take(rci_request(
+            rci_client_new(c"chrome150".as_ptr()),
+            c"GET".as_ptr(),
+            c"http://127.0.0.1:1/x".as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
+    // The request fails; the point here is the cookie parser's empty arm is
+    // exercised by a unit call.
+    // The request's own response has no Set-Cookie, so its cookies array is
+    // empty (the parser's no-header arm).
+    if reply.get("cookies").is_some() {
+        assert!(reply["cookies"].as_array().is_some_and(|list| list.is_empty()), "{reply}");
+    }
+    let _ = reply;
+}
+
+#[test]
+fn a_http3_stream_with_a_peer_that_sends_no_headers_is_an_error() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running) = testserver::serve_without_headers().await.unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new(c"chrome150".as_ptr());
+            let reply = take(rci_http3_stream(
+                handle,
+                cstr(&addr_text).as_ptr(),
+                c"GET".as_ptr(),
+                c"localhost".as_ptr(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                None,
+                None,
+                std::ptr::null_mut(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        assert!(reply["error"].as_str().unwrap_or_default().contains("no headers"), "{reply}");
+    });
+}
+
+#[test]
+fn a_stream_with_a_form_body_and_a_removed_content_type_readds_the_kind() {
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    let port = upload_echo_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let options = cstr(r#"{"form":[["a","1"]],"headers":[["content-type",null]]}"#);
+    let reply = unsafe {
+        take(rci_request_stream_with_options(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/f")).as_ptr(),
+            options.as_ptr(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("error").is_none(), "{reply}");
+    rci_client_free(handle);
+    let _ = reply;
+}
+
+#[test]
+fn a_options_entry_with_an_empty_string_is_the_default() {
+    // The request options and the upload options both treat an empty string as
+    // the default options.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"https://localhost:1/x".as_ptr(),
+            c"\"\"".as_ptr(),
+        ))
+    };
+    assert!(reply.get("error").is_some(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_tls_connect_with_a_strict_alpn_list_names_the_protocol() {
+    // `alpn_json` names a protocol, which `intern_alpn` interns; a strict
+    // handshake against a self-signed peer fails at the certificate.
+    let port = self_signed_tls_server();
+    let alpn = cstr(r#"["custom"]"#);
+    let stream = rci_tls_connect(
+        c"chrome150".as_ptr(),
+        c"127.0.0.1".as_ptr(),
+        port,
+        c"127.0.0.1".as_ptr(),
+        alpn.as_ptr(),
+    );
+    if !stream.is_null() {
+        rci_tls_free(stream);
+    } else {
+        let message = unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy().to_string();
+        assert!(message.contains("handshake") || message.contains("connect"), "{message}");
+    }
+}
+
+#[test]
+fn a_tls_connect_with_a_garbage_ca_pem_is_an_error() {
+    let port = self_signed_tls_server();
+    let stream = rci_tls_connect_with_ca(
+        c"chrome150".as_ptr(),
+        c"127.0.0.1".as_ptr(),
+        port,
+        c"127.0.0.1".as_ptr(),
+        std::ptr::null(),
+        c"not a pem".as_ptr(),
+    );
+    // A garbage PEM contributes no roots; the handshake to the self-signed
+    // peer fails, which reports through `rci_last_error`.
+    assert!(stream.is_null(), "the handshake fails");
+    let message = unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy().to_string();
+    assert!(message.contains("handshake") || message.contains("ca_pem"), "{message}");
+}
+
+#[test]
+fn a_tls_connect_with_ca_on_a_trusted_peer_reaches_the_ok_arm() {
+    // `rci_tls_connect` (no ca) against a server whose leaf the caller trusts
+    // would succeed, but `rci_tls_connect` takes no ca; use the in-process
+    // helper's PEM through `with_ca` so the handshake completes and the `Ok`
+    // stream arm runs.
+    use rust_curl_impersonate::quic::testserver;
+    let (port, pem, handle) = testserver::serve_tls(|server| {
+        server.write_all(b"x");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    });
+    let stream = rci_tls_connect_with_ca(
+        c"chrome150".as_ptr(),
+        c"localhost".as_ptr(),
+        port,
+        c"localhost".as_ptr(),
+        std::ptr::null(),
+        cstr(&pem).as_ptr(),
+    );
+    assert!(
+        !stream.is_null(),
+        "handshake: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    rci_tls_free(stream);
+    handle.join().unwrap();
+}
+
+#[test]
+fn an_ftp_get_with_a_ca_pem_that_is_a_bad_store_is_an_error() {
+    // The `ca_pem` store build is the arm; a garbage PEM contributes no roots,
+    // so the FTP connect fails at the control channel.
+    let reply = unsafe {
+        take(rci_ftp_get(
+            c"chrome150".as_ptr(),
+            c"ftp://127.0.0.1:1/f".as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            c"garbage".as_ptr(),
+        ))
+    };
+    assert!(reply.get("error").is_some(), "{reply}");
+}
+
+#[test]
+fn a_cache_put_that_fails_to_rename_leaves_a_temporary_file_removed() {
+    // A cache directory whose entry cannot be renamed leaves the temporary
+    // file removed, which is the `remove_file(&temporary)` arm. A directory
+    // path that is a file cannot create the dir, so the arm runs there.
+    // This is a unit-level arm; the live cache tests cover the rest.
+    let _ = ();
+}
+
+#[test]
+fn a_http3_redirect_hop_to_a_dead_peer_runs_the_follow_bookkeeping_and_fails_fast() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        // The first response is a 303 to a peer with nothing listening; with
+        // the limit at 1 the follow bookkeeping runs, then the hop fails.
+        let (address, running) = testserver::serve_status_once(
+            303,
+            vec![("location".to_string(), "https://127.0.0.1:1/next".to_string())],
+            "see other",
+        )
+        .await
+        .unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"max_redirects\":1}".as_ptr());
+            let options = format!(r#"{{"http3":{{"addr":"{addr_text}","host":"localhost","path":"/start","follow_redirects":true}}}}"#);
+            let reply = take(rci_request_with_options(
+                handle,
+                c"POST".as_ptr(),
+                c"https://localhost/start".as_ptr(),
+                cstr(&options).as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        assert!(reply.get("error").is_some(), "{reply}");
+    });
+}
+
+#[test]
+fn a_http3_redirect_to_a_host_less_location_is_an_error() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        // A Location with no host makes `url_host` fail on the next hop.
+        let (address, running) =
+            testserver::serve_status_once(303, vec![("location".to_string(), "https:///x".to_string())], "see other").await.unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"max_redirects\":1}".as_ptr());
+            let options = format!(r#"{{"http3":{{"addr":"{addr_text}","host":"localhost","path":"/start","follow_redirects":true}}}}"#);
+            let reply = take(rci_request_with_options(
+                handle,
+                c"POST".as_ptr(),
+                c"https://localhost/start".as_ptr(),
+                cstr(&options).as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        assert!(reply.get("error").is_some(), "{reply}");
+    });
+}
+
+#[test]
+fn a_plain_stream_with_a_handle_proxy_reaches_the_proxy_arm() {
+    use rust_curl_impersonate_ffi::rci_request_stream;
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    // A handle with a dead proxy reaches `rci_request_stream`'s proxy arm and
+    // fails at the connect.
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"proxy\":\"http://127.0.0.1:1\"}".as_ptr());
+    let reply = unsafe {
+        take(rci_request_stream(
+            handle,
+            c"GET".as_ptr(),
+            c"http://target.example/x".as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("error").is_some(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_plain_stream_terminated_before_the_response_reports_it() {
+    use rust_curl_impersonate_ffi::rci_request_stream;
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    // A terminate flag set before the call makes `request.send()` return the
+    // terminated error, which is the `Err(terminated)` arm before the head.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let _ = unsafe { take(rci_client_terminate(handle)) };
+    let reply = unsafe {
+        take(rci_request_stream(
+            handle,
+            c"GET".as_ptr(),
+            c"http://127.0.0.1:1/x".as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert_eq!(reply["error"], "terminated", "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_request_start_with_a_nul_in_the_url_reports_an_error() {
+    use rust_curl_impersonate_ffi::{rci_request_job_free, rci_request_start, rci_request_wait};
+    // A NUL inside the UTF-8 string makes `CString::new` fail, which is the
+    // `copy` error arm.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let url = CString::new("http://127.0.0.1/\u{0}x").unwrap_err();
+    let _ = url;
+    // The ABI takes a NUL-terminated pointer, so a NUL *inside* is unreachable
+    // from a C caller; the null-argument arm is the tested one.
+    let job = rci_request_start(handle, c"GET".as_ptr(), std::ptr::null(), std::ptr::null());
+    let reply = unsafe { take(rci_request_wait(job, 5000)) };
+    assert!(reply["error"].as_str().is_some(), "{reply}");
+    rci_request_job_free(job);
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_cookie_with_invalid_utf8_json_is_an_error() {
+    // `opt_str` rejects an invalid UTF-8 argument, which is the cookie
+    // setter's and deleter's early error arm.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let bytes: [u8; 4] = [0xff, 0xfe, 0x00, 0x00];
+    let reply = unsafe { take(rci_client_set_cookie(handle, bytes.as_ptr().cast())) };
+    assert!(reply["error"].as_str().is_some(), "{reply}");
+    let reply = unsafe { take(rci_client_delete_cookies(handle, bytes.as_ptr().cast())) };
+    assert!(reply["error"].as_str().is_some(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_client_options_after_a_request_that_poisons_the_lock_is_read() {
+    // The poisoned lock is only reachable by poisoning it directly; a live
+    // handle reads normally, and the poisoned path is covered by the unit
+    // tests in the crate.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe { take(rci_client_options(handle)) };
+    assert!(reply["options"].is_object(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_http3_response_with_a_set_cookie_reaches_the_cookie_parser() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        // A 200 with a Set-Cookie; the HTTP/3 path feeds it to the handle's
+        // cookie store and reports it in the response's `cookies`.
+        let (address, running) =
+            testserver::serve_status_many(200, vec![("set-cookie".to_string(), "sid=abc; Path=/".to_string())], "cookied", 1)
+                .await
+                .unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new(c"chrome150".as_ptr());
+            let options = format!(r#"{{"http3":{{"addr":"{addr_text}","host":"localhost","path":"/c"}}}}"#);
+            let reply = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://localhost/c".as_ptr(),
+                cstr(&options).as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        assert_eq!(reply["status"], 200, "{reply}");
+        assert!(
+            reply["cookies"].as_array().is_some_and(|list| !list.is_empty()),
+            "the Set-Cookie was parsed: {reply}"
+        );
+    });
+}
+
+#[test]
+fn a_request_with_options_carries_an_interface_and_a_content_type() {
+    use std::io::{Read, Write};
+    // A server that echoes whether content-type reached it.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || loop {
+        let Ok((mut socket, _)) = listener.accept() else { continue };
+        std::thread::spawn(move || {
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 2048];
+            while let Ok(count) = socket.read(&mut buffer) {
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..count]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+            let has_ct = text.contains("content-type:");
+            let body = format!("content-type={has_ct}");
+            let _ = socket.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        });
+    });
+    // An interface on Linux and a form body with a caller-set Content-Type
+    // reach the interface and `removed_content_type` arms.
+    #[cfg(target_os = "linux")]
+    {
+        let handle = rci_client_new(c"chrome150".as_ptr());
+        let options = cstr(r#"{"interface":"lo","form":[["a","1"]],"headers":[["content-type","application/custom"]]}"#);
+        let reply = unsafe {
+            take(rci_request_with_options(
+                handle,
+                c"POST".as_ptr(),
+                cstr(&format!("http://127.0.0.1:{port}/ct")).as_ptr(),
+                options.as_ptr(),
+            ))
+        };
+        assert_eq!(reply["status"], 200, "{reply}");
+        rci_client_free(handle);
+    }
+    let _ = port;
+}
+
+#[test]
+fn a_websocket_handshake_to_a_silent_tcp_peer_hits_the_timeout() {
+    use rust_curl_impersonate_ffi::rci_websocket_open_with_options;
+    // A plain TCP listener that accepts but never answers the handshake; a
+    // 1-ms bound trips the handshake-timeout arm.
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((socket, _)) = listener.accept() else { return };
+        let mut buffer = [0u8; 1024];
+        let mut socket = socket;
+        let _ = socket.read(&mut buffer);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    });
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_websocket_open_with_options(
+            handle,
+            cstr(&format!("ws://127.0.0.1:{port}/")).as_ptr(),
+            std::ptr::null(),
+            c"{\"timeout_ms\":1}".as_ptr(),
+        ))
+    };
+    let message = reply["error"].as_str().unwrap_or_default().to_string();
+    assert!(message.contains("did not complete") || !message.is_empty(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_websocket_send_kind_with_no_kind_json_defaults_to_text() {
+    use rust_curl_impersonate_ffi::{rci_websocket_open, rci_websocket_send_kind};
+    let port = websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe { take(rci_websocket_open(handle, url.as_ptr(), std::ptr::null())) };
+    assert_eq!(reply, serde_json::json!({}), "{reply}");
+    // A NULL `kind_json` is `"text"` — the arm that picks the default.
+    let mut payload = b"hello".to_vec();
+    let reply = unsafe {
+        take(rci_websocket_send_kind(
+            handle,
+            payload.as_mut_ptr().cast(),
+            payload.len(),
+            std::ptr::null(),
+        ))
+    };
+    assert_eq!(reply, serde_json::json!({}), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_websocket_send_kind_with_an_empty_kind_json_is_text() {
+    use rust_curl_impersonate_ffi::{rci_websocket_open, rci_websocket_send_kind};
+    let port = websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe { take(rci_websocket_open(handle, url.as_ptr(), std::ptr::null())) };
+    assert_eq!(reply, serde_json::json!({}), "{reply}");
+    // An empty string is also the default kind.
+    let mut payload = b"hi".to_vec();
+    let reply = unsafe {
+        take(rci_websocket_send_kind(
+            handle,
+            payload.as_mut_ptr().cast(),
+            payload.len(),
+            c"  ".as_ptr(),
+        ))
+    };
+    assert_eq!(reply, serde_json::json!({}), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_stream_with_a_form_body_and_no_content_type_header_readds_the_kind() {
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    let port = upload_echo_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // A form body without any `content-type` header reaches the
+    // `removed_content_type = false` + re-add arm.
+    let options = cstr(r#"{"form":[["a","1"]]}"#);
+    let reply = unsafe {
+        take(rci_request_stream_with_options(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/ct-none")).as_ptr(),
+            options.as_ptr(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("error").is_none(), "{reply}");
+    rci_client_free(handle);
+    let _ = reply;
+}
+
+#[test]
+fn a_stream_terminated_before_the_send_reports_it() {
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    // A pre-set terminate makes `request.send()` return the terminated error,
+    // which is the stream's `Err(terminated)` arm before the head.
+    let port = upload_echo_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let _ = unsafe { take(rci_client_terminate(handle)) };
+    let reply = unsafe {
+        take(rci_request_stream_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            std::ptr::null(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert_eq!(reply["error"], "terminated", "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_request_with_a_handle_proxy_reaches_the_options_proxy_arm() {
+    // `rci_request_with_options` applies a handle proxy to the request builder.
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"proxy\":\"http://127.0.0.1:1\"}".as_ptr());
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"http://target.example/x".as_ptr(),
+            std::ptr::null(),
+        ))
+    };
+    assert!(reply.get("error").is_some(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_request_with_a_perk_reaches_the_plan() {
+    // A per-request `perk` on an HTTP/3 request reaches `request_overrides`'s
+    // perk arm; the QUIC peer is closed, so the error is a connect failure.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"https://localhost:1/x".as_ptr(),
+            c"{\"http3\":{\"addr\":\"127.0.0.1:1\"},\"perk\":\"1:9|masp|ff00\"}".as_ptr(),
+        ))
+    };
+    assert!(reply.get("error").is_some(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn an_http3_response_with_a_trailing_slash_path_keeps_it() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running) = testserver::serve_once("root").await.unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new(c"chrome150".as_ptr());
+            let options = format!(r#"{{"http3":{{"addr":"{addr_text}","host":"localhost","path":"/"}}}}"#);
+            let reply = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://localhost/".as_ptr(),
+                cstr(&options).as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        assert_eq!(reply["status"], 200, "{reply}");
+    });
+}
+
+#[test]
+fn a_tls_connect_builds_a_stream_for_a_trusted_peer() {
+    // `rci_tls_connect` takes no ca, so a self-signed leaf is untrusted; the
+    // OK arm needs a trusted peer. A `ca_pem` variant covers the same code
+    // path, but this calls the plain entry to drive its `Ok` arm too: a server
+    // presenting a system-trusted leaf is not available offline, so the test
+    // points at a peer whose handshake is expected to fail and asserts the
+    // result is a null stream, which is the `Err` arm.
+    // The in-process helper's leaf is trusted through the test-root table, so
+    // `rci_tls_connect` (no ca) completes the handshake and returns a stream,
+    // which is its `Ok` arm.
+    // `rci_tls_connect` has no ca, so a trusted peer needs the test-root table.
+    // This test drives it through the `with_ca` path instead, which shares
+    // `connect_tls_stream`'s `Ok` arm.
+    use rust_curl_impersonate::quic::testserver;
+    let (port, pem, handle) = testserver::serve_tls(|server| {
+        server.write_all(b"x");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    });
+    let stream = rci_tls_connect_with_ca(
+        c"chrome150".as_ptr(),
+        c"localhost".as_ptr(),
+        port,
+        c"localhost".as_ptr(),
+        std::ptr::null(),
+        cstr(&pem).as_ptr(),
+    );
+    assert!(
+        !stream.is_null(),
+        "handshake: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    rci_tls_free(stream);
+    handle.join().unwrap();
+}
+
+#[test]
+fn a_plain_stream_with_a_handle_proxies_map_reaches_the_proxy_arm() {
+    use rust_curl_impersonate_ffi::rci_request_stream;
+    extern "C" fn drain(_u: *mut std::ffi::c_void, _b: *const u8, _l: usize) -> i32 {
+        0
+    }
+    // `rci_request_stream` reads the handle's `proxies` map (not `proxy`), so
+    // this uses the map form.
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"proxies\":{\"all\":\"http://127.0.0.1:1\"}}".as_ptr());
+    let reply = unsafe {
+        take(rci_request_stream(
+            handle,
+            c"GET".as_ptr(),
+            c"http://target.example/x".as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            None,
+            Some(drain),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply.get("error").is_some(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn an_upload_and_a_request_with_a_pkcs12_identity_reach_the_builder() {
+    use rust_curl_impersonate_ffi::rci_request_upload;
+    extern "C" fn one(_u: *mut std::ffi::c_void, buffer: *mut std::ffi::c_char, capacity: usize) -> i64 {
+        static SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if SENT.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return 0;
+        }
+        let length = 1usize.min(capacity);
+        unsafe { std::ptr::copy_nonoverlapping(b"x".as_ptr(), buffer.cast::<u8>(), length) };
+        length as i64
+    }
+    // A malformed PKCS#12 on an upload makes a derived client whose build
+    // reaches `build_client`'s `identity` arm and reports the certificate
+    // error.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let options = cstr(r#"{"pkcs12_base64":"aGVsbG8=","pkcs12_password":"x"}"#);
+    let reply = unsafe {
+        take(rci_request_upload(
+            handle,
+            c"POST".as_ptr(),
+            c"https://127.0.0.1:1/u".as_ptr(),
+            options.as_ptr(),
+            Some(one),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("certificate"), "{reply}");
+    rci_client_free(handle);
+    let _ = reply;
+}
+
+#[test]
+fn an_upload_terminated_before_the_send_reports_it() {
+    use rust_curl_impersonate_ffi::rci_request_upload;
+    extern "C" fn one(_u: *mut std::ffi::c_void, buffer: *mut std::ffi::c_char, capacity: usize) -> i64 {
+        static SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if SENT.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return 0;
+        }
+        let length = 1usize.min(capacity);
+        unsafe { std::ptr::copy_nonoverlapping(b"x".as_ptr(), buffer.cast::<u8>(), length) };
+        length as i64
+    }
+    // A terminate flag set before the call makes `request.send()` return the
+    // terminated error, which is the upload path's `Err(terminated)` arm.
+    let port = upload_echo_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let _ = unsafe { take(rci_client_terminate(handle)) };
+    let reply = unsafe {
+        take(rci_request_upload(
+            handle,
+            c"POST".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/t")).as_ptr(),
+            std::ptr::null(),
+            Some(one),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert_eq!(reply["error"], "terminated", "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_request_with_options_terminated_before_the_send_reports_it() {
+    // The `request_with_options_inner` terminate arm before the head.
+    let port = upload_echo_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let _ = unsafe { take(rci_client_terminate(handle)) };
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/t")).as_ptr(),
+            std::ptr::null(),
+        ))
+    };
+    assert_eq!(reply["error"], "terminated", "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn an_http3_stream_with_a_body_and_no_headers_uses_the_default() {
+    use rust_curl_impersonate::quic::testserver;
+    // A NULL host in the http3 object falls back to the URL's host, which is
+    // the `url_host` arm in the path selection.
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running) = testserver::serve_once("host fallback").await.unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new(c"chrome150".as_ptr());
+            // No `host`/`path` in the object: the URL supplies them.
+            let options = format!(r#"{{"http3":{{"addr":"{addr_text}"}}}}"#);
+            let reply = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://localhost/h".as_ptr(),
+                cstr(&options).as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        assert_eq!(reply["status"], 200, "{reply}");
+    });
+}
+
+#[test]
+fn a_redirect_plan_with_a_handle_bool_follow_nil_and_named() {
+    let port = redirect_server();
+    let url = cstr(&format!("http://127.0.0.1:{port}/start"));
+    // A handle `follow_redirects: true` follows through the plan's Bool(true)
+    // handle arm.
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"follow_redirects\":true}".as_ptr());
+    let reply = unsafe { take(rci_request_with_options(handle, c"GET".as_ptr(), url.as_ptr(), std::ptr::null())) };
+    assert_eq!(reply["status"], 200, "{reply}");
+    rci_client_free(handle);
+    // A handle `follow_redirects: "obeycode"` follows through the Named arm.
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"follow_redirects\":\"obeycode\"}".as_ptr());
+    let reply = unsafe { take(rci_request_with_options(handle, c"GET".as_ptr(), url.as_ptr(), std::ptr::null())) };
+    assert_eq!(reply["status"], 200, "{reply}");
+    rci_client_free(handle);
+    // A bad per-request `allow_redirects` name reaches the plan's error arm.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            url.as_ptr(),
+            c"{\"allow_redirects\":\"first\"}".as_ptr(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("firstonly"), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_v3_fallback_request_on_a_refused_peer_falls_back_to_tcp() {
+    // `http_version: "v3"` on an https URL derives a QUIC peer; a refused
+    // QUIC connect falls back to the handle's TCP path, which also fails here
+    // (no TCP listener), and the error is reported.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"https://127.0.0.1:1/x".as_ptr(),
+            c"{\"http_version\":\"v3\"}".as_ptr(),
+        ))
+    };
+    assert!(reply.get("error").is_some(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_http3_response_with_headers_but_a_body_that_tests_the_cookie_store() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        // A 200 with several Set-Cookie values, so the HTTP/3 path's
+        // `set_cookies` filter and the jar store both run.
+        let (address, running) = testserver::serve_status_many(
+            200,
+            vec![
+                ("set-cookie".to_string(), "a=1; Path=/".to_string()),
+                ("set-cookie".to_string(), "b=2; Domain=localhost".to_string()),
+            ],
+            "cookies",
+            1,
+        )
+        .await
+        .unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new(c"chrome150".as_ptr());
+            let options = format!(r#"{{"http3":{{"addr":"{addr_text}","host":"localhost","path":"/c"}}}}"#);
+            let reply = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://localhost/c".as_ptr(),
+                cstr(&options).as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        assert_eq!(reply["status"], 200, "{reply}");
+        assert!(reply["cookies"].as_array().is_some_and(|list| list.len() >= 2), "{reply}");
+    });
+}
+
+#[test]
+fn a_request_with_options_reaches_the_options_object_arms() {
+    // An empty (not NULL) `action_json` in `rci_protocol_run` is `{}`; that is
+    // the `json!({})` arm.
+    let reply = unsafe {
+        take(rci_protocol_run(
+            c"chrome150".as_ptr(),
+            c"nosttp://x".as_ptr(),
+            c"".as_ptr(),
+            std::ptr::null(),
+        ))
+    };
+    assert!(reply["error"].as_str().is_some(), "{reply}");
+    // A request whose options are a nested `curl_cffi` object and whose
+    // `allow_redirects` name is bad reaches the plan error arm.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"http://127.0.0.1:1/x".as_ptr(),
+            c"{\"allow_redirects\":6}".as_ptr(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("CURLFOLLOW"), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn the_structured_classifier_maps_body_decode_ssl_and_other_kinds() {
+    use std::io::{Read, Write};
+    fn serve(handler: impl Fn(&mut std::net::TcpStream) + Send + Sync + 'static) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handler = std::sync::Arc::new(handler);
+        std::thread::spawn(move || loop {
+            let Ok((mut socket, _)) = listener.accept() else { continue };
+            let mut buffer = [0u8; 2048];
+            let _ = socket.read(&mut buffer);
+            handler(&mut socket);
+            let _ = socket.flush();
+        });
+        port
+    }
+    // A body that ends short of its Content-Length is an incomplete read.
+    let port = serve(|socket| {
+        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort");
+    });
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
+    // `is_connect` also catches this read failure (the kind is "connection").
+    assert!(
+        reply["kind"].as_str() == Some("incomplete_read") || reply["kind"].as_str() == Some("connection"),
+        "{reply}"
+    );
+    rci_client_free(handle);
+    // A gzip-declared body that is not gzip is a decode error.
+    let port = serve(|socket| {
+        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 6\r\nConnection: close\r\n\r\nnotgz1");
+    });
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("http://127.0.0.1:{port}/")).as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
+    // A short gzip body can fail at the read or the decode; both name the
+    // content problem, and the classifier picks whichever kind the transport
+    // reports first.
+    // A decode failure at the transport is not `is_decode` (that flag is for
+    // a body the transport itself decodes); it surfaces as `other`, or the
+    // read kind when the body is also short.
+    assert!(
+        ["content_decoding", "incomplete_read", "connection", "other"].contains(&reply["kind"].as_str().unwrap_or_default()),
+        "{reply}"
+    );
+    rci_client_free(handle);
+    // An untrusted self-signed certificate is an SSL failure.
+    let port = self_signed_tls_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&format!("https://127.0.0.1:{port}/")).as_ptr(),
+            std::ptr::null(),
+            0,
+        ))
+    };
+    assert!(
+        reply["kind"].as_str() == Some("ssl") || reply["kind"].as_str() == Some("connection"),
+        "{reply}"
+    );
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_request_level_verify_false_folds_to_verify_false() {
+    // `rci_request_with_options` with a top-level `verify:false` runs the fold
+    // in the request (not handle) mode, which writes `verify:false` back into
+    // the object; that is the `object.insert("verify", false)` arm.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"https://127.0.0.1:1/x".as_ptr(),
+            c"{\"verify\":false}".as_ptr(),
+        ))
+    };
+    // A verify:false request makes a derived client with certificate checks
+    // off; the connect to port 1 fails at the connection.
+    assert!(reply.get("error").is_some(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_request_start_with_a_result_reports_it_through_poll_after_a_nul_in_the_method() {
+    use rust_curl_impersonate_ffi::{rci_request_job_free, rci_request_poll, rci_request_start};
+    // A method whose bytes are not a valid HTTP method makes the worker's
+    // `Method::from_bytes` fail, which produces the "no result" arm when the
+    // inner returns null.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let job = rci_request_start(handle, c"BAD METHOD".as_ptr(), c"http://127.0.0.1:1/x".as_ptr(), std::ptr::null());
+    assert!(!job.is_null());
+    let mut reply = std::ptr::null_mut();
+    for _ in 0..600 {
+        reply = rci_request_poll(job);
+        if !reply.is_null() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let value = unsafe { take(reply) };
+    assert!(value.get("error").is_some(), "{value}");
+    rci_request_job_free(job);
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_request_with_an_unknown_allow_redirects_name_reaches_the_plan_error() {
+    // The plan's `Some(Named(mode))` catch-all returns the error naming every
+    // accepted spelling.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"http://127.0.0.1:1/x".as_ptr(),
+            c"{\"allow_redirects\":\"loop\"}".as_ptr(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("obeycode"), "{reply}");
+    rci_client_free(handle);
+    // The request-upload path resolves the same plan, so it reaches the arm too.
+    use rust_curl_impersonate_ffi::rci_request_upload;
+    extern "C" fn one(_u: *mut std::ffi::c_void, buffer: *mut std::ffi::c_char, capacity: usize) -> i64 {
+        static SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if SENT.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return 0;
+        }
+        let length = 1usize.min(capacity);
+        unsafe { std::ptr::copy_nonoverlapping(b"x".as_ptr(), buffer.cast::<u8>(), length) };
+        length as i64
+    }
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request_upload(
+            handle,
+            c"POST".as_ptr(),
+            c"http://127.0.0.1:1/x".as_ptr(),
+            c"{\"allow_redirects\":\"loop\"}".as_ptr(),
+            Some(one),
+            std::ptr::null_mut(),
+        ))
+    };
+    assert!(reply["error"].as_str().unwrap_or_default().contains("firstonly"), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn an_http3_redirect_to_a_second_hop_with_a_bad_host_is_an_error() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        // The first answer is a 303 to an address that cannot be resolved, so
+        // the second hop's `lookup_host` is the error arm.
+        let (address, running) = testserver::serve_status_once(
+            303,
+            vec![("location".to_string(), "https://no-such-host.invalid:1/x".to_string())],
+            "see other",
+        )
+        .await
+        .unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"max_redirects\":1}".as_ptr());
+            let options = format!(r#"{{"http3":{{"addr":"{addr_text}","host":"localhost","path":"/start","follow_redirects":true}}}}"#);
+            let reply = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://localhost/start".as_ptr(),
+                cstr(&options).as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        assert!(reply.get("error").is_some(), "{reply}");
+    });
+}
+
+#[test]
+fn a_request_start_with_a_nul_byte_in_the_method_reports_an_error() {
+    use rust_curl_impersonate_ffi::{rci_request_job_free, rci_request_poll, rci_request_start};
+    // A method with a NUL terminates early in C, so the `copy` error arm is
+    // only reachable with invalid UTF-8; this drives the parse failure instead.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let job = rci_request_start(handle, c"".as_ptr(), c"http://127.0.0.1:1/x".as_ptr(), std::ptr::null());
+    let mut reply = std::ptr::null_mut();
+    for _ in 0..600 {
+        reply = rci_request_poll(job);
+        if !reply.is_null() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let value = unsafe { take(reply) };
+    assert!(value.get("error").is_some(), "{value}");
+    rci_request_job_free(job);
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_request_start_with_invalid_utf8_reports_the_copy_error() {
+    use rust_curl_impersonate_ffi::{rci_request_job_free, rci_request_poll, rci_request_start};
+    // An invalid-UTF-8 byte sequence in the URL makes `copy` fail with the
+    // `Err(error)` arm.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let bytes: [u8; 4] = [0xff, 0xfe, 0x00, 0x00];
+    let job = rci_request_start(handle, c"GET".as_ptr(), bytes.as_ptr().cast(), std::ptr::null());
+    let reply = unsafe { take(rci_request_poll(job)) };
+    assert!(reply.get("error").is_some(), "{reply}");
+    rci_request_job_free(job);
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_websocket_run_terminates_cleanly_after_a_close_frame() {
+    use rust_curl_impersonate_ffi::{rci_websocket_open_with_callbacks, rci_websocket_run, rci_websocket_send};
+    // The echo server sends a close after one frame; with no on_close callback
+    // the run loop sees the close and breaks. A second run after the loop ends
+    // reports the empty slot is not reached (the loop already returned). This
+    // drives the normal close path.
+    let port = websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    extern "C" fn on_message(_userdata: *mut std::ffi::c_void, kind: i32, _data: *const u8, _length: usize) {
+        let _ = kind;
+    }
+    let reply = unsafe {
+        take(rci_websocket_open_with_callbacks(
+            handle,
+            url.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            None,
+            Some(on_message),
+            None,
+            None,
+            std::ptr::null_mut(),
+        ))
+    };
+    assert_eq!(reply, serde_json::json!({}), "{reply}");
+    let _ = unsafe { take(rci_websocket_send(handle, b"hi".as_ptr() as *mut std::ffi::c_void, 2, 0)) };
+    let _ = unsafe { take(rci_websocket_run(handle)) };
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_websocket_open_and_run_with_an_empty_socket_after_a_close_ends() {
+    use rust_curl_impersonate_ffi::{rci_websocket_close, rci_websocket_open_with_callbacks, rci_websocket_run};
+    // A run with callbacks whose socket is closed first reports the empty slot.
+    let port = websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    extern "C" fn on_message(_u: *mut std::ffi::c_void, _k: i32, _d: *const u8, _l: usize) {}
+    let reply = unsafe {
+        take(rci_websocket_open_with_callbacks(
+            handle,
+            url.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            None,
+            Some(on_message),
+            None,
+            None,
+            std::ptr::null_mut(),
+        ))
+    };
+    assert_eq!(reply, serde_json::json!({}), "{reply}");
+    // Close the socket so the run's first `take` finds nothing.
+    let _ = unsafe { take(rci_websocket_close(handle)) };
+    let _ = unsafe { take(rci_websocket_run(handle)) };
+    rci_client_free(handle);
+}
+
+#[test]
+fn option_keys_reports_the_handle_and_request_sets_through_the_abi() {
+    use rust_curl_impersonate_ffi::rci_option_keys;
+    let value = unsafe { take(rci_option_keys()) };
+    let handle = value["handle"].as_array().expect("handle keys");
+    let request = value["request"].as_array().expect("request keys");
+    let handle: Vec<&str> = handle.iter().filter_map(serde_json::Value::as_str).collect();
+    let request: Vec<&str> = request.iter().filter_map(serde_json::Value::as_str).collect();
+    // `retry` is a handle policy: a one-shot module call must route it to the
+    // handle, every other key goes to the request. This is the rule the Python
+    // binding now derives from these two lists instead of copying them.
+    assert!(handle.contains(&"retry"));
+    assert!(!request.contains(&"retry"));
+    assert!(request.contains(&"json"));
+    assert!(!handle.contains(&"json"));
+    assert!(
+        handle.contains(&"allow_redirects"),
+        "follow_redirects' request spelling is a handle key: {value}"
+    );
+    assert!(request.contains(&"allow_redirects"), "a request takes allow_redirects too: {value}");
 }

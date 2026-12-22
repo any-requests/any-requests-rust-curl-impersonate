@@ -101,7 +101,7 @@ kept current by CI. This table is the one-line summary.
 
 | Function | Purpose |
 |---|---|
-| `rci_version()` | ABI version (8) |
+| `rci_version()` | ABI version (11) |
 | `rci_targets()` | the 48 preset names, JSON array |
 | `rci_profiles()` | every selectable name (presets + library records) |
 | `rci_profile_info(profile)` | family/platform/fidelity/http1_only/has_http3/deviation for one name |
@@ -186,7 +186,10 @@ response's own `Set-Cookie` fields parsed with the library's RFC 6265 code
 - HTTP/3 is available only for profiles whose record carries an `http3`
   block (currently the QUIC-era Chrome/Firefox/Safari presets and `chrome160`).
   A profile without one returns `{"error":"HTTP/3 is unavailable"}` from
-  `rci_http3_get`.
+  `rci_http3_get`. The handle's `timeout_ms`, `insecure`/`ca_pem`, `interface`
+  and `max_filesize`, the request's `timeout_ms`/`max_filesize`/`curl_infos`/
+  `debug`, and the response's `trailers` all apply to the QUIC path, as they do
+  to HTTP/1.1 and /2. 0-RTT/QUIC session resumption is not implemented.
 
 ## Embedding guide
 
@@ -204,35 +207,35 @@ repository:
   `Client` it ships a `Job` (`Client.start()`), an `AsyncClient` (`await
   client.get(...)`, driven by `rci_request_poll` in an executor), an
   `AsyncWebSocket`, a `WebSocket` (`Client.ws_connect()`), and `Client.stream()`
-  (a `StreamResponse` whose chunks are real network reads). `python/tests/` has 41 offline tests
+  (a `StreamResponse` whose chunks are real network reads). `python/tests/` has 54 offline tests
   plus an optional HTTP/3 case.
 - `java/` — a standalone Maven project with a JNA binding (`RciLibrary`, a
-  `RustCurlImpersonate` facade, a dependency-free JSON reader) and 22 JUnit
+  `RustCurlImpersonate` facade, a dependency-free JSON reader) and 23 JUnit
   tests (one network test skips offline). JNA rather than Panama because Panama is still preview on JDK 21 and
   needs `--enable-native-access`.
 - `go/` — a cgo binding (`rci.Library`-style API: `NewClient`, `Get`,
   `RequestWithHeaders`, `Close`) whose tests cover errors, binary bodies,
   redirect policy, the cookie jar and runtime registration. 20 tests.
 - `node/rci.js` — koffi (prebuilt FFI, no native build tools). `node --test`
-  runs 23 checks; `Rci.load({ ffi })` swaps in ffi-napi.
-- `php/rci.php` — PHP 7.4+ FFI. `tests.php` runs 42 checks, and its first block
+  runs 26 checks; `Rci.load({ ffi })` swaps in ffi-napi.
+- `php/rci.php` — PHP 7.4+ FFI. `tests.php` runs 45 checks, and its first block
   compares the inline `FFI::cdef` declarations against `rci.h`; PHP is the one
   language whose declarations are hand-held, so that comparison is its gate.
 - `include/rci.hpp` (`cpp/` in the repository) — a header-only C++17 layer:
   move-only handle and owned strings, `{"error": ...}` as exceptions, no JSON
-  dependency. `tests.cpp` runs 46 checks and compiles with `-Wall -Wextra
+  dependency. `tests.cpp` runs 47 checks and compiles with `-Wall -Wextra
   -Werror`.
 
 - `ruby/rci.rb` — Fiddle from the standard library, no gem. `tests/test_rci.rb`
-  runs 52 checks; Fiddle has no typed declarations, so the binding carries the
+  runs 55 checks; Fiddle has no typed declarations, so the binding carries the
   argument counts and its first check compares them against `rci.h`.
-- `csharp/Rci.cs` — P/Invoke, no NuGet. `tests/` runs 50 checks. The native
+- `csharp/Rci.cs` — P/Invoke, no NuGet. `tests/` runs 53 checks. The native
   handle is an `IntPtr` with an interlocked release flag; a `SafeHandle` was
   tried and removed because its finalizer could free the client while the
   library was still finishing a request that threw, which the C allocator
   reported as an intermittent "double free" at process exit.
 - `dart/lib/rci.dart` — `dart:ffi` plus `package:ffi`. `test/rci_test.dart`
-  runs 40 checks; `package:ffi` must be imported without `show`, because the
+  runs 43 checks; `package:ffi` must be imported without `show`, because the
   UTF-8 helpers are extension methods.
 
 All of them run against the offline server (`python/testserver.py`, or

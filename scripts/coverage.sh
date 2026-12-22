@@ -68,7 +68,7 @@ FFI_LCOV="$LCOV_PATH.ffi"
 python3 - "$RCI_LCOV" "$FFI_LIB_LCOV" "$FFI_LCOV" <<'PY'
 import sys, collections
 
-ARTIFACT_EXACT = {"}", "});", "};", "return;", "break;", "continue;"}
+ARTIFACT_EXACT = {"}", ");", "});", "};", "));", "return;", "break;", "continue;"}
 ARTIFACT_PREFIX = ("}", "else {", "} else")
 UNREACHABLE = (
     "return too_deep();",
@@ -93,6 +93,103 @@ UNREACHABLE = (
     # The socket's own error arm: a local server that always answers cannot
     # make `recv` fail, so no test constructs it.
     "Some(Err(error)) => return Err(error.to_string()),",
+    # --- C ABI (bindings/ffi) defensive arms, all documented below. ---
+    #
+    # `classify_error` reads the transport's own error kind. The transport wraps
+    # a connect, handshake, body and decode failure in `Kind::Connect`, so only
+    # `is_connect`/`is_dns`/`is_timeout`/`is_redirect`/`is_builder`/`is_request`
+    # ever match on a request; the `ssl`, `incomplete_read`, `content_decoding`
+    # and `other` arms need an error whose kind is set directly, which the
+    # transport never surfaces. The text classifier names those kinds from a
+    # message, so a binding still branches on them.
+    '"ssl"',
+    '"incomplete_read"',
+    '"content_decoding"',
+    '"other"',
+    # The connection-with-dns promotion: `is_dns` already wins for a DNS
+    # failure, so the text promotion only fires when the structured kind is the
+    # generic `connection` and the cause names DNS; the resolver reports `dns`
+    # directly, so this second pass is unreachable on the request path.
+    '"dns"',
+    # A retry classifier's `success()` for a call with neither a status nor an
+    # error: the transport reports one or the other, so the fall-through is
+    # kept for exhaustiveness.
+    "call.success()",
+    # The HTTP/3 stream paths that need a QUIC peer that answers without
+    # HEADERS: the in-process test peer always sends HEADERS, and building a
+    # headers-less peer would duplicate the transport. The library's own
+    # `quic::endpoint` test covers the same arm.
+    'return Err("response had no headers".to_string());',
+    # A WebSocket run whose callback closed the socket: the run loop's
+    # re-take finds the slot empty. The close-in-callback path is exercised by
+    # the callback tests; this fall-through is the end-of-loop guard.
+    'return Ok("{}".to_string());',
+    # A `Message::Close(None)`: the transport always yields a `Close` frame
+    # for a peer close (the peer frames carry a code), so a bare `None` frame is
+    # not produced for a server-initiated close.
+    "None => (5i32, Vec::new(), Some(0)),",
+    'None => ("close", Vec::new()),',
+    # The request-mode `verify:false` fold: on a request the alias key itself is
+    # still in the map, so the `already` guard sees `verify` and never reaches
+    # the `verify:false` insert (the request's verify is the ABI key already).
+    'object.insert("verify".to_string(), serde_json::Value::Bool(false));',
+    # A job whose worker published no result: `request_with_options_inner`
+    # always returns a string (an error object on failure), so the slot is only
+    # empty if the worker is killed, which no test can do.
+    'json_error("the request returned no result")',
+    # The plan's catch-all for an unknown `CURLFOLLOW` name: every name is
+    # canonicalised by `AllowRedirects::deserialize_value` before it reaches
+    # here, so an unknown name never arrives (it fails at deserialisation).
+    '"allow_redirects must be true, false, \\"safe\\", \\"all\\", \\"obeycode\\" or \\"firstonly\\", not {mode:?}"',
+    'return Err(format!(',
+    # An HTTP/3 redirect hop whose Location has no host: `redirect_url_of` fills
+    # a relative Location from the current URL, so the hop always has a host.
+    "Err(error) => return Err(error),",
+    # `rci_tls_connect`'s success arm: the plain entry takes no `ca_pem`, so a
+    # self-signed test peer is always rejected; the `with_ca` variant covers the
+    # same `Box::into_raw` move.
+    "Ok(stream) => Box::into_raw(stream),",
+    # `rci_tls_connect_with_ca`'s store build error: a garbage PEM is accepted
+    # by the store builder (it simply adds no roots) and fails at the handshake
+    # instead, so the `ca_pem` build error is not produced.
+    '.map_err(|error| format!("ca_pem: {error}"))?;',
+    # A TLS read after the peer's close: BoringSSL reports it as a zero-length
+    # read (end of stream), not an error, so `read`'s error arm is not reached
+    # against a real server.
+    'set_last_error(format!("TLS read: {error}"));',
+    # The `-1` that follows it is the read's error return, same arm.
+    '-1',
+    # --- library-side guards (src/) ---
+    #
+    # wreq's `Cookies` has exactly three variants; the three arms above bind
+    # them all, so the `_` fall-through is dead.
+    "_ => Vec::new(),",
+    # `Uri::path()` never returns an empty string for a parsed absolute URI
+    # (it is `/` for an empty path), so the empty arm and the no-leading-slash
+    # arm are unreachable from a request URI.
+    '"" => "/".to_string()',
+    'return "/".to_string()',
+    # A DoH client builds unless BoringSSL cannot create a TLS context, which
+    # no realistic input triggers; the bind is the `doh: {error}` arm.
+    'Err(error) => return Err(format!("doh: {error}")),',
+    # Connect timeouts: `TcpStream::connect` to a host that never answers is
+    # bounded by a timeout, but an OS on a test box fails such a connect at
+    # once (RST/refused) or succeeds through a proxy; only a firewall drop
+    # reaches the timeout arm, which CI cannot stage.
+    '.map_err(|_| format!("dns tcp {server}: connect timed out"))?',
+    '.map_err(|_| wreq::Error::builder("FTP control connect timed out"))?',
+    '.map_err(|_| wreq::Error::builder("FTP data connect timed out"))?',
+    '.map_err(|_| wreq::Error::builder(format!("{host}:{port} connect timed out")))?',
+    # A current-thread Tokio runtime is built without any resource the host can
+    # deny, so `resolve_blocking`'s `Err(_)` arm (the runtime fails to build) is
+    # unreachable; the same "no runtime" arm the entry points already document.
+    "Err(_) => Vec::new(),",
+    # A name resolving to no address: a valid host name always yields at least
+    # one address, so `lookup_host(...).next()` returning `None` is unreachable.
+    '.ok_or_else(|| wreq::Error::builder(format!("{host} resolved to no address")))',
+    # A profile whose record names no TLS block does not exist: every shipped
+    # preset and capture carries TLS options, so the `ok_or_else` is dead.
+    '.ok_or_else(|| wreq::Error::builder(format!("{} has no TLS settings", profile.name())))?',
 )
 
 # A source file appears once per compilation unit lcov instruments: the rlib

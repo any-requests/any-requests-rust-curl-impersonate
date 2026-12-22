@@ -64,3 +64,61 @@ impl Fingerprint {
         Ok(builder.build(wreq::Group::new(self.name.clone())))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::profile::Profile;
+
+    #[test]
+    fn a_records_tls_lists_are_applied_over_its_base() {
+        // A record that extends `chrome150` but names its own ciphers, curves
+        // and extension order changes the base's ClientHello through this path.
+        let mut record = Fingerprint {
+            name: "lab-client".to_string(),
+            ..Default::default()
+        };
+        record.extends = Some("chrome150".to_string());
+        record.tls.ciphers = Some("TLS_AES_128_GCM_SHA256".to_string());
+        record.tls.curves = Some("X25519".to_string());
+        // The base has no captured permutation here, so the order is ignored;
+        // with one it reorders. Assert the record's ciphers reach the output.
+        record.tls.extension_order = Some("0-5-10".to_string());
+        let emulation = record.emulation().unwrap();
+        let tls = emulation.tls_options.as_ref().expect("tls options");
+        assert_eq!(tls.cipher_list.as_deref(), Some("TLS_AES_128_GCM_SHA256"));
+        assert_eq!(tls.curves_list.as_deref(), Some("X25519"));
+    }
+
+    #[test]
+    fn a_records_extension_order_reorders_a_base_that_has_one() {
+        // The reorder branch needs a base emulation that already carries an
+        // extension order. `chrome150` does not, so build one by hand and run
+        // the same helper on it.
+        let mut emulation = wreq::Emulation::builder().tls_options(wreq::tls::TlsOptions::builder().build()).build(wreq::Group::new("lab"));
+        let tls = emulation.tls_options.as_mut().unwrap();
+        let existing: Vec<wreq::tls::ExtensionType> = (0u16..11).map(wreq::tls::ExtensionType::from).collect();
+        tls.extension_permutation = Some(std::borrow::Cow::Owned(existing));
+        let fingerprint = crate::fingerprint::TlsFingerprint {
+            extension_order: Some("0-5-10".to_string()),
+            ..Default::default()
+        };
+        apply_tls_lists(&mut emulation, &fingerprint);
+        let permutation = emulation.tls_options.as_ref().unwrap().extension_permutation.as_ref().unwrap();
+        assert_eq!(permutation.len(), 3, "the three ids survive reordered");
+    }
+
+    #[test]
+    fn a_record_with_only_a_cipher_list_leaves_the_curves_alone() {
+        let base = Profile::find("chrome150").unwrap().emulation().tls_options.as_ref().unwrap().curves_list.clone();
+        let mut record = Fingerprint {
+            name: "lab-client".to_string(),
+            ..Default::default()
+        };
+        record.extends = Some("chrome150".to_string());
+        record.tls.ciphers = Some("TLS_AES_128_GCM_SHA256".to_string());
+        let emulation = record.emulation().unwrap();
+        assert_eq!(emulation.tls_options.as_ref().unwrap().curves_list, base);
+    }
+}

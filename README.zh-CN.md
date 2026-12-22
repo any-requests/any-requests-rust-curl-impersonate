@@ -28,7 +28,7 @@ BoringSSL），并在上面重写 curl 那一层：选一个预设或一条抓�
 | **48** | curl-impersonate 的浏览器预设，全部可用——包括 Chrome 150–152、Firefox 153–155、Safari 260/270、OkHttp 与 Tor |
 | **243** | 条抓包记录 + 69 个别名，覆盖 28 个客户端家族（Chrome 58–161、Firefox 55–162，以及 Safari、iOS、Android 与各语言运行时） |
 | **186** | 条记录与抓包逐字节一致（`exact`）；其余每条都写明它发不出哪个字段 |
-| **51** | 个 C ABI 函数，预编译归档覆盖 18 个平台 |
+| **52** | 个 C ABI 函数，预编译归档覆盖 18 个平台 |
 | **9** | 套现成语言封装，随每个 release 归档发布：Python、Java、Go、Node、PHP、C++、Ruby、C#/.NET、Dart |
 
 ## 目录
@@ -57,7 +57,7 @@ Rust：
 
 ```toml
 [dependencies]
-any-requests-rust-curl-impersonate = { git = "https://github.com/any-requests/any-requests-rust-curl-impersonate" }
+rust-curl-impersonate = { git = "https://github.com/any-requests/any-requests-rust-curl-impersonate" }
 ```
 
 其它语言从 [Releases](https://github.com/any-requests/any-requests-rust-curl-impersonate/releases)
@@ -70,7 +70,7 @@ python3 bindings/ffi/python/demo.py chrome150 https://tls.peet.ws/api/all
 ```
 
 Python `ctypes` demo 返回 HTTP 200、`h2`、`Chrome/150.0.0.0` 的 UA 与 JA4。
-`rci.h` 是契约；C ABI 版本为 10，所有 v1 调用方保持可用。
+`rci.h` 是契约；C ABI 版本为 11，所有 v1 调用方保持可用。
 
 ## 用法
 
@@ -484,7 +484,9 @@ btls-sys 会读取，本 crate 的 `build.rs` 再从生成的 bindings 里探测
   Chrome 145/146/150 为 1，Firefox 147 的 `-1` 落在 1..=1024。`15:AUTO` 的源
   连接 ID 与头部 Source Connection ID 是同一串字节。`active_connection_id_limit`
   （0x0e）按预设值通告，quinn 的连接 ID 队列同步扩容（Firefox 147 通告 8，
-  Safari 270 通告 64）。
+  Safari 270 通告 64）。句柄的 `timeout`、`insecure`/`ca_pem`、`interface`
+  和 `max_filesize` 与响应 `trailers` 都作用于 QUIC 路径：一个只收 UDP 不回应的
+  对端会在时限内报超时，而不是挂死。
 
 ## 已验证
 
@@ -519,7 +521,7 @@ btls-sys 会读取，本 crate 的 `build.rs` 再从生成的 bindings 里探测
 ## 其他语言
 
 仓库内的 `bindings/ffi` 把本 crate 暴露成 C ABI 共享库（`cdylib` + `rci.h`），
-Python/Node/Go/Java/C++ 等都可以直接链接。ABI 版本为 **10**，共 **51 个函数**——
+Python/Node/Go/Java/C++ 等都可以直接链接。ABI 版本为 **11**，共 **52 个函数**——
 封装作者按图索骥的逐函数完整参考是 [docs/native-api.md](docs/native-api.md)，
 它由 `rci.h`、`abi-lock.json`、`abi-shapes.json` 与 Rust 文档注释生成，CI 保证不落后。
 
@@ -544,11 +546,11 @@ Python/Node/Go/Java/C++ 等都可以直接链接。ABI 版本为 **10**，共 **
 
 每个 release 归档都带 9 套现成封装，各自带测试：`python/rci_bindings.py`
 （ctypes，加载时读 `rci.h` 套用头文件里的全部签名；另带 `Job`、`AsyncClient`、`WebSocket` 与 `stream()`）、`java/`（独立 Maven 工程，JNA，
-22 个 JUnit 测试）、`go/`（cgo，19 个测试）、`node/rci.js`（koffi，23 项检查）、
-`php/rci.php`（PHP 7.4+ FFI，42 项检查）、`include/rci.hpp`（header-only
-C++17，46 项检查）、`ruby/rci.rb`（Fiddle，52 项检查）、`csharp/Rci.cs`
-（P/Invoke，50 项检查）、`dart/lib/rci.dart`（`dart:ffi` + `package:ffi`，
-40 项检查）。全部在 CI 里对离线测试服务器跑通。函数级细节见
+23 个 JUnit 测试）、`go/`（cgo，23 个测试）、`node/rci.js`（koffi，26 项检查）、
+`php/rci.php`（PHP 7.4+ FFI，45 项检查）、`include/rci.hpp`（header-only
+C++17，47 项检查）、`ruby/rci.rb`（Fiddle，55 项检查）、`csharp/Rci.cs`
+（P/Invoke，53 项检查）、`dart/lib/rci.dart`（`dart:ffi` + `package:ffi`，
+43 项检查）。全部在 CI 里对离线测试服务器跑通。函数级细节见
 [bindings/ffi/README.md](bindings/ffi/README.md)；逐语言接法见
 [docs/embedding.md](docs/embedding.md)；在本库之上写封装见
 [docs/wrapper-guide.md](docs/wrapper-guide.md)。
@@ -614,7 +616,7 @@ C 编译器与 cmake，耗时几分钟。
   armeabi-v7a、x86_64、x86）与 iOS（arm64、模拟器 arm64/x86_64）——打成
   `rust-curl-impersonate-ffi-<version>-<target>.tar.gz`（Windows 为 `.zip`，
   内含 `lib/`、`include/rci.h`、`bin/echo`、LICENSE 与绑定 README），汇总
-  `SHA256SUMS` 后发布；所有目标都构建成功才发布。最新为 `v0.4.0`：
+  `SHA256SUMS` 后发布；所有目标都构建成功才发布。最新为 `v0.5.0`：
   <https://github.com/any-requests/any-requests-rust-curl-impersonate/releases>。
 
 本地复现某个平台的产物：
@@ -622,7 +624,7 @@ C 编译器与 cmake，耗时几分钟。
 ```bash
 cargo build --release -p any-requests-rust-curl-impersonate --example echo --target <triple>
 cargo build --release -p rust-curl-impersonate-ffi --target <triple>
-python3 scripts/package_artifact.py --target <triple> --version 0.4.0 --out dist
+python3 -I scripts/package_artifact.py --target <triple> --version 0.5.0 --out dist
 ```
 
 BoringSSL 由 `btls-sys` 在编译期用 CMake 构建，因此每个目标都需要对应的
@@ -630,7 +632,7 @@ C/C++ 工具链：Linux aarch64 用 `gcc/g++-aarch64-linux-gnu`，Linux musl 用
 （`zig cc`/`zig c++`，关闭 `crt-static`），Android 用 NDK，macOS/Windows 用
 各自的原生工具链。
 
-**下游怎么用**：Rust 项目直接 `any-requests-rust-curl-impersonate = { path = "..." }` 或
+**下游怎么用**：Rust 项目直接 `rust-curl-impersonate = { path = "..." }` 或
 `{ git = "https://github.com/any-requests/any-requests-rust-curl-impersonate" }`，不需要
 任何 patch 或额外 vendor 配置；其他语言直接下载对应平台的 release 压缩包，链接
 `lib/` 里的库并 `#include "rci.h"`。crates.io 发布是另一回事：registry 不接受

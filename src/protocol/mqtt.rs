@@ -237,3 +237,298 @@ fn remaining_length(payload: usize) -> Vec<u8> {
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile() -> crate::Profile {
+        crate::Profile::find("chrome150").unwrap()
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn a_non_mqtt_scheme_is_an_error() {
+        assert!(MqttClient::from_url(profile(), "http://x").err().is_some());
+        assert!(MqttClient::from_url(profile(), "plain").is_err());
+    }
+
+    #[test]
+    fn a_url_carries_credentials_client_id_and_default_ports() {
+        let client = MqttClient::from_url(profile(), "mqtt://127.0.0.1").unwrap();
+        assert_eq!(client.port, 1883);
+        assert!(client.user.is_none());
+        assert!(client.client_id.starts_with("rci-"));
+        let secure = MqttClient::from_url(profile(), "mqtts://127.0.0.1").unwrap();
+        assert_eq!(secure.port, 8883);
+        let client = MqttClient::from_url(profile(), "mqtt://u:p@127.0.0.1:1884/device-7").unwrap();
+        assert_eq!(client.user.as_deref(), Some("u"));
+        assert_eq!(client.password.as_deref(), Some("p"));
+        assert_eq!(client.port, 1884);
+        assert_eq!(client.client_id, "device-7");
+    }
+
+    #[test]
+    fn the_connect_packet_carries_flags_user_and_password() {
+        let client = MqttClient::from_url(profile(), "mqtt://u:p@127.0.0.1/box").unwrap().sni("broker.internal");
+        let packet = client.connect_packet();
+        assert_eq!(packet[0], 0x10);
+        // clean session, user flag and password flag are all set.
+        assert!(packet.windows(2).any(|window| window == [0x04, 0xc2]));
+        assert!(packet.windows(4).any(|window| window == b"box\0".as_ref()));
+        assert!(packet.windows(1).any(|window| window == b"u"));
+        assert!(packet.windows(1).any(|window| window == b"p"));
+        assert_eq!(client.tls_name(), "broker.internal");
+    }
+
+    #[test]
+    fn a_connect_packet_with_no_credentials_sets_only_clean_session() {
+        let client = MqttClient::from_url(profile(), "mqtt://127.0.0.1").unwrap();
+        let packet = client.connect_packet();
+        assert!(packet.windows(2).any(|window| window == [0x04, 0x02]));
+    }
+
+    #[test]
+    fn a_remaining_length_over_127_is_two_bytes() {
+        let short = remaining_length(10);
+        assert_eq!(short, vec![10u8]);
+        let long = remaining_length(200);
+        // 200 = 0x48 | 0x80 high bit, then 1.
+        assert_eq!(long, vec![0xc8, 0x01]);
+    }
+
+    #[test]
+    fn hex_is_lowercase() {
+        assert_eq!(hex(&[0xab, 0x01]), "ab01");
+    }
+
+    #[test]
+    fn a_store_can_be_installed() {
+        let store =
+            crate::quic::testserver::test_cert_store(&crate::quic::testserver::pem_of(&crate::quic::testserver::certificate_pair().0));
+        let client = MqttClient::from_url(profile(), "mqtts://127.0.0.1").unwrap().with_cert_store(store).unwrap();
+        assert!(client.tls.is_some());
+    }
+
+    #[test]
+    fn connect_over_a_plain_server_reads_a_connack() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::{Read, Write};
+            let mut buf = [0u8; 256];
+            let _ = socket.read(&mut buf);
+            let _ = socket.write_all(&[0x20, 0x02, 0x00, 0x00]);
+        });
+        let mut client = MqttClient::from_url(profile(), &format!("mqtt://127.0.0.1:{port}")).unwrap().plain();
+        client.timeout = Duration::from_secs(5);
+        block_on(client.connect()).expect("plain connect");
+    }
+
+    #[test]
+    fn a_reply_that_is_not_a_connack_is_an_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::{Read, Write};
+            let mut buf = [0u8; 256];
+            let _ = socket.read(&mut buf);
+            let _ = socket.write_all(&[0x40, 0x02, 0x00, 0x00]);
+        });
+        let mut client = MqttClient::from_url(profile(), &format!("mqtt://127.0.0.1:{port}")).unwrap().plain();
+        client.timeout = Duration::from_secs(5);
+        let error = block_on(client.connect()).unwrap_err().to_string();
+        assert!(error.contains("not a MQTT CONNACK"), "{error}");
+    }
+
+    #[test]
+    fn a_refused_connack_is_an_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::{Read, Write};
+            let mut buf = [0u8; 256];
+            let _ = socket.read(&mut buf);
+            let _ = socket.write_all(&[0x20, 0x02, 0x00, 0x05]);
+        });
+        let mut client = MqttClient::from_url(profile(), &format!("mqtt://127.0.0.1:{port}")).unwrap().plain();
+        client.timeout = Duration::from_secs(5);
+        let error = block_on(client.connect()).unwrap_err().to_string();
+        assert!(error.contains("refused with code 5"), "{error}");
+    }
+
+    #[test]
+    fn connect_over_implicit_tls_reads_a_connack() {
+        let (port, pem, handle) = crate::quic::testserver::serve_tls(|server| {
+            // Read the CONNECT packet by its remaining length, answer a CONNACK.
+            let mut fixed = [0u8; 2];
+            let _ = server.read_exact_vec(&mut fixed);
+            let length = fixed[1] as usize;
+            let mut body = vec![0u8; length];
+            let _ = server.read_exact_vec(&mut body);
+            server.write_all(&[0x20, 0x02, 0x00, 0x00]);
+        });
+        let mut client = MqttClient::from_url(profile(), &format!("mqtts://localhost:{port}"))
+            .unwrap()
+            .with_cert_store(crate::quic::testserver::test_cert_store(&pem))
+            .unwrap();
+        client.timeout = Duration::from_secs(5);
+        block_on(client.connect()).expect("tls connect");
+        handle.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn a_connack_with_a_two_byte_remaining_length_is_read() {
+        // The `remaining length` continuation byte (bit 7 of the second byte)
+        // is the arm a large CONNACK takes; a 130-byte body drives it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            let mut buffer = [0u8; 256];
+            let _ = socket.read(&mut buffer);
+            // 0x20, remaining length 130 as 0x82 0x01, then a body whose last
+            // byte is the accepted return code 0.
+            let mut reply = vec![0x20u8, 0x82, 0x01];
+            reply.extend_from_slice(&[0u8; 129]);
+            reply.push(0);
+            let _ = socket.write_all(&reply);
+        });
+        let mut client =
+            MqttClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("mqtt://127.0.0.1:{port}")).unwrap().plain();
+        client.timeout = std::time::Duration::from_secs(5);
+        block_on(client.connect()).expect("a two-byte remaining length CONNACK");
+    }
+
+    #[test]
+    fn a_connack_body_that_is_cut_off_is_an_error() {
+        // The body read short fails, which is the `MQTT body` arm.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            let mut buffer = [0u8; 256];
+            let _ = socket.read(&mut buffer);
+            // A CONNACK header claiming 4 body bytes but sending none.
+            let _ = socket.write_all(&[0x20, 0x04]);
+        });
+        let mut client =
+            MqttClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("mqtt://127.0.0.1:{port}")).unwrap().plain();
+        client.timeout = std::time::Duration::from_secs(5);
+        let error = block_on(client.connect()).unwrap_err().to_string();
+        assert!(error.contains("MQTT body") || error.contains("MQTT read"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn a_silent_broker_times_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((socket, _)) = listener.accept() else { return };
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            drop(socket);
+        });
+        let mut client =
+            MqttClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("mqtt://127.0.0.1:{port}")).unwrap().plain();
+        client.timeout = std::time::Duration::from_millis(100);
+        let error = block_on(client.connect()).unwrap_err().to_string();
+        assert!(error.contains("exceeded"), "{error}");
+    }
+
+    #[test]
+    fn a_connack_whose_length_byte_is_cut_off_is_an_error() {
+        // A header with the continuation bit set but no next byte fails the
+        // length read.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            let mut buffer = [0u8; 256];
+            let _ = socket.read(&mut buffer);
+            // `0x20 0x80`: remaining length continues, but nothing follows.
+            let _ = socket.write_all(&[0x20, 0x80]);
+        });
+        let mut client =
+            MqttClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("mqtt://127.0.0.1:{port}")).unwrap().plain();
+        client.timeout = std::time::Duration::from_secs(5);
+        let error = block_on(client.connect()).unwrap_err().to_string();
+        assert!(error.contains("MQTT length") || error.contains("MQTT read"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod tls_length_tests {
+    use super::*;
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn a_tls_connack_with_a_two_byte_remaining_length_is_read() {
+        // The TLS arms of `read_packet`, reached by a large CONNACK over an
+        // implicit-TLS server.
+        let (port, pem, handle) = crate::quic::testserver::serve_tls(|server| {
+            let mut fixed = [0u8; 2];
+            let _ = server.read_exact_vec(&mut fixed);
+            let mut body = vec![0u8; fixed[1] as usize];
+            let _ = server.read_exact_vec(&mut body);
+            let mut reply = vec![0x20u8, 0x82, 0x01];
+            reply.extend_from_slice(&[0u8; 129]);
+            reply.push(0);
+            server.write_all(&reply);
+        });
+        let mut client = MqttClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("mqtts://localhost:{port}"))
+            .unwrap()
+            .with_cert_store(crate::quic::testserver::test_cert_store(&pem))
+            .unwrap();
+        client.timeout = std::time::Duration::from_secs(5);
+        block_on(client.connect()).expect("tls connack with a two-byte length");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_tls_broker_that_closes_mid_header_is_an_error() {
+        // The TLS arm of the header read fails when the peer closes.
+        let (port, pem, handle) = crate::quic::testserver::serve_tls(|server| {
+            let mut fixed = [0u8; 1];
+            let _ = server.read_exact_vec(&mut fixed);
+            // Close after one byte: the header read is short.
+        });
+        let mut client = MqttClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("mqtts://localhost:{port}"))
+            .unwrap()
+            .with_cert_store(crate::quic::testserver::test_cert_store(&pem))
+            .unwrap();
+        client.timeout = std::time::Duration::from_secs(5);
+        let error = block_on(client.connect()).unwrap_err().to_string();
+        assert!(error.contains("MQTT read") || error.contains("MQTT length"), "{error}");
+        handle.join().unwrap();
+    }
+}

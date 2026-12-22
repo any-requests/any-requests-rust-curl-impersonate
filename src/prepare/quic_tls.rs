@@ -89,3 +89,19 @@ pub(super) fn apply_quic_tls(tls: &mut QuicTls, overrides: &Overrides) -> Result
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_tls_version_spelling_maps_to_the_wire_name() {
+        for spelling in ["1", "1.0", "TLSv1", "tlsv1.0", "tlsv1_0", " TLSv1 "] {
+            assert_eq!(strip_tls_prefix(spelling).unwrap(), "1.0", "{spelling}");
+        }
+        assert_eq!(strip_tls_prefix("1.1").unwrap(), "1.1");
+        assert_eq!(strip_tls_prefix("TLSv1_2").unwrap(), "1.2");
+        assert_eq!(strip_tls_prefix("tlsv1.3").unwrap(), "1.3");
+        assert!(strip_tls_prefix("SSLV3").is_err());
+    }
+}

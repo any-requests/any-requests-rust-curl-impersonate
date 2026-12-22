@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "abi": 10,
+  "abi": 11,
   "functions": {
     "rci_client_activity": {
       "returns": "char *",
@@ -182,6 +182,12 @@
       ],
       "since": 2,
       "added": "2026-11-25"
+    },
+    "rci_option_keys": {
+      "returns": "char *",
+      "params": [],
+      "since": 11,
+      "added": "2026-12-10"
     },
     "rci_profile_info": {
       "returns": "char *",

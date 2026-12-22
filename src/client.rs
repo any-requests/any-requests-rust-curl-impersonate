@@ -13,7 +13,6 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use wreq::dns::Resolve;
 use wreq::multipart::Form;
 use wreq::{Client as WreqClient, IntoUri, Method, Proxy, RequestBuilder};
 
@@ -22,13 +21,14 @@ use crate::dns::{proxy_host_name, PolicyResolver};
 use crate::policy::{self, CookieProtocol};
 use crate::prepare::{Overrides, Prepared};
 use crate::profile::Profile;
-use crate::quic::endpoint::{H3Bind, H3Endpoint};
 use crate::redirects::ClientShares;
 use crate::session::IsolatingSessionCache;
 use crate::ws::{self, WebSocketUpgrade, WsError};
 
 mod http3;
 mod jar;
+mod lookup;
+mod pem;
 
 /// A client bound to one [`Profile`].
 pub struct Client {
@@ -41,6 +41,15 @@ pub struct Client {
     generation: Arc<AtomicU64>,
     last_credentials: Mutex<Option<String>>,
     verifies: bool,
+    /// The handle timeout (`timeout_ms`), reused as the bound on a whole QUIC
+    /// exchange: HTTP/3 does not go through the transport that applies it.
+    pub(crate) timeout: Option<Duration>,
+    /// The DER form of the caller's extra trust roots (`ca_pem`), kept so the
+    /// QUIC handshake trusts the same CAs the TCP connector does.
+    pub(crate) ca_der: Option<Vec<Vec<u8>>>,
+    /// The interface the TCP connector was bound to, passed on to the QUIC
+    /// endpoint so `interface` covers HTTP/3 too.
+    pub(crate) interface_name: Option<String>,
     pub(crate) cookies: Arc<ChangeLog>,
     pub(crate) redirects: Arc<Mutex<Vec<String>>>,
 }
@@ -88,6 +97,7 @@ impl Client {
             no_system_proxy: false,
             interface: None,
             identity: None,
+            extra_roots: Vec::new(),
             retry_policy: None,
             cert_store: None,
             dns_servers: Vec::new(),
@@ -197,27 +207,6 @@ impl Client {
         })
     }
 
-    /// Bind the HTTP/3 endpoint this client sends with.
-    pub fn http3_endpoint(&self) -> Result<H3Endpoint, String> {
-        let profile = self.prepared.http3().copied().ok_or_else(|| "HTTP/3 is unavailable".to_string())?;
-        let tls = self.prepared.quic_tls().cloned().ok_or_else(|| "HTTP/3 is unavailable".to_string())?;
-        H3Endpoint::bind_with(
-            &profile,
-            self.prepared.initial_packet_number(),
-            H3Bind {
-                tls,
-                transport_parameters: self.prepared.transport_parameters().map(str::to_string),
-                cid_profile: self.prepared.cid_profile_override().map(str::to_string),
-                settings: self.prepared.http3_settings().map(|settings| settings.to_vec()),
-                pseudo_order: self.prepared.http3_pseudo_order().map(str::to_string),
-                http3_header_override: self.prepared.http3_header_override().map(|pairs| pairs.to_vec()),
-                regular_headers: self.prepared.regular_headers().to_vec(),
-                header_order: self.prepared.http3_header_order().map(str::to_string),
-                split_cookies: self.prepared.splits_cookies(),
-            },
-        )
-    }
-
     /// Headers after protocol selection. `negotiated_http3` picks the preset's
     /// HTTP/3 headers (an error when it has none); otherwise the regular ones.
     pub fn headers_after_negotiation(&self, negotiated_http3: bool) -> Result<Vec<(String, String)>, String> {
@@ -228,29 +217,6 @@ impl Client {
             return Err("HTTP/3 is unavailable".to_string());
         }
         Ok(self.prepared.headers_for(true))
-    }
-
-    /// Resolve `host` with the resolver this client installed, and return the
-    /// addresses that resolver produced.
-    ///
-    /// A delegated proxy yields no addresses and does not call the system
-    /// resolver. A local SOCKS proxy returns the system lookup.
-    pub fn lookup_origin(&self, host: &str) -> Vec<SocketAddr> {
-        let resolving = self.resolver.resolve(host.into());
-        let drive = move || {
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("dns runtime");
-            match runtime.block_on(resolving) {
-                Ok(addrs) => addrs.collect(),
-                Err(_) => Vec::new(),
-            }
-        };
-        // `getaddrinfo` runs on a tokio runtime. A caller that is already on
-        // one cannot start a second runtime on the same thread.
-        if tokio::runtime::Handle::try_current().is_ok() {
-            std::thread::scope(|scope| scope.spawn(drive).join().expect("dns thread"))
-        } else {
-            drive()
-        }
     }
 
     /// Names passed to the system resolver. Written only by the lookup that
@@ -308,6 +274,10 @@ pub struct ClientBuilder {
     retry_policy: Option<wreq::retry::Policy>,
     /// A replacement certificate store, if the caller set one.
     cert_store: Option<wreq::tls::trust::CertStore>,
+    /// Extra DER trust roots (`ca_pem`), so the QUIC handshake trusts the same
+    /// CAs the TCP connector does. `tls_cert_store` replaces the store outright
+    /// and has no accessor, so a PEM list is also parsed here.
+    extra_roots: Vec<Vec<u8>>,
     dns_servers: Vec<SocketAddr>,
     doh_url: Option<String>,
     /// Redirect chain limit when a follow policy is installed (30 default).
@@ -720,6 +690,13 @@ impl ClientBuilder {
         self
     }
 
+    /// Extra PEM trust roots for both transports (`ca_pem`): the TCP connector
+    /// gets them as a store, and HTTP/3 keeps their DER form for its handshake.
+    pub fn extra_roots_pem(mut self, pem: &str) -> Self {
+        self.extra_roots = pem::der_certs(pem);
+        self
+    }
+
     pub fn pool_max_idle_per_host(mut self, max: usize) -> Self {
         self.pool_max_idle_per_host = Some(max);
         self
@@ -736,6 +713,9 @@ impl ClientBuilder {
     /// client sends, so skipping the checks changes no fingerprint.
     fn build_with(self, insecure: bool) -> crate::Result<Client> {
         let prepared = Prepared::prepare(self.profile, &self.overrides).map_err(arg_error)?;
+        let interface_name = self.interface.clone();
+        let extra_roots = (!self.extra_roots.is_empty()).then(|| self.extra_roots.clone());
+        let timeout = self.timeout;
         if self.doh_url.as_deref().is_some_and(|url| !url.starts_with("https://")) {
             return Err(arg_error("doh_url must be an https:// URL"));
         }
@@ -847,7 +827,16 @@ impl ClientBuilder {
         if prepared.follow_safe().is_some() {
             let safe = prepared.follow_safe() == Some(true);
             let limit = self.follow_max_redirects.unwrap_or(30);
-            builder = builder.redirect(crate::redirects::policy(Arc::clone(&redirects), limit, safe));
+            // `follow_safe` must classify through the resolver the connector
+            // uses, not the system resolver: a handle built with `dns=`/
+            // `doh_url=` can map a redirect name onto a private address the
+            // system resolver never reports.
+            builder = builder.redirect(crate::redirects::policy_with_resolver(
+                Arc::clone(&redirects),
+                limit,
+                safe,
+                Arc::clone(&resolver),
+            ));
         }
 
         let ws_inner = match prepared.websocket_emulation() {
@@ -871,6 +860,9 @@ impl ClientBuilder {
             generation,
             last_credentials: Mutex::new(None),
             verifies: !insecure,
+            timeout,
+            ca_der: extra_roots,
+            interface_name,
             cookies,
             redirects,
         })
@@ -1011,6 +1003,21 @@ mod more_tests {
         let direct = client("chrome150");
         let addrs = direct.lookup_origin("no-such-host.invalid");
         assert!(addrs.is_empty());
+    }
+
+    #[test]
+    fn the_async_lookup_reads_the_same_resolver_and_reports_errors_as_empty() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let client = client("chrome150");
+        let addrs = runtime.block_on(async { client.lookup_origin_async("localhost").await });
+        assert!(addrs.iter().any(|addr| addr.ip().is_loopback()));
+        // A name the resolver cannot answer comes back empty, not as an error,
+        // matching the blocking form.
+        let empty = runtime.block_on(async { client.lookup_origin_async("no-such-host.invalid").await });
+        assert!(empty.is_empty());
+        // `resolver()` hands out the same resolver the client connects
+        // through; the redirect guard reads it.
+        let _ = client.resolver();
     }
 
     #[test]
@@ -1280,5 +1287,140 @@ mod ech_live_tests {
         server.join().unwrap();
         assert!(response.is_ok(), "the ECH handshake completes: {response:?}");
         assert!(accepted.load(Ordering::Relaxed), "the server decrypted the inner ClientHello");
+    }
+}
+
+#[cfg(test)]
+mod builder_tests {
+    use super::*;
+
+    fn client() -> Client {
+        Client::new(Profile::find("chrome150").unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_getters_report_the_client_state() {
+        let client = client();
+        assert!(client.verifies());
+        assert_eq!(client.profile().target(), "chrome150");
+        // `shares` clones the cookie and redirect handles.
+        let shares = client.shares();
+        let built = Client::builder(Profile::find("chrome150").unwrap()).shares(shares).build().unwrap();
+        assert_eq!(built.profile().target(), "chrome150");
+        // The redirect log is the same handle the client records into.
+        let log = client.redirect_log();
+        assert_eq!(client.redirect_history().len(), log.lock().unwrap().len());
+    }
+
+    #[test]
+    fn request_emulation_and_emulation_over_replace_the_lists() {
+        let client = client();
+        let emulation = client.request_emulation(Some("TLS_AES_128_GCM_SHA256"), Some("X25519"), Some("0-5-10"));
+        let tls = emulation.tls_options.as_ref().expect("tls options");
+        assert_eq!(tls.cipher_list.as_deref(), Some("TLS_AES_128_GCM_SHA256"));
+        assert_eq!(tls.curves_list.as_deref(), Some("X25519"));
+        let builder = Client::builder(Profile::find("chrome150").unwrap()).cipher_list("TLS_AES_128_GCM_SHA256").curves("X25519");
+        let base = client.emulation().clone();
+        let over = builder.emulation_over(&base).unwrap();
+        assert_eq!(
+            over.tls_options.as_ref().unwrap().cipher_list.as_deref(),
+            Some("TLS_AES_128_GCM_SHA256")
+        );
+    }
+
+    #[test]
+    fn every_builder_setter_lands_in_the_prepared_value() {
+        let shares = client().shares();
+        // A cipher list BoringSSL accepts at the minimum version this builder
+        // sets; the preset's own list is already one.
+        let ciphers =
+            Profile::find("chrome150").unwrap().emulation().tls_options.as_ref().unwrap().cipher_list.clone().unwrap().to_string();
+        let client = Client::builder(Profile::find("chrome150").unwrap())
+            .connect_timeout(Duration::from_secs(3))
+            .dns_servers(["127.0.0.1:53".parse().unwrap()])
+            .doh_url("https://doh.example/dns-query")
+            .follow_max_redirects(7)
+            .shares(shares)
+            .no_system_proxy(true)
+            .stream_weight(64)
+            .cipher_list(ciphers.as_str())
+            .curves("X25519")
+            .min_tls_version("1.2")
+            .discard_cookies(true)
+            .http2_only(true)
+            .https_only(false)
+            .retry(wreq::retry::Policy::default())
+            .tls_cert_store(crate::quic::testserver::test_cert_store(&crate::quic::testserver::pem_of(
+                &crate::quic::testserver::certificate_pair().0,
+            )))
+            .build()
+            .unwrap();
+        // The overrides reach `prepared`.
+        assert!(client.prepared().cipher_list().is_some());
+        // The no-proxy and http2 flags are honored by `build_with`; the build
+        // succeeding is what this asserts, since the transport owns them.
+        assert_eq!(client.profile().target(), "chrome150");
+    }
+
+    #[test]
+    fn a_connect_timeout_and_interface_are_recorded() {
+        // `interface` is a platform-gated builder; on this host it is set.
+        let client = Client::builder(Profile::find("chrome150").unwrap()).connect_timeout(Duration::from_millis(1)).build();
+        // A 1 ms connect timeout still builds.
+        assert!(client.is_ok());
+        #[cfg(target_os = "linux")]
+        {
+            let built = Client::builder(Profile::find("chrome150").unwrap()).interface("lo").build();
+            assert!(
+                built.is_ok(),
+                "interface lo built: {}",
+                built.err().map(|error| error.to_string()).unwrap_or_default()
+            );
+        }
+    }
+
+    #[test]
+    fn a_https_only_client_and_http2_only_are_built() {
+        let https = Client::builder(Profile::find("chrome150").unwrap()).https_only(true).build().unwrap();
+        let request = https.get("http://example.com/x").build();
+        // A clear-text URL is rejected by an https-only client.
+        assert!(request.is_ok(), "the builder is lazy; the send would fail");
+        let h2 = Client::builder(Profile::find("chrome150").unwrap()).http2_only(true).build().unwrap();
+        assert!(h2.get("https://example.com").build().is_ok());
+    }
+
+    #[test]
+    fn a_trust_store_and_identity_are_accepted() {
+        let store =
+            crate::quic::testserver::test_cert_store(&crate::quic::testserver::pem_of(&crate::quic::testserver::certificate_pair().0));
+        let client = Client::builder(Profile::find("chrome150").unwrap()).tls_cert_store(store).build();
+        assert!(client.is_ok());
+        // An identity from a PEM pair likewise reaches the connector.
+        // `Identity` comes from a PKCS#8 pair; a matching pair reaches the
+        // connector. The test certificate's key is the one that pairs with
+        // its PEM.
+        let (cert, key) = crate::quic::testserver::certificate_pair();
+        let cert_pem = crate::quic::testserver::pem_of(&cert);
+        let key_pem = String::from_utf8(key.private_key_to_pem_pkcs8().expect("pkcs8 key")).expect("pem is utf-8");
+        let identity = wreq::tls::trust::Identity::from_pkcs8_pem(cert_pem.as_bytes(), key_pem.as_bytes()).expect("a matching pair");
+        let client = Client::builder(Profile::find("chrome150").unwrap()).identity(identity).build();
+        assert!(client.is_ok());
+    }
+
+    #[test]
+    fn a_doh_url_that_is_not_https_is_an_error() {
+        let result = Client::builder(Profile::find("chrome150").unwrap()).doh_url("http://doh.example").build();
+        let error = result.err().expect("a plain http DoH URL is refused");
+        assert!(error.to_string().contains("https"), "{error}");
+    }
+
+    #[test]
+    fn a_new_tor_alias_names_its_wire_target() {
+        // The `tor` alias resolves to the `tor145` record but keeps its name.
+        let profile = Profile::find("tor").unwrap();
+        assert_eq!(profile.target(), "tor145");
+        assert_eq!(profile.name(), "tor");
+        let client = Client::new(profile).unwrap();
+        assert_eq!(client.profile().target(), "tor145");
     }
 }

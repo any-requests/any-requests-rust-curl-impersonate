@@ -1,4 +1,4 @@
-// A C# binding for the rust-curl-impersonate C ABI (ABI v10), with P/Invoke
+// A C# binding for the rust-curl-impersonate C ABI (ABI v11), with P/Invoke
 // from the BCL — no NuGet package, no native wrapper.
 //
 //     using Rci;
@@ -746,6 +746,7 @@ namespace Rci
         internal static IntPtr rci_client_new_with_options(IntPtr profile, IntPtr options) => Marshal.GetDelegateForFunctionPointer<TwoStringFn>(Function("rci_client_new_with_options"))(profile, options);
         internal static void rci_client_free(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleVoidFn>(Function("rci_client_free"))(handle);
         internal static IntPtr rci_client_profile(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_client_profile"))(handle);
+        internal static IntPtr rci_option_keys() => Marshal.GetDelegateForFunctionPointer<NoArgStringFn>(Function("rci_option_keys"))();
         internal static IntPtr rci_request(IntPtr handle, IntPtr method, IntPtr url, IntPtr body, nuint length) => Marshal.GetDelegateForFunctionPointer<HandleMethodUrlBodyFn>(Function("rci_request"))(handle, method, url, body, length);
         internal static IntPtr rci_request_with(IntPtr handle, IntPtr method, IntPtr url, IntPtr headers, IntPtr body) => Marshal.GetDelegateForFunctionPointer<FiveStringFn>(Function("rci_request_with"))(handle, method, url, headers, body);
         internal static IntPtr rci_get(IntPtr profile, IntPtr url) => Marshal.GetDelegateForFunctionPointer<TwoStringFn>(Function("rci_get"))(profile, url);

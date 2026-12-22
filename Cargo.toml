@@ -5,7 +5,7 @@ members = ["bindings/ffi"]
 # `vendor/btls*` and `vendor/tokio-btls` are excluded for the same reason; the
 # `btls-sys` test target trips `unnecessary_transmute`/`malloc` lints that the
 # upstream crate has not fixed.
-exclude = ["vendor/wreq", "vendor/quinn", "vendor/quinn-proto", "vendor/btls", "vendor/btls-sys", "vendor/tokio-btls", "vendor/tiny-hex"]
+exclude = ["vendor/wreq", "vendor/quinn", "vendor/quinn-proto", "vendor/btls", "vendor/btls-sys", "vendor/tokio-btls", "vendor/tiny-hex", "vendor/qpack"]
 resolver = "2"
 
 [package]
@@ -15,7 +15,16 @@ edition = "2021"
 license = "MIT"
 description = "Rust rewrite of curl-impersonate: browser TLS and HTTP/2 fingerprints for all 48 curl-impersonate targets"
 repository = "https://github.com/any-requests/any-requests-rust-curl-impersonate"
-rust-version = "1.85"
+# The transitive tree (via wreq's `http`/`idna`/`time`) requires 1.88: `time`
+# 0.3.55, `icu_*` 2.4 and `idna_adapter` 1.2 all declare 1.88+. The previous
+# "1.85" was never built on 1.85 and is not achievable with today's resolution;
+# CI's `msrv` job builds on exactly this version so the claim stays true.
+rust-version = "1.88"
+
+[features]
+# The in-process QUIC/TLS peer the tests drive. It is behind a feature so
+# `bindings/ffi` (a separate workspace member) can reuse it.
+test-support = []
 
 [dependencies]
 # The custom transport changes live in the repository, not in a registry patch,
@@ -37,9 +46,12 @@ getrandom = "0.3"
 bytes = "1"
 foreign-types = "0.5"
 webpki-root-certs = "1.0.8"
-qpack = "0.1.0"
+qpack = { path = "vendor/qpack" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# `interface` reaches the QUIC UDP socket through `SO_BINDTODEVICE`; wreq already
+# pulls socket2 in with the `all` feature, so this adds no new crate.
+socket2 = { version = "0.6", features = ["all"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }

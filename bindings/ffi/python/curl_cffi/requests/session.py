@@ -896,7 +896,7 @@ class Session(_BaseSession):
                     "status": streamed.status, "version": streamed.version,
                     "url": streamed.url, "headers": streamed.raw["headers"],
                     "body": b"".join(chunks), "body_is_text": streamed.body_is_text,
-                    # ABI 12: the streaming entry parses Set-Cookie itself, so
+                    # ABI 11: the streaming entry parses Set-Cookie itself, so
                     # the response's jar is those rows rather than a re-split.
                     "cookies": streamed.raw.get("cookies"),
                 }

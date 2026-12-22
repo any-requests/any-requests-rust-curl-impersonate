@@ -32,7 +32,7 @@ repository's `vendor/`, and a path or git dependency carries them along.
 | **48** | curl-impersonate browser presets, all usable — including Chrome 150–152, Firefox 153–155, Safari 260/270, OkHttp and Tor |
 | **243** | captured client records + 69 aliases across 28 client families (Chrome 58–161, Firefox 55–162, Safari, iOS, Android and language runtimes) |
 | **186** | of those records reproduce their capture byte for byte (`exact`); every other one names the field it cannot send |
-| **51** | functions in the C ABI shared library, prebuilt for 18 platforms |
+| **52** | functions in the C ABI shared library, prebuilt for 18 platforms |
 | **9** | ready-made language bindings shipped in every release archive: Python, Java, Go, Node, PHP, C++, Ruby, C#/.NET, Dart |
 
 ## Contents
@@ -61,7 +61,7 @@ Rust:
 
 ```toml
 [dependencies]
-any-requests-rust-curl-impersonate = { git = "https://github.com/any-requests/any-requests-rust-curl-impersonate" }
+rust-curl-impersonate = { git = "https://github.com/any-requests/any-requests-rust-curl-impersonate" }
 ```
 
 Other languages download an archive from
@@ -547,7 +547,9 @@ of the record claiming `exact`. The evidence is
   lands in 1..=1024. `15:AUTO`'s source connection ID is the same bytes as the
   header's. `active_connection_id_limit` (0x0e) is sent at the preset value and
   quinn's connection-id queue grows to match (Firefox 147 advertises 8, Safari
-  270 advertises 64).
+  270 advertises 64). The handle's `timeout`, `insecure`/`ca_pem`, `interface`
+  and `max_filesize`, plus the response's `trailers`, apply to the QUIC path
+  too: a peer that accepts UDP and never answers times out instead of hanging.
 
 ## Verified
 
@@ -583,8 +585,8 @@ JA4 and nothing else, so the gates now sweep the whole library:
 ## Other languages
 
 `bindings/ffi` exposes the crate as a C ABI shared library (`cdylib` + `rci.h`),
-which Python/Node/Go/Java/C++ and others link directly. The ABI is version 10,
-**51 functions** — the complete, per-function reference a wrapper implements
+which Python/Node/Go/Java/C++ and others link directly. The ABI is version 11,
+**52 functions** — the complete, per-function reference a wrapper implements
 against is [docs/native-api.md](docs/native-api.md), generated from `rci.h`,
 `abi-lock.json`, `abi-shapes.json` and the Rust docs and kept current by CI.
 
@@ -611,11 +613,11 @@ must be freed with `rci_string_free`; a handle with `rci_client_free`.
 
 Nine ready-made bindings ship in every release archive, each with its own tests:
 `python/rci_bindings.py` (ctypes, reads `rci.h` at load time and applies every
-signature it declares; also ships `Job`, `AsyncClient`, `WebSocket` and `stream()`), `java/` (standalone Maven project, JNA, 22 JUnit tests), `go/` (cgo,
-19 tests), `node/rci.js` (koffi, 23 checks), `php/rci.php` (PHP 7.4+ FFI, 42
-checks), `include/rci.hpp` (header-only C++17, 46 checks), `ruby/rci.rb` (Fiddle,
-52 checks), `csharp/Rci.cs` (P/Invoke, 50 checks) and `dart/lib/rci.dart`
-(`dart:ffi` + `package:ffi`, 40 checks). All run against the offline test server
+signature it declares; also ships `Job`, `AsyncClient`, `WebSocket` and `stream()`), `java/` (standalone Maven project, JNA, 23 JUnit tests), `go/` (cgo,
+23 tests), `node/rci.js` (koffi, 26 checks), `php/rci.php` (PHP 7.4+ FFI, 45
+checks), `include/rci.hpp` (header-only C++17, 47 checks), `ruby/rci.rb` (Fiddle,
+55 checks), `csharp/Rci.cs` (P/Invoke, 53 checks) and `dart/lib/rci.dart`
+(`dart:ffi` + `package:ffi`, 43 checks). All run against the offline test server
 in CI. Function-level detail: [bindings/ffi/README.md](bindings/ffi/README.md), the full
 reference: [docs/native-api.md](docs/native-api.md);
 per-language walkthrough: [docs/embedding.md](docs/embedding.md); writing a
@@ -697,7 +699,7 @@ The repository has two GitHub Actions workflows:
   `rust-curl-impersonate-ffi-<version>-<target>.tar.gz` (`.zip` for Windows,
   containing `lib/`, `include/rci.h`, `bin/echo`, LICENSE and the binding
   README), and publishes with `SHA256SUMS` only when every target builds. The
-  latest is `v0.4.0`:
+  latest is `v0.5.0`:
   <https://github.com/any-requests/any-requests-rust-curl-impersonate/releases>.
 
 Reproduce one platform's artefact locally:
@@ -705,7 +707,7 @@ Reproduce one platform's artefact locally:
 ```bash
 cargo build --release -p any-requests-rust-curl-impersonate --example echo --target <triple>
 cargo build --release -p rust-curl-impersonate-ffi --target <triple>
-python3 scripts/package_artifact.py --target <triple> --version 0.4.0 --out dist
+python3 -I scripts/package_artifact.py --target <triple> --version 0.5.0 --out dist
 ```
 
 `btls-sys` builds BoringSSL with CMake at compile time, so every target needs a
@@ -714,7 +716,7 @@ matching C/C++ toolchain: `gcc/g++-aarch64-linux-gnu` for Linux aarch64, Zig
 and each platform's native toolchain for macOS/Windows.
 
 **For downstream users**: a Rust project depends with
-`any-requests-rust-curl-impersonate = { path = "..." }` or
+`rust-curl-impersonate = { path = "..." }` or
 `{ git = "https://github.com/any-requests/any-requests-rust-curl-impersonate" }`, with no
 patch or extra vendor configuration; other languages download the release
 archive for their platform, link the library in `lib/` and `#include "rci.h"`.

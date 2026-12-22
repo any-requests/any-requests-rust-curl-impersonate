@@ -7,15 +7,15 @@ description: Use when integrating rust-curl-impersonate as a native library from
 
 The fingerprint logic exists once, in Rust. Every other language talks to it
 through **one C ABI**: a shared library (`.so` / `.dylib` / `.dll`) or a static
-one (`.a` / `.lib`) plus `rci.h`, with **51 exported functions in ABI v10**.
+one (`.a` / `.lib`) plus `rci.h`, with **52 exported functions in ABI 11**.
 A library that reports ABI 3 (`v0.4.0`) has the first 22; ABI 4 adds five
 (`rci_request_with_options`, `rci_client_cookies`, `rci_client_options` and the
 two terminate calls), ABI 5 adds twelve (`rci_request_upload`, the
 `rci_request_start`/`poll`/`job_free` background job, cookie-jar writes,
 WebSocket callbacks and the HTTP/3 streaming entry), ABI 6 adds eight (FTP,
-the non-HTTP protocol runner and the raw `rci_tls_*` stream), and ABI 7–10 add
+the non-HTTP protocol runner and the raw `rci_tls_*` stream), and ABI 7–11 add
 one each: `rci_request_stream_with_options`, `rci_cookie_header`,
-`rci_form_boundary` and `rci_request_wait`.
+`rci_form_boundary`, `rci_request_wait` and `rci_option_keys`.
 
 This skill is the working procedure. It exists because a C ABI has no
 reflection: an agent that guesses at signatures, ownership, or the JSON shapes
@@ -81,7 +81,7 @@ python3 scripts/verify_abi.py --lib rci/lib            # 18 offline checks
 python3 scripts/verify_abi.py --lib rci/lib --echo     # + a live request
 ```
 
-It proves what wrappers otherwise find out at runtime: all 36 exports present,
+It proves what wrappers otherwise find out at runtime: all 52 exports present,
 `rci_version() >= 4`, 48 presets, `NULL` handle/string handling, unknown
 profile and unknown option errors, and — with `--echo` — that the JA4 and
 Akamai h2 fingerprints on `tls.peet.ws` match the `chrome150` capture. If the

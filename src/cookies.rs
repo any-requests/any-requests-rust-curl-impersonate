@@ -888,3 +888,109 @@ mod host_tests {
         assert!(change.1.starts_with("\tFALSE\t/"), "{:?}", change.1);
     }
 }
+
+#[cfg(test)]
+mod jar_mutation_tests {
+    use super::*;
+
+    fn cookie(name: &str, value: &str, domain: &str, path: &str) -> StoredCookie {
+        StoredCookie {
+            name: name.to_string(),
+            value: value.to_string(),
+            domain: domain.to_string(),
+            path: path.to_string(),
+            secure: false,
+            http_only: false,
+            expires: 0,
+            host_only: false,
+        }
+    }
+
+    #[test]
+    fn set_replaces_a_same_named_cookie_and_delete_removes_it() {
+        let log = ChangeLog::with_discard(false, false);
+        log.set(cookie("a", "1", "example.com", "/"));
+        log.set(cookie("a", "2", "example.com", "/"));
+        let jar = log.jar();
+        assert_eq!(jar.len(), 1, "a same-key set replaces the old one");
+        assert_eq!(jar[0].value, "2");
+        log.set(cookie("b", "3", "example.com", "/"));
+        assert_eq!(log.jar().len(), 2);
+        assert!(log.delete("a", "example.com", "/"));
+        assert!(!log.delete("a", "example.com", "/"), "the second delete is a miss");
+        assert_eq!(log.jar().len(), 1);
+        assert_eq!(log.clear(), 1);
+        assert_eq!(log.clear(), 0);
+        assert!(log.jar().is_empty());
+    }
+
+    #[test]
+    fn wire_cookie_values_are_empty_without_a_match_and_split_by_version() {
+        let log = ChangeLog::with_discard(false, false);
+        log.set(cookie("a", "1", "example.com", "/"));
+        let uri = Uri::from_static("https://example.com/");
+        // No cookies for another origin.
+        assert!(log.wire_cookie_values(&Uri::from_static("https://other.example/"), Version::HTTP_11, &[]).is_empty());
+        // HTTP/2 and HTTP/3 split; HTTP/1.1 combines.
+        let h2 = log.wire_cookie_values(&uri, Version::HTTP_2, &[]);
+        assert_eq!(h2.len(), 1);
+        let h11 = log.wire_cookie_values(&uri, Version::HTTP_11, &[]);
+        assert_eq!(h11.len(), 1);
+        // An extra request cookie joins the jar's set.
+        let extra = vec![("b".to_string(), "2".to_string())];
+        let combined = log.wire_cookie_values(&uri, Version::HTTP_11, &extra);
+        assert!(combined[0].contains("b=2"), "{combined:?}");
+    }
+
+    #[test]
+    fn an_overlay_store_layers_request_cookies_over_the_jar() {
+        let log = std::sync::Arc::new(ChangeLog::with_discard(false, false));
+        log.seed("a", "1");
+        let overlay = OverlayCookies::new(std::sync::Arc::clone(&log), vec![("a".to_string(), "9".to_string())]);
+        let uri = Uri::from_static("https://example.com/");
+        let cookies = CookieStore::cookies(&overlay, &uri, Version::HTTP_11);
+        let text = match &cookies {
+            Cookies::Compressed(value) => value.to_str().ok().map(str::to_string),
+            Cookies::Uncompressed(values) => Some(values.iter().filter_map(|value| value.to_str().ok()).collect::<Vec<_>>().join("; ")),
+            Cookies::Empty => None,
+            _ => None,
+        };
+        assert!(text.is_some_and(|text| text.contains("a=9")), "the request value wins");
+        // A Set-Cookie through the overlay reaches the shared jar.
+        let header = [&HeaderValue::from_static("b=2")];
+        CookieStore::set_cookies(&overlay, &mut header.into_iter(), &uri);
+        assert!(log.jar().iter().any(|cookie| cookie.name == "b"));
+    }
+
+    #[test]
+    fn a_request_path_and_default_path_fall_back_to_root() {
+        // An empty path is the root, and a path with no directory is the root.
+        assert_eq!(request_path(&Uri::from_static("https://example.com")), "/");
+        assert_eq!(default_path(&Uri::from_static("https://example.com")), "/");
+        assert_eq!(default_path(&Uri::from_static("https://example.com/a/b/c")), "/a/b");
+        // A URI whose path is a single segment has no directory either.
+        assert_eq!(default_path(&Uri::from_static("https://example.com/only")), "/");
+        // An origin-form URI with no path is the root; the empty-path arm is
+        // unreachable from a parsed absolute URI.
+        let origin: Uri = "https://example.com".parse().unwrap();
+        assert_eq!(request_path(&origin), "/");
+    }
+
+    #[test]
+    fn host_matches_whether_it_is_a_subdomain_or_an_ip() {
+        assert!(host_matches("example.com", "", false), "an empty domain matches");
+        assert!(host_matches("a.example.com", ".example.com", false));
+        assert!(!host_matches("a.example.com", "example.com", true), "host-only is exact");
+        assert!(!host_matches("1.2.3.4", "example.com", false), "an IP only matches exactly");
+        assert!(host_matches("example.com", "example.com", true));
+    }
+
+    #[test]
+    fn a_netscape_line_with_an_expires_date_records_the_time() {
+        let uri = Uri::from_static("https://example.com/");
+        let fed = netscape_change(&uri, "id=1; Expires=Wed, 21 Oct 2037 07:28:00 GMT; Path=/");
+        let Some((action, _line, cookie)) = fed else { panic!("a valid Set-Cookie is recorded") };
+        assert_eq!(action, "SET");
+        assert!(cookie.expires > 0);
+    }
+}

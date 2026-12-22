@@ -1,8 +1,9 @@
-# The C ABI — authoritative contract (ABI version 6)
+# The C ABI — authoritative contract (ABI version 11)
 
 Derived from `rci.h`; every statement here was verified against a built library.
-47 functions, all `extern "C"`. The ABI is append-only: every signature and
-JSON shape that shipped in versions 1–4 is unchanged, and ABI 5 only appends.
+52 functions, all `extern "C"`. The ABI is append-only: every signature and
+JSON shape that shipped in an earlier version is unchanged, and a new version
+only appends.
 
 ## Ownership rules (read these first — they are what crash wrappers)
 

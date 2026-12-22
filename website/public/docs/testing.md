@@ -50,6 +50,12 @@ OK: every reachable line is covered
 - **排除测试脚手架**：`src/quic/testserver.rs` 是传输测试用的进程内 QUIC
   对端，属测试设施，不随库发布，因此不计入分母。用
   `--ignore-filename-regex` 排除。
+- **`test-support` feature 共用脚手架**：同一个 `testserver.rs`（以及它的
+  `serve_tls` / `serve_starttls` / `serve_once` / `serve_once_private` /
+  `serve_with_trailers` / `serve_dynamic_qpack` / `serve_bad_encoder` /
+  `serve_status_*` 等）在
+  `test-support` 特性下编译，`bindings/ffi` 的集成测试通过它复用进程内 QUIC 与
+  TLS 对端，驱动 ABI 的 HTTP/3 与协议路径。
 
 ## 两类「已承认但不算失败」的行
 
@@ -83,6 +89,27 @@ llvm-cov 会把一个**已执行**的 `if` / `for` / `while let` 块的收尾 `}
 
 在 stable 编译时 `cfg(coverage_nightly)` 不存在，那些标注函数会正常参与统计
 （等于把防御分支计入分母，覆盖率会略低），这只是信息，不影响普通构建与测试。
+
+### 1.5 C ABI 外壳
+
+`bindings/ffi/src/lib.rs` 是 C ABI 的外壳，同样纳入分母。它的产品代码里有一批
+**结构性不可达**的臂，2026-12-10 逐条审过，仍无法从测试构造：
+
+- `classify_error` 的 `ssl` / `incomplete_read` / `content_decoding` / `other`：
+  传输层把连接、握手、body、解码失败统一包成 `Kind::Connect`，因此请求路径上
+  只有 `is_connect` / `is_dns` / `is_timeout` / `is_redirect` / `is_builder` /
+  `is_request` 会命中。这些 kind 仍由文本分类器给出，绑定照样能分支。
+- `rci_tls_connect` 的 `Ok` 臂：这个入口不接受 `ca_pem`，自签名字书在测试里恒被
+  拒绝；`with_ca` 变体覆盖同一段 `Box::into_raw`。
+- `rci_tls_connect_with_ca` 的 `ca_pem` 构建失败：garbage PEM 被 store builder
+  当作「不添加根」接受，改为在握手处失败。
+- TLS read/write 的 I/O 错误臂：对端正常关闭时 BoringSSL 报零长度读（EOF），
+  不报错误。
+- WebSocket `Message::Close(None)` 与若干 redirect/verify/job 的兜底臂：传输总是
+  给出带 code 的 close 帧，alias 键本身已占据目标键，worker 总有结果，名字在
+  反序列化阶段就已拒绝。
+
+详见 `scripts/coverage.sh` 的 `UNREACHABLE` 列表，每一项都带注释。
 
 ### 3. 真正的行为行（会失败）
 

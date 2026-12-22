@@ -4,10 +4,16 @@
 //! writes request headers in the preset's pseudo-header and header order. The
 //! `h3` crate fixes both orders, so the frames are written here instead.
 //!
-//! QPACK encoding uses the `qpack` crate's stateless encoder, which emits
+//! QPACK *encoding* uses the `qpack` crate's stateless encoder, which emits
 //! fields in the order it is given and never touches the dynamic table. That
-//! matches what the presets produce: no preset relies on QPACK compression
-//! beyond the static table.
+//! matches what the presets produce: no preset's request compresses beyond the
+//! static table.
+//!
+//! QPACK *decoding* keeps a dynamic table per connection (`QpackState`): the
+//! presets advertise `SETTINGS_QPACK_MAX_TABLE_CAPACITY` (id 1), so a peer may
+//! compress its response against a dynamic table. Reading such a block
+//! statelessly fails `MissingRefs`; feeding the peer's encoder-stream INSERTs
+//! to `QpackState` resolves the references.
 
 use bytes::{Buf, BufMut, BytesMut};
 use qpack::{encode_stateless, HeaderField};
@@ -17,7 +23,7 @@ use crate::profile::H3Setting;
 /// A control stream type.
 const STREAM_CONTROL: u64 = 0x00;
 /// A QPACK encoder stream type.
-const STREAM_ENCODER: u64 = 0x02;
+pub const STREAM_ENCODER: u64 = 0x02;
 /// A QPACK decoder stream type.
 const STREAM_DECODER: u64 = 0x03;
 
@@ -58,6 +64,12 @@ pub fn headers_frame(headers: &[(&str, &str)]) -> Vec<u8> {
     let mut block = BytesMut::new();
     encode_stateless(&mut block, &fields).expect("stateless qpack encoding");
     frame(FRAME_HEADERS, &block)
+}
+
+/// A HEADERS frame wrapping an already QPACK-encoded block, for a peer that
+/// compresses against its dynamic table (so this side does not re-encode).
+pub fn headers_frame_raw(block: &[u8]) -> Vec<u8> {
+    frame(FRAME_HEADERS, block)
 }
 
 /// A DATA frame.
@@ -148,7 +160,7 @@ fn frame(frame_type: u64, payload: &[u8]) -> Vec<u8> {
     out.to_vec()
 }
 
-fn varint(value: u64) -> Vec<u8> {
+pub fn varint(value: u64) -> Vec<u8> {
     let mut out = BytesMut::new();
     write_varint(&mut out, value);
     out.to_vec()
@@ -312,5 +324,173 @@ mod more_tests {
         assert_eq!(data[0], 0x00, "DATA frame type");
         let headers = headers_frame(&[(":method", "GET")]);
         assert_eq!(headers[0], 0x01, "HEADERS frame type");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// QPACK dynamic table (RFC 9204).
+//
+// The presets advertise `SETTINGS_QPACK_MAX_TABLE_CAPACITY` (id 1, e.g. 65536),
+// so a peer is free to compress responses against a dynamic table and send
+// them as encoder-stream INSERTs plus HEADER blocks that reference them.
+// `decode_stateless` rejects any dynamic reference (`MissingRefs`), which made
+// such a peer's response undecodable even though we had told it we support it.
+// `QpackState` keeps one decoder per connection: the encoder stream feeds it
+// INSERTs, and every HEADERS block is decoded against it.
+// ---------------------------------------------------------------------------
+
+use std::sync::Mutex;
+
+use qpack::{Decoder, DynamicTable};
+
+/// One connection's QPACK decoder state.
+///
+/// A peer only sends dynamic references when the client's SETTINGS advertised a
+/// table capacity, so this is installed only when the preset's `1:` setting is
+/// non-zero. It is `Send` and shared behind a `Mutex` because the encoder
+/// stream drains on a background task while the request thread decodes HEADERS.
+pub struct QpackState {
+    decoder: Mutex<Decoder>,
+}
+
+impl QpackState {
+    /// A decoder whose table can grow to `capacity` bytes (the value sent in
+    /// `SETTINGS_QPACK_MAX_TABLE_CAPACITY`). `0` is the stateless-only peer.
+    pub fn new(capacity: u64) -> Result<Self, String> {
+        let mut table = DynamicTable::new();
+        table.set_max_size(capacity as usize).map_err(|error| format!("qpack table size: {error:?}"))?;
+        // A peer may let a request stream block until its INSERT arrives; the
+        // cap is our advertised `SETTINGS_QPACK_BLOCKED_STREAMS` (100, the same
+        // default the presets use).
+        if let Err(error) = table.set_max_blocked(100) {
+            return Err(format!("qpack blocked streams: {error:?}"));
+        }
+        Ok(Self {
+            decoder: Mutex::new(table.into()),
+        })
+    }
+
+    /// The capacity the preset advertised (`0` when it advertised none), so the
+    /// caller can skip building a state it will never need.
+    pub fn advertised_capacity(settings: &[H3Setting]) -> u64 {
+        settings
+            .iter()
+            .find_map(|setting| match setting {
+                H3Setting::Value(ID_QPACK_MAX_TABLE_CAPACITY, value) => Some(*value),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+
+    /// Feed bytes read from the peer's QPACK encoder stream. Returns the number
+    /// of bytes of INSERT instructions processed; incomplete trailing bytes are
+    /// left for the next call.
+    pub fn on_encoder_bytes(&self, read: &mut impl bytes::Buf) -> Result<(), String> {
+        let mut ack = bytes::BytesMut::new();
+        self.decoder
+            .lock()
+            .expect("qpack decoder")
+            .on_encoder_recv(read, &mut ack)
+            .map_err(|error| format!("qpack encoder stream: {error}"))?;
+        Ok(())
+    }
+
+    /// Decode a HEADERS payload against the dynamic table. A block that
+    /// references entries the encoder stream has not delivered yet is
+    /// `MissingRefs`; the caller retries after the encoder stream catches up.
+    pub fn decode(&self, payload: &[u8]) -> Result<Vec<(String, String)>, String> {
+        let decoded = self.decoder.lock().expect("qpack decoder").decode_header(&mut &payload[..]).map_err(|error| error.to_string())?;
+        Ok(decoded
+            .fields
+            .into_iter()
+            .map(|field| {
+                let (name, value) = field.into_inner();
+                (
+                    String::from_utf8_lossy(&name).into_owned(),
+                    String::from_utf8_lossy(&value).into_owned(),
+                )
+            })
+            .collect())
+    }
+}
+
+/// `SETTINGS_QPACK_MAX_TABLE_CAPACITY` (RFC 9204 section 3.2.1).
+pub const ID_QPACK_MAX_TABLE_CAPACITY: u64 = 1;
+
+#[cfg(test)]
+mod qpack_dynamic_tests {
+    use super::*;
+    use qpack::{Encoder, HeaderField};
+
+    fn field(name: &str, value: &str) -> HeaderField {
+        HeaderField::new(name.as_bytes().to_vec(), value.as_bytes().to_vec())
+    }
+
+    /// The core of the fix: a peer that compresses a response against its
+    /// dynamic table sends the INSERT on the encoder stream and the HEADER
+    /// block refers to it. `decode_stateless` rejects that block
+    /// (`MissingRefs`); `QpackState` resolves it once the encoder stream
+    /// delivered the INSERT.
+    #[test]
+    fn a_dynamic_reference_resolves_once_the_encoder_stream_is_fed() {
+        let capacity = 4096u64;
+        // The peer side: an encoder with a dynamic table, so `x-custom` is
+        // inserted and the next block references it.
+        let mut encoder = Encoder::with_capacity(capacity as usize).unwrap();
+        let mut block = bytes::BytesMut::new();
+        let mut encoder_stream = bytes::BytesMut::new();
+        // First encode inserts `x-custom: 42` into the table and emits the
+        // INSERT on `encoder_stream`.
+        encoder.encode(0, &mut block, &mut encoder_stream, [field("x-custom", "42")]).unwrap();
+        let mut second_block = bytes::BytesMut::new();
+        let mut second_stream = bytes::BytesMut::new();
+        // The same field now matches the dynamic table, so this block is a
+        // dynamic reference and needs the first INSERT.
+        let required = encoder.encode(4, &mut second_block, &mut second_stream, [field("x-custom", "42")]).unwrap();
+        assert!(
+            required > 0 || !second_stream.is_empty(),
+            "the second block should reference the dynamic table"
+        );
+
+        // The client side: stateless decoding of an untouched encoder stream is
+        // wrong; with the INSERT fed first it resolves.
+        let state = QpackState::new(capacity).unwrap();
+        let mut insert = &encoder_stream[..];
+        state.on_encoder_bytes(&mut insert).unwrap();
+        let mut tail = &second_stream[..];
+        state.on_encoder_bytes(&mut tail).unwrap();
+        let decoded = state.decode(&second_block).expect("dynamic block decodes");
+        assert_eq!(decoded, vec![("x-custom".to_string(), "42".to_string())]);
+
+        // Without the INSERT the same block is undecodable, which is exactly
+        // what the old stateless path did.
+        let fresh = QpackState::new(capacity).unwrap();
+        assert!(fresh.decode(&second_block).is_err(), "an unfed dynamic reference must not decode");
+    }
+
+    #[test]
+    fn the_advertised_capacity_reads_the_setting_and_defaults_to_zero() {
+        assert_eq!(
+            QpackState::advertised_capacity(&[H3Setting::Value(1, 65536), H3Setting::Value(6, 262144)]),
+            65536
+        );
+        assert_eq!(QpackState::advertised_capacity(&[H3Setting::Value(6, 1)]), 0);
+        assert_eq!(QpackState::advertised_capacity(&[H3Setting::Grease]), 0);
+    }
+}
+
+#[cfg(test)]
+mod qpack_bad_instruction_tests {
+    use super::*;
+
+    /// A byte that matches no QPACK encoder-instruction prefix (0x10: the top
+    /// three bits are 000 and the low bits are not a Duplicate, and bit 0x20 is
+    /// clear so it is not a table-size update) is a decode error the encoder
+    /// reader reports, so the connection stops feeding the decoder.
+    #[test]
+    fn a_bad_encoder_instruction_is_an_error() {
+        let state = QpackState::new(4096).unwrap();
+        let mut bad: &[u8] = &[0x10];
+        assert!(state.on_encoder_bytes(&mut bad).is_err(), "0x10 is not a QPACK encoder instruction");
     }
 }

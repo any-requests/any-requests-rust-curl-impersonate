@@ -17,6 +17,9 @@ use quinn_proto::{ConnectionId, Side};
 
 use std::sync::{Arc, Mutex};
 
+/// The one-at-a-time lock the QUIC tests share (see [`serial`]).
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A [`quinn_proto::crypto::AeadKey`] backed by BoringSSL AES-256-GCM.
 ///
 /// quinn's own token key needs a HKDF-backed AEAD. The vendored quinn is built
@@ -201,7 +204,9 @@ impl BoringServerConfig {
     /// The certificate is returned so a client test can trust its own leaf
     /// without a CA.
     pub fn new() -> Result<(Self, X509), String> {
-        let (cert, key) = certificate()?;
+        // The shared leaf, so a test that trusts `certificate_pair()`'s
+        // certificate also trusts the one this server presents.
+        let (cert, key) = certificate_pair();
         let mut builder = SslContextBuilder::new(SslMethod::tls()).map_err(|e| e.to_string())?;
         builder.set_verify(SslVerifyMode::NONE);
         builder.set_min_proto_version(Some(SslVersion::TLS1_3)).map_err(|e| e.to_string())?;
@@ -240,8 +245,166 @@ impl BoringServerConfig {
     }
 }
 
-pub(crate) fn certificate_pair() -> (X509, PKey<Private>) {
-    certificate().expect("test certificate")
+/// The loopback leaf and key a test server presents.
+///
+/// Generated once and shared: a test that reads a `serve_*` helper's PEM and
+/// trusts it on a second client must trust the same leaf the server presented,
+/// and a fresh pair per call would be a different one.
+pub fn certificate_pair() -> (X509, PKey<Private>) {
+    static PAIR: std::sync::OnceLock<(X509, PKey<Private>)> = std::sync::OnceLock::new();
+    let (cert, key) = PAIR.get_or_init(|| certificate().expect("test certificate"));
+    (cert.clone(), key.clone())
+}
+
+/// A trust store that holds the PEM a TLS test server presents, so a client
+/// pointed at `localhost` completes the handshake the way a real deployment
+/// would against a public root. The server and the client must share one
+/// certificate, so every `serve_*` helper returns its PEM.
+pub fn test_cert_store(pem: &str) -> wreq::tls::trust::CertStore {
+    wreq::tls::trust::CertStore::builder().add_pem_cert(pem).build().expect("test cert store")
+}
+
+/// The PEM text of `cert`, for a store that trusts exactly that leaf.
+pub fn pem_of(cert: &X509) -> String {
+    String::from_utf8(cert.to_pem().expect("test certificate pem")).expect("pem is utf-8")
+}
+
+/// A reader/writer over one server-side socket, with the line helpers the
+/// text protocols (FTP, SMTP, IMAP, POP3, LDAP, MQTT, RTSP) all speak.
+pub struct ServerIo<S> {
+    stream: S,
+}
+
+impl<S> ServerIo<S> {
+    pub fn new(stream: S) -> Self {
+        Self { stream }
+    }
+}
+
+impl<S: std::io::Read> ServerIo<S> {
+    /// Fill `buffer` from the stream, tolerating a short read.
+    pub fn read_exact_vec(&mut self, buffer: &mut [u8]) -> Option<()> {
+        let mut filled = 0;
+        while filled < buffer.len() {
+            match self.stream.read(&mut buffer[filled..]) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => filled += n,
+            }
+        }
+        Some(())
+    }
+
+    /// Read exactly `length` bytes; an error short-circuits a failed read.
+    pub fn read_exact_bytes(&mut self, length: usize) -> Option<Vec<u8>> {
+        let mut bytes = vec![0u8; length];
+        self.stream.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    /// One BER (ASN.1 definite-length) message, header included. LDAP is the
+    /// protocol that speaks it; the helper lives here so its tests share the
+    /// server scaffolding.
+    pub fn read_ber(&mut self) -> Option<Vec<u8>> {
+        let header = self.read_exact_bytes(2)?;
+        let length = if header[1] & 0x80 == 0 {
+            header[1] as usize
+        } else {
+            let count = (header[1] & 0x7f) as usize;
+            self.read_exact_bytes(count)?.iter().fold(0usize, |acc, byte| acc << 8 | *byte as usize)
+        };
+        let mut full = header;
+        full.extend(self.read_exact_bytes(length)?);
+        Some(full)
+    }
+
+    /// The next line without its terminator, or `None` at end of stream.
+    pub fn read_line(&mut self) -> Option<String> {
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            match self.stream.read(&mut byte) {
+                Ok(0) | Err(_) => return None,
+                Ok(_) => {
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    if byte[0] != b'\r' {
+                        line.push(byte[0]);
+                    }
+                }
+            }
+        }
+        Some(String::from_utf8_lossy(&line).to_string())
+    }
+}
+
+impl<S: std::io::Write> ServerIo<S> {
+    pub fn write_all(&mut self, bytes: &[u8]) {
+        let _ = self.stream.write_all(bytes);
+        let _ = self.stream.flush();
+    }
+}
+
+/// Run a TLS 1.3 server on `127.0.0.1:0` that completes a handshake for
+/// `localhost`, then runs `handler` over the encrypted stream in a background
+/// thread. Returns the port and the join handle.
+///
+/// The protocols below TLS (SMTP, IMAP, POP3, LDAP, MQTT, RTSP, FTP) all use
+/// the same handshake shape, so one server helper drives every implicit-TLS
+/// test.
+pub fn serve_tls(
+    handler: impl FnOnce(&mut ServerIo<btls::ssl::SslStream<std::net::TcpStream>>) + Send + 'static,
+) -> (u16, String, std::thread::JoinHandle<()>) {
+    let (cert, key) = certificate_pair();
+    let mut acceptor = btls::ssl::SslAcceptor::mozilla_intermediate_v5(btls::ssl::SslMethod::tls()).expect("acceptor");
+    acceptor.set_certificate(&cert).expect("certificate");
+    acceptor.set_private_key(&key).expect("key");
+    acceptor.check_private_key().expect("key pair");
+    let acceptor = std::sync::Arc::new(acceptor.build());
+    let pem = pem_of(&cert);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let Ok((socket, _)) = listener.accept() else { return };
+        let Ok(ssl) = Ssl::new(acceptor.context()) else { return };
+        let Ok(stream) = ssl.accept(socket) else { return };
+        handler(&mut ServerIo::new(stream));
+    });
+    (port, pem, handle)
+}
+
+/// Like [`serve_tls`], but for an explicit-TLS protocol: it speaks the given
+/// plain-text preface first, then answers with `upgrade_reply`, completes the
+/// TLS handshake on the same socket, and runs `handler` over the encrypted
+/// stream. This is STARTTLS/AUTH TLS/StartTLS in one shape.
+pub fn serve_starttls(
+    preface: &'static [u8],
+    read_preface: impl FnOnce(&mut ServerIo<std::net::TcpStream>) + Send + 'static,
+    upgrade_reply: &'static [u8],
+    handler: impl FnOnce(&mut ServerIo<btls::ssl::SslStream<std::net::TcpStream>>) + Send + 'static,
+) -> (u16, String, std::thread::JoinHandle<()>) {
+    let (cert, key) = certificate_pair();
+    let mut acceptor = btls::ssl::SslAcceptor::mozilla_intermediate_v5(btls::ssl::SslMethod::tls()).expect("acceptor");
+    acceptor.set_certificate(&cert).expect("certificate");
+    acceptor.set_private_key(&key).expect("key");
+    acceptor.check_private_key().expect("key pair");
+    let acceptor = std::sync::Arc::new(acceptor.build());
+    let pem = pem_of(&cert);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let Ok((socket, _)) = listener.accept() else { return };
+        {
+            let mut plain = ServerIo::new(socket.try_clone().expect("clone"));
+            plain.write_all(preface);
+            read_preface(&mut plain);
+            plain.write_all(upgrade_reply);
+        }
+        let Ok(ssl) = Ssl::new(acceptor.context()) else { return };
+        let Ok(stream) = ssl.accept(socket) else { return };
+        handler(&mut ServerIo::new(stream));
+    });
+    (port, pem, handle)
 }
 
 fn certificate() -> Result<(X509, PKey<Private>), String> {
@@ -263,6 +426,14 @@ fn certificate() -> Result<(X509, PKey<Private>), String> {
     let context = cert.x509v3_context(None, None);
     let san = san.build(&context).map_err(|e| e.to_string())?;
     cert.append_extension(&san).map_err(|e| e.to_string())?;
+    // A self-signed leaf that is also trusted as a root has to carry the CA
+    // basic constraint: BoringSSL refuses a self-signed trust anchor that
+    // does not, and a TLS client pointed at this store would then fail
+    // `CERTIFICATE_VERIFY_FAILED` instead of completing the handshake.
+    let constraints = btls::x509::extension::BasicConstraints::new().critical().ca().build().map_err(|e| e.to_string())?;
+    cert.append_extension(&constraints).map_err(|e| e.to_string())?;
+    let usage = btls::x509::extension::KeyUsage::new().critical().digital_signature().key_cert_sign().build().map_err(|e| e.to_string())?;
+    cert.append_extension(&usage).map_err(|e| e.to_string())?;
     cert.sign(&key, MessageDigest::sha256()).map_err(|e| e.to_string())?;
     Ok((cert.build(), key))
 }
@@ -544,6 +715,297 @@ pub async fn serve_once(body: &'static str) -> Result<(std::net::SocketAddr, Run
     Ok((address, Running { endpoint, task }))
 }
 
+/// [`serve_once`] for a peer whose leaf is **not** in the process-wide
+/// `TEST_ROOTS`. The only way to trust it is the client's own `ca_pem`, so a
+/// test can tell that input apart from the shared test roots. Returns the
+/// address, the endpoint and the leaf's PEM.
+pub async fn serve_once_private(body: &'static str) -> Result<(std::net::SocketAddr, Running, String), String> {
+    let (crypto, der) = server_config()?;
+    // The PEM is the same leaf the TLS test server presents, so only a client
+    // that is handed this PEM (through `ca_pem`) can trust the QUIC peer.
+    let leaf = pem_of(&X509::from_der(&der).map_err(|error| error.to_string())?);
+    let mut server = quinn::ServerConfig::new(crypto, std::sync::Arc::new(TokenKey { key: [7u8; 32] }));
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(std::time::Duration::from_secs(5).try_into().unwrap()));
+    server.transport_config(std::sync::Arc::new(transport));
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+    let address = socket.local_addr().map_err(|error| error.to_string())?;
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::new(std::sync::Arc::new(ResetKey { key: [9u8; 32] })),
+        Some(server),
+        socket,
+        std::sync::Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|error| error.to_string())?;
+    let endpoint_clone = endpoint.clone();
+    let task = tokio::spawn(async move {
+        let incoming = match endpoint_clone.accept().await {
+            Some(incoming) => incoming,
+            None => return,
+        };
+        let connection = match incoming.await {
+            Ok(connection) => connection,
+            Err(_) => return,
+        };
+        let _ = answer(&connection, body).await;
+        let _ = connection.closed().await;
+    });
+    Ok((address, Running { endpoint, task }, leaf))
+}
+
+/// Run a server endpoint that answers one HTTP/3 request with `body` and then
+/// a second HEADERS frame as the response's trailers, so a client's trailer
+/// mapping can be checked on a real exchange. The leaf is registered as a
+/// process-wide test root, like every other `serve_*` helper. Returns the
+/// address, the endpoint and the leaf's PEM.
+pub async fn serve_with_trailers(
+    body: &'static str,
+    trailers: Vec<(String, String)>,
+) -> Result<(std::net::SocketAddr, Running, String), String> {
+    let (crypto, der) = server_config()?;
+    super::crypto::TEST_ROOTS.lock().unwrap().push(der.clone());
+    let leaf = pem_of(&X509::from_der(&der).map_err(|error| error.to_string())?);
+    let trailers = std::sync::Arc::new(trailers);
+    let mut server = quinn::ServerConfig::new(crypto, std::sync::Arc::new(TokenKey { key: [7u8; 32] }));
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(std::time::Duration::from_secs(5).try_into().unwrap()));
+    server.transport_config(std::sync::Arc::new(transport));
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+    let address = socket.local_addr().map_err(|error| error.to_string())?;
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::new(std::sync::Arc::new(ResetKey { key: [9u8; 32] })),
+        Some(server),
+        socket,
+        std::sync::Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|error| error.to_string())?;
+    let endpoint_clone = endpoint.clone();
+    let task = tokio::spawn(async move {
+        let Some(incoming) = endpoint_clone.accept().await else { return };
+        let Ok(connection) = incoming.await else { return };
+        let _ = answer_with_trailers(&connection, body, &trailers).await;
+        let _ = connection.closed().await;
+    });
+    Ok((address, Running { endpoint, task }, leaf))
+}
+
+async fn answer_with_trailers(connection: &quinn::Connection, body: &'static str, trailers: &[(String, String)]) -> Result<(), String> {
+    exchange_prefaces(connection).await?;
+    let (mut send, mut recv) = connection.accept_bi().await.map_err(|e| format!("{e:?}"))?;
+    let mut request = bytes::BytesMut::new();
+    let mut chunk = [0u8; 4096];
+    while let Some(n) = recv.read(&mut chunk).await.map_err(|e| format!("{e:?}"))? {
+        request.extend_from_slice(&chunk[..n]);
+        while let Some(frame) = crate::quic::h3::decode_frame(&mut request) {
+            if let crate::quic::h3::Frame::Headers(_) = frame {
+                let head = crate::quic::h3::headers_frame(&[(":status", "200"), ("trailer-hint", "yes")]);
+                let _ = send.write_all(&head).await;
+                let data = crate::quic::h3::data_frame(body.as_bytes());
+                let _ = send.write_all(&data).await;
+                let trailer_list: Vec<(&str, &str)> = trailers.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+                let tail = crate::quic::h3::headers_frame(&trailer_list);
+                let _ = send.write_all(&tail).await;
+                let _ = send.finish();
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Run a server endpoint that answers one HTTP/3 request with a header block
+/// **compressed against the dynamic table**: the `x-dyn` field is INSERTed on
+/// the encoder stream and the reply's HEADERS references it. A client that
+/// only decodes the static table (the pre-fix behaviour) rejects this block;
+/// a client with a `QpackState` for its advertised capacity resolves it.
+pub async fn serve_dynamic_qpack(body: &'static str) -> Result<(std::net::SocketAddr, Running, String), String> {
+    let (crypto, der) = server_config()?;
+    super::crypto::TEST_ROOTS.lock().unwrap().push(der.clone());
+    let leaf = pem_of(&X509::from_der(&der).map_err(|error| error.to_string())?);
+    let mut server = quinn::ServerConfig::new(crypto, std::sync::Arc::new(TokenKey { key: [7u8; 32] }));
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(std::time::Duration::from_secs(5).try_into().unwrap()));
+    server.transport_config(std::sync::Arc::new(transport));
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+    let address = socket.local_addr().map_err(|error| error.to_string())?;
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::new(std::sync::Arc::new(ResetKey { key: [9u8; 32] })),
+        Some(server),
+        socket,
+        std::sync::Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|error| error.to_string())?;
+    let endpoint_clone = endpoint.clone();
+    let task = tokio::spawn(async move {
+        let Some(incoming) = endpoint_clone.accept().await else { return };
+        let Ok(connection) = incoming.await else { return };
+        let _ = answer_dynamic_qpack(&connection, body).await;
+        let _ = connection.closed().await;
+    });
+    Ok((address, Running { endpoint, task }, leaf))
+}
+
+async fn answer_dynamic_qpack(connection: &quinn::Connection, body: &'static str) -> Result<(), String> {
+    exchange_prefaces(connection).await?;
+    // The peer's dynamic table must be large enough to hold the field; 4096
+    // matches the capacity the test asserts the client advertised.
+    let mut encoder = qpack::Encoder::with_capacity(4096).map_err(|e| format!("encoder: {e:?}"))?;
+    let (mut send, mut recv) = connection.accept_bi().await.map_err(|e| format!("{e:?}"))?;
+    let mut request = bytes::BytesMut::new();
+    let mut chunk = [0u8; 4096];
+    while let Some(n) = recv.read(&mut chunk).await.map_err(|e| format!("{e:?}"))? {
+        request.extend_from_slice(&chunk[..n]);
+        while let Some(frame) = crate::quic::h3::decode_frame(&mut request) {
+            if let crate::quic::h3::Frame::Headers(_) = frame {
+                // Encode the reply so the field hits the dynamic table and the
+                // block references it. The INSERTs go on a server-created
+                // encoder uni stream (type 0x02).
+                let dyn_field = qpack::HeaderField::new(b"x-dyn".to_vec(), b"from-table".to_vec());
+                let mut block = bytes::BytesMut::new();
+                let mut inserts = bytes::BytesMut::new();
+                // The status is a static lookup; `x-dyn` (and a handful of
+                // others, so the INSERT stream is longer than one 64-byte read)
+                // go into the dynamic table.
+                let mut encode_fields: Vec<qpack::HeaderField> =
+                    vec![qpack::HeaderField::new(b":status".to_vec(), b"200".to_vec()), dyn_field.clone()];
+                for i in 0..6u8 {
+                    encode_fields.push(qpack::HeaderField::new(format!("x-dyn-{i}").into_bytes(), b"from-table".to_vec()));
+                }
+                encoder.encode(0, &mut block, &mut inserts, encode_fields).map_err(|e| format!("encode: {e:?}"))?;
+                let mut encoder_uni = connection.open_uni().await.map_err(|e| format!("{e:?}"))?;
+                let mut encoder_stream = crate::quic::h3::varint(crate::quic::h3::STREAM_ENCODER);
+                encoder_stream.extend_from_slice(&inserts);
+                let _ = encoder_uni.write_all(&encoder_stream).await;
+                // End the encoder stream so the client's background reader sees
+                // EOF and returns (rather than waiting on a kept-open stream).
+                let _ = encoder_uni.finish();
+                // The HEADERS frame carries the dynamic block.
+                let frame = crate::quic::h3::headers_frame_raw(&block);
+                let _ = send.write_all(&frame).await;
+                let _ = send.write_all(&crate::quic::h3::data_frame(body.as_bytes())).await;
+                let _ = send.finish();
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Run a server endpoint that answers one HTTP/3 request with `status` and
+/// the given extra header fields, plus `body`. A `:status` field is written
+/// first. Returns its address and the running endpoint.
+pub async fn serve_status_once(
+    status: u16,
+    extra: Vec<(String, String)>,
+    body: &'static str,
+) -> Result<(std::net::SocketAddr, Running), String> {
+    serve_status_many(status, extra, body, 1).await
+}
+
+/// Like [`serve_status_once`], but the endpoint keeps accepting connections
+/// and answers each one the same way, so a followed redirect loop can run.
+pub async fn serve_status_many(
+    status: u16,
+    extra: Vec<(String, String)>,
+    body: &'static str,
+    connections: usize,
+) -> Result<(std::net::SocketAddr, Running), String> {
+    serve_status_many_inner(status, extra, body, connections).await
+}
+
+async fn serve_status_many_inner(
+    status: u16,
+    extra: Vec<(String, String)>,
+    body: &'static str,
+    connections: usize,
+) -> Result<(std::net::SocketAddr, Running), String> {
+    async fn answer(
+        connection: &quinn::Connection,
+        status: u16,
+        extra: std::sync::Arc<Vec<(String, String)>>,
+        body: &'static str,
+    ) -> Result<(), String> {
+        exchange_prefaces(connection).await?;
+        let (mut send, mut recv) = connection.accept_bi().await.map_err(|e| format!("{e:?}"))?;
+        let mut request = bytes::BytesMut::new();
+        let mut chunk = [0u8; 4096];
+        while let Some(n) = recv.read(&mut chunk).await.map_err(|e| format!("{e:?}"))? {
+            request.extend_from_slice(&chunk[..n]);
+            while let Some(frame) = crate::quic::h3::decode_frame(&mut request) {
+                if let crate::quic::h3::Frame::Headers(_) = frame {
+                    let status_text = status.to_string();
+                    let mut headers: Vec<(&str, &str)> = vec![(":status", status_text.as_str())];
+                    for (name, value) in extra.iter() {
+                        headers.push((name.as_str(), value.as_str()));
+                    }
+                    let frame = crate::quic::h3::headers_frame(&headers);
+                    let _ = send.write_all(&frame).await;
+                    let data = crate::quic::h3::data_frame(body.as_bytes());
+                    let _ = send.write_all(&data).await;
+                    let _ = send.finish();
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+    let (address, endpoint) = bound_server()?;
+    let endpoint_clone = endpoint.clone();
+    let extra = std::sync::Arc::new(extra);
+    let task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        for _ in 0..connections {
+            let Some(incoming) = endpoint_clone.accept().await else { return };
+            let Ok(connection) = incoming.await else { return };
+            let _ = answer(&connection, status, extra.clone(), body).await;
+            // Hold every connection open until all of them are served, so a
+            // followed redirect's next hop is accepted without waiting for the
+            // previous connection to close.
+            held.push(connection);
+        }
+        // Keep the connections alive while the client finishes.
+        std::future::pending::<()>().await;
+        drop(held);
+    });
+    Ok((address, Running { endpoint, task }))
+}
+
+/// Like [`serve_once`], but the answer carries a DATA frame and no HEADERS
+/// frame, so a client's "response had no headers" arm runs.
+pub async fn serve_without_headers() -> Result<(std::net::SocketAddr, Running), String> {
+    async fn answer(connection: &quinn::Connection) -> Result<(), String> {
+        exchange_prefaces(connection).await?;
+        let (mut send, mut recv) = connection.accept_bi().await.map_err(|e| format!("{e:?}"))?;
+        let mut request = bytes::BytesMut::new();
+        let mut chunk = [0u8; 4096];
+        while let Some(n) = recv.read(&mut chunk).await.map_err(|e| format!("{e:?}"))? {
+            request.extend_from_slice(&chunk[..n]);
+            while let Some(frame) = crate::quic::h3::decode_frame(&mut request) {
+                if let crate::quic::h3::Frame::Headers(_) = frame {
+                    let data = crate::quic::h3::data_frame(b"no headers");
+                    let _ = send.write_all(&data).await;
+                    let _ = send.finish();
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+    let (address, endpoint) = bound_server()?;
+    let endpoint_clone = endpoint.clone();
+    let task = tokio::spawn(async move {
+        let Some(incoming) = endpoint_clone.accept().await else { return };
+        let Ok(connection) = incoming.await else { return };
+        let _ = answer(&connection).await;
+        let _ = connection.closed().await;
+    });
+    Ok((address, Running { endpoint, task }))
+}
+
 /// One request as the recording server saw it.
 #[derive(Debug, Clone, Default)]
 pub struct RecordedRequest {
@@ -698,6 +1160,77 @@ async fn answer_recording(connection: &quinn::Connection, recorded: &Mutex<Recor
     Ok(())
 }
 
+/// The process-wide lock the QUIC tests take, so the shared `TEST_ROOTS`
+/// list has one owner at a time.
+pub async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().await
+}
+
+/// Drop every test root a previous peer registered.
+pub fn clear_test_roots() {
+    super::crypto::TEST_ROOTS.lock().unwrap().clear();
+}
+
+/// Run a server endpoint that answers one HTTP/3 request with a static HEADERS
+/// block but writes a **malformed** QPACK encoder stream (an illegal
+/// instruction prefix), so the client's encoder reader takes its error arm.
+pub async fn serve_bad_encoder(body: &'static str) -> Result<(std::net::SocketAddr, Running, String), String> {
+    let (crypto, der) = server_config()?;
+    super::crypto::TEST_ROOTS.lock().unwrap().push(der.clone());
+    let leaf = pem_of(&X509::from_der(&der).map_err(|error| error.to_string())?);
+    let mut server = quinn::ServerConfig::new(crypto, std::sync::Arc::new(TokenKey { key: [7u8; 32] }));
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(std::time::Duration::from_secs(5).try_into().unwrap()));
+    server.transport_config(std::sync::Arc::new(transport));
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+    let address = socket.local_addr().map_err(|error| error.to_string())?;
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::new(std::sync::Arc::new(ResetKey { key: [9u8; 32] })),
+        Some(server),
+        socket,
+        std::sync::Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|error| error.to_string())?;
+    let endpoint_clone = endpoint.clone();
+    let task = tokio::spawn(async move {
+        let Some(incoming) = endpoint_clone.accept().await else { return };
+        let Ok(connection) = incoming.await else { return };
+        let _ = answer_bad_encoder(&connection, body).await;
+        let _ = connection.closed().await;
+    });
+    Ok((address, Running { endpoint, task }, leaf))
+}
+
+async fn answer_bad_encoder(connection: &quinn::Connection, body: &'static str) -> Result<(), String> {
+    exchange_prefaces(connection).await?;
+    let (mut send, mut recv) = connection.accept_bi().await.map_err(|e| format!("{e:?}"))?;
+    let mut request = bytes::BytesMut::new();
+    let mut chunk = [0u8; 4096];
+    while let Some(n) = recv.read(&mut chunk).await.map_err(|e| format!("{e:?}"))? {
+        request.extend_from_slice(&chunk[..n]);
+        while let Some(frame) = crate::quic::h3::decode_frame(&mut request) {
+            if let crate::quic::h3::Frame::Headers(_) = frame {
+                // A malformed encoder stream: type 0x02 then byte 0x10, which
+                // matches no QPACK encoder instruction prefix. The background
+                // reader reports the error and stops feeding the decoder.
+                let mut encoder_uni = connection.open_uni().await.map_err(|e| format!("{e:?}"))?;
+                let mut encoder_stream = crate::quic::h3::varint(crate::quic::h3::STREAM_ENCODER);
+                encoder_stream.push(0x10);
+                let _ = encoder_uni.write_all(&encoder_stream).await;
+                let _ = encoder_uni.finish();
+                // The reply itself is a static block.
+                let frame = crate::quic::h3::headers_frame(&[(":status", "200")]);
+                let _ = send.write_all(&frame).await;
+                let _ = send.write_all(&crate::quic::h3::data_frame(body.as_bytes())).await;
+                let _ = send.finish();
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,8 +1239,6 @@ mod tests {
     /// table and drive a real handshake, so they run one at a time. The tokio
     /// mutex keeps the guard `Send`, which `#[tokio::test]`'s multi-thread
     /// runtime requires across the awaits below.
-    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     async fn one_at_a_time() -> tokio::sync::MutexGuard<'static, ()> {
         SERIAL.lock().await
     }

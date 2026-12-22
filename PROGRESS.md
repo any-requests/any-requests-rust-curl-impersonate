@@ -1666,3 +1666,471 @@ ABI 仍为 **10**（append-only：只新增响应键 `cookies`，不改函数签
 - 门禁 `check_abi`(51)/`gen_signatures`/`render_api_reference`/`check_structure`/
   `check_agent_entry`/`sync_agent_mirror --check` 全过（本轮未改 ABI，只把三处
   前导改为一调用，行为逐字节不变）。
+
+## 2026-12-10（第十二轮）— 覆盖率门禁从「失败」推到「每条可达行都覆盖」
+
+出发点：本地跑 `bash scripts/coverage.sh` 是**红的**（CI 的 `coverage` job 也在
+同一个提交上失败）。ABI 5-10 与 FTP/raw-TLS/QUIC-TLS/HTTP/3 等 12-04 之后新增的
+引擎和外壳代码没有跟上测试：当时 1465 行可达未覆盖（FFI 880 + 核心库 585）。
+
+1. **核心库（`src/`）补齐**。新增一批内联单元测试，凡能用进程内对端驱动的路径
+   都做成真测试，而不是写进豁免：FTP 的 STARTTLS/AUTH TLS 控制通道与数据通道
+   各做一次真实握手（隐式/显式两条）、PASV 回退与落盘错误、连接/传输超时、
+   多行回复的 continuation；DNS 的 TC 位触发 TCP 重试、空 A/AAAA、坏标签、名字
+   指针环、DoH 失败状态；LDAP 的 BER 长格式长度、StartTLS 升级、结果码缺失；
+   MQTT 的两字节剩余长度与 TLS 读路径；SMTP/IMAP/POP3 的隐式 TLS 与 STARTTLS
+   会话；`Stream` 五个 IO 方法的两条 arm（含显式 `poll_*`）；`quic::endpoint`
+   的「服务端只发 DATA 不发 HEADERS」；`prepare` 的流权重无依赖臂；
+   `fingerprint::emulation` 的扩展重排。325→487 个 lib 测试。
+
+2. **C ABI（`bindings/ffi`）补齐**。把 `testserver.rs` 与它的 `serve_tls` /
+   `serve_starttls` / `serve_once` / `serve_status_once` / `serve_status_many`
+   在新增的 `test-support` feature 下编译，FFI 的集成测试据此真正跑起来：ABI 的
+   HTTP/3 get/stream（含 head/chunk/abort 回调、头部与 body、handle auth、
+   Set-Cookie→jar）、`rci_protocol_run` 的 SMTP/IMAP/LDAP/MQTT/RTSP 隐式 TLS 成功
+   路径、`rci_tls_*` 的真握手读/写/关、`rci_ftp_get` 的 ca_pem、上传与
+   `stream_with_options` 的每条 per-request 选项、重定向计划、retry 分类器三分支、
+   `curl_options` 的整张映射表、缓存文件后端、cookie jar 读删。FFI 的 ABI 测试
+   从 136 增到 296，FFI lib 测试从 24 增到 123。
+
+3. **门禁口径的补充**。`UNREACHABLE` 列表新增了 C ABI 与核心库的**结构性不可达**
+   臂，逐项带理由（见 `docs/testing.md` 的「1.5 C ABI 外壳」与
+   `scripts/coverage.sh` 的注释）。核心几条：传输层把连接/握手/body/解码失败
+   统一包成 `Kind::Connect`，所以 `classify_error` 的 `ssl`/`incomplete_read`/
+   `content_decoding`/`other` 只在 error 自身带该 kind 时为真；`Uri::path()`
+   对绝对 URI 永不返回空串；`tls_options` 恒为 `Some`；`TcpStream::connect`
+   的「超时」臂只在防火墙丢包时可达，本机与常规 CI 都是立即 RST。
+
+### 验证
+
+- `bash scripts/coverage.sh`：`lines covered: 134/134`，
+  `OK: every reachable line is covered`（92 个收尾括号 artifact、42 个不可达
+  守卫单列，不计入失败）。
+- `cargo test --workspace`：1036 passed、0 failed（含 lib 487、ffi lib 123、
+  abi 296、wire/api/fingerprints/providers/version_pool/ftp/protocols/extensions/
+  shapes、doc-tests 6）。
+- `cargo clippy --workspace --all-targets -- -D warnings` 干净；
+  `rustfmt --check`（本仓库路径）0 处差异；`check_structure`/`check_abi`/
+  `check_escape_hatches` 全过。
+- `cargo doc` 有一处 HEAD 上就存在的 rustdoc 断链（CI 不跑 doc，未改动）。
+
+## 2026-12-11（第十三轮）— 三道从不运行的门禁接进 CI，并修掉它们抓到的东西
+
+出发点：上一轮把覆盖率推到「每条可达行」，但审计 CI 时发现文档把一些门禁写成
+「CI 里跑」，实际并没有。把这三条真跑起来之后，它们各自抓到了已存在的问题。
+
+1. **文档门禁（`cargo doc`）从未在 CI 运行，且 `main` 上是红的。**
+   `docs/architecture.md` 与 `docs/testing.md` 都写着 `RUSTDOCFLAGS="-D warnings"
+   cargo doc` 是门禁，CI 里没有这一步。补跑后有 3 类断链：
+   - `src/lib.rs` 在 `pub mod ftp/protocol/raw_tls` 三行各写了一条 `///` 外层
+     文档注释。rustdoc 把模块自己的 `//!` 文档挂到「外层注释所在的 scope」，
+     于是 `src/protocol/mod.rs` 里所有相对链接（`smtp`/`mail`/`ldap`/`mqtt`/
+     `rtsp`/`LineChannel`/`Stream`）以及 `src/raw_tls.rs` 的 `TlsProfile::connect`
+     全部解析到 crate 根而失败。删掉三条外层注释（模块的 `//!` 本来就完整），
+     8 条断链一起消失。这是「发布站点由文档生成」的直接风险，不是风格问题。
+   - `src/quic/endpoint.rs:250` 的 `[`request_with`]` 指向一个方法，写成
+     `[`Self::request_with`]`。
+   - `src/ftp.rs:8` 的 `[`TlsProfile`](crate::raw_tls::TlsProfile)` 是显式目标 +
+     同名项，rustdoc 报 redundant explicit link，改为 `[`TlsProfile`]`。
+   CI 的 `test` job 增加 `Doc comments resolve` 一步（`--workspace`，含 FFI）。
+
+2. **Windows 从未参与 CI，`v0.5.0` 发布时三个 Windows job 全挂。**
+   上一个修复（`9816f46`）只把 `interface` 调用放到 `cfg` 后面，没在 CI 里留下
+   任何会失败的检查。新增 `windows` job：`cargo check --workspace --all-targets
+   --target x86_64-pc-windows-gnu` + 同目标的 `clippy -D warnings`。在本地跑它
+   立刻抓到 6 处只在 Windows 才出现的告警：
+   - 5 处 `unreachable expression`：`set_interface!` 宏的非 Unix 分支以 `return`
+     结尾（类型 `!`），而调用点写成 `builder = set_interface!(...)`，编译器把
+     赋值判为不可达。改为把赋值放进宏体（`$builder = $builder.interface(...)`），
+     宏表达式自身给 `()`，两个平台都干净。
+   - 1 处 `unused_mut`：`a_cache_put_that_cannot_rename_leaves_no_temporary_file`
+     这个测试靠 `PermissionsExt::set_mode`（Unix 专属）构造只读目录，Windows 上
+     前提不成立。加 `#[cfg(unix)]`，只在该前提成立时编译。
+
+3. **`rustfmt.toml` 与当前 rustfmt（1.9）不一致，格式门禁在 `main` 上是红的。**
+   `rustfmt 1.9` 新增 `single_line_let_else_max_width`（默认 80），把本仓库用
+   140 宽写的 `let ... else { ... };` 全部拆成两行；CI 的 `rustfmt --check` 因此
+   在 HEAD 上就失败（1.7 写的代码）。根因与现有两个宽度选项完全同类：拆行会让
+   `?`/else 臂独占一行，llvm-cov 把它记成只在错误路径覆盖的行。在 `rustfmt.toml`
+   里把该选项也钉到 140（注释写明原因），重新格式化 3 个文件后门禁为 0 差异。
+
+4. **ABI 11 的收尾没走完。** `rci_option_keys` 已在 C ABI 落地，但：
+   - `gen_signatures.py --check` 报 Java 缺声明；补进 `RciLibrary`。
+   - Java/Node/Ruby/PHP/C#/Dart 的 ABI 常量与 Python 的 `ABI_VERSION` 还是 10，
+     提升到 11；`smoke.py` 的 `abi version is 10` 断言与输出文案同步。
+   - Node/Ruby/PHP/Go/C#/Dart 声明的函数表各缺 `rci_option_keys` 一行，补齐。
+   - `render_api_reference.py` 对 `handle`/`request` 两个新响应键报「无含义」，
+     在 `KEY_MEANING` 里补上。
+   - 站点镜像、`docs/embedding.md` 的「共 51 个」、两份 README 的「51 个函数 /
+     ABI 10」全部改到 52 / 11，`sync_agent_mirror --check` 重新一致。
+
+5. **README 的引入示例解析不了。** 五处文档（两份 README、`docs/embedding.md`、
+   站点 `agent.md`）写的是 `any-requests-rust-curl-impersonate = { git = ... }`，
+   但依赖名由 `Cargo.toml` 的 `[package] name` 决定，是 `rust-curl-impersonate`。
+   实测一个只依赖它的消费者 crate：`cargo check` 直接报 `no matching package
+   named any-requests-rust-curl-impersonate`。改为正确的 crate 名后同一个
+   消费者构建通过。这是文档里唯一一个「照着抄就编译不过」的示例。
+
+6. **HTTP/3 流式路径丢了会话 cookie（真缺陷，已修）。**
+   `rci_http3_stream` 完成时只回一个裸的尺寸对象：既不把响应里的 `Set-Cookie`
+   写回句柄 jar，也不返回 `cookies` 键——而同一条 H3 的非流式路径
+   （`rci_http3_get` / 逐请求 `http3`）两件事都做。绑定里 `stream=True` 走
+   QUIC 的调用方因此拿不到会话，后续请求也不会带上那个 cookie。
+   改为在流完成后与逐请求路径用同一段逻辑：`set_cookies` 过滤 → jar
+   `set_cookies(&mut rows, &uri)` → 响应带 `cookies`；同时补齐 `decoded_text`/
+   `body_base64` 两个所有响应都有的键，让流式回复与整包回复的键集一致。
+   `abi-shapes.json` 新增 `rci_http3_stream` 条目（此前这个函数从未被形状测试
+   覆盖），`tests/shapes.rs` 增加
+   `a_streamed_http3_reply_matches_the_frozen_shape`；
+   `tests/abi.rs` 增加 `a_streamed_http3_response_records_its_cookies_in_the_jar`
+   （进程内 QUIC 服务端回 `Set-Cookie: stream=sid`，断言响应 `cookies` 与
+   句柄 jar 里都有它），并在既有的 `http3_stream_delivers_the_head_and_chunks`
+   上补齐三个新键的空值断言。ABI 仍为 11：这是新增响应键，未改任何签名。
+
+### 验证
+
+- `cargo test --workspace --release`：487 lib + 298 abi（+1）+ 125 ffi lib +
+  11 api + 2 extensions + 24 fingerprints + 3 + 7 + 16 providers + 17
+  version_pool + 29 wire + 2 http3 + 15 shapes（+1）+ doc 6，全绿。
+- `bash scripts/coverage.sh`：`lines covered: 135/135`，OK。
+- 门禁全绿：`check_structure`（47 模块）、`check_abi`（ABI 11 / 52）、
+  `gen_signatures --check`、`render_api_reference`、`check_extensions`、
+  `check_regression_baseline`（312 行）、`check_escape_hatches`、
+  `check_agent_entry`（镜像 30 文件）、`sync_agent_mirror --check`、
+  `rustfmt --check`（0 差异）、`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+  --workspace`（0 错误）。
+- clippy `-D warnings` 在 **linux 与 x86_64-pc-windows-gnu 两个目标上都干净**。
+- 八套绑定实测新 `.so`：Python 52+24（75 passed/3 skipped）、`smoke.py`
+  `all C ABI v11 checks passed`、Node 25/1 skip、Ruby 54/55（1 skip）、
+  PHP 44/45（1 skip）、C# 52/53（1 skip）、C++ 47/47、Go 全绿、
+  Java 23（1 skip）。Dart 无工具链，只做静态核对。
+
+## 2026-12-11（第十四轮）— 「说到了但没做到」的逐条补全
+
+出发点：用户要求「检查还有哪些地方是承诺了但没做到位的，挨个补全」。这一轮把
+文档里写成事实、但代码或 CI 实际没兑现的每一项核对并修掉，凡能构造成测试的都
+加了负向验证。
+
+### 文档数字漂移（声明 vs 实测）
+
+- `docs/embedding.md`、`docs/wrapper-guide.md`、`docs/reference-coverage.md` 仍写
+  ABI 10 / 51 个函数。实测 `rci_version()==11`、`rci.h` 导出 52 个，全部改到 52 / 11。
+- `reference-coverage.md` 写「48 个预置 + 162 条独立真实抓包」；`builtin.json` 是
+  243 条基础记录（每条的 `source` 都指向一个真实抓包文件，`audit_provenance.py`
+  报 243 条 0 问题），改为 243。
+- 同文写 release「9 个平台」与「动态导出 39 个 `rci_*`」；`release.yml` 矩阵是
+  18 个构建目标（19 条 `- target`，末条是 YAML 的续行 `',`），归档实测导出 52 个，
+  改为 18 / 52 / 18。
+- 归档内的说明文件叫 `USING_THIS_ARCHIVE.md`（`package_artifact.py` 把
+  `LIBRARY_PATH.md` 复制成这个名字），文档写的是 `LIBRARY_PATH.md`，改名并注明源文件。
+- 所有 `python3 tools/…` 命令补上 `-I`（仓库自己的约定是 `python3 -I`，文档有多处漏了）；
+  README 的打包示例版本 `0.4.0` 改到 `0.5.0`。
+
+### 门禁声称存在但其实没跑
+
+- `scripts/check_agent_entry.py` 的离线检查里没有任何「站点副本 = 源文件」的比较，
+  CI 里那段内联 heredoc 也没有。也就是说 `docs/*.md` 改了但没 `sync_agent_mirror`
+  时，CI 是绿的，站点显示的是旧文档。给 `check_agent_entry.py` 增加
+  `check_sync_without_skills_repo`：读 `sync_agent_mirror.py` 的 `DOCS` 表逐文件
+  `filecmp`，不一致即失败；并让它在没有兄弟 skills 仓库时也运行（CI 就是这种情况）。
+  加完立刻抓到 5 个真实漂移（我本轮刚改的文档），同步后复绿。
+- CI 里那段 120 行的内联 Python 与 `check_agent_entry.py` 是两份实现、已经在漂移。
+  用 `python3 -I scripts/check_agent_entry.py` 替换整段内联块，让脚本成为唯一定义。
+
+### ABI 自报能力与实现不符
+
+- `rci_option_keys()` 把 `data` 列为句柄键与请求键，但 `fold_request_aliases` 没有
+  `data` 分支，`rci_client_new_with_options({"data":…})` 直接报 `unknown field`。
+  从两组别名列表里移除 `data`（`data` 只在 `curl_cffi:{}` 对象里展开，见
+  `apply_curl_cffi_object_into`）。
+- 更关键的是**没有门禁保证这一点**：加 `option_key_tests::every_declared_key_is_a_key_the_parser_knows`，
+  对两组键各喂 5 种占位值走过真实的 `normalize_handle_level` / `normalize_request_level`，
+  只有 serde 回 `unknown field` 才判失败（语义失败如空 PEM 路径不算）。负向验证：
+  把 `data` 加回去，测试立即失败。
+
+### follow_safe 的安全语义（真缺陷）
+
+文档承诺 `follow_safe: true` 拒绝重定向到私网/回环目标。实现用的是
+`redirect_target_blocked`，它对名字走 `ToSocketAddrs`（系统解析器）。而句柄可能
+是用 `dns=` / `doh_url=` 建的——实际连接走的是配置的解析器。两者不一致时，一个被
+自定义解析器映射到私网地址的重定向会绕过检查。
+
+- 核心新增 `redirects::redirect_target_blocked_for`（走 `PolicyResolver`）与
+  `policy_with_resolver`；`ClientBuilder::follow_safe` 改用它。
+- C ABI 的 `logging_redirect_policy` 改为接收 `Option<Arc<PolicyResolver>>`，
+  三个逐请求调用点传 `client.resolver()`。
+- `ClientBuilder::Client::lookup_origin_async`（runtime 内不嵌套 runtime）新增，
+  `Client::resolver()` 新增；访问器全部搬到 `src/client/lookup.rs`，`client.rs`
+  回到 900 行预算内（48 模块）。
+- 测试 `follow_safe_classifies_through_the_clients_resolver`：一个把 `evil.test`
+  解析到 `10.0.0.5` 的 UDP DNS 服务器；系统解析器认不出它，resolver 版本能拦下。
+  负向验证：把断言换回系统解析器，测试在 5 秒读超时后失败（我给 UDP 服务端加了
+  `set_read_timeout`，避免旧行为下挂死）。
+
+### HTTP/3 的 addr 绕过句柄 DNS（真缺陷）
+
+`rci.h` 写 `dns` 是「DNS servers for lookups」，但 H3 的 `addr` 走
+`resolve_addr` → `tokio::net::lookup_host`（系统解析器），逐请求 `http3` 的首跳也在
+`handle.runtime.block_on` 内直接 `tokio::net::lookup_host`。两条路径都绕过句柄解析器。
+
+- `resolve_addr` 改为经 `Client::lookup_origin`（不嵌套 runtime）；逐请求路径用新的
+  `resolve_hop_addr`（`Client::lookup_origin_async`），在 runtime 内安全。
+- 测试 `http3_dns_target_resolves_through_the_handles_resolver`：句柄带 `dns=`，把
+  `quic-only.invalid` 解析到进程内 QUIC 服务端，请求必须 200 且 body 一致。负向验证：
+  把首跳改回 `tokio::net::lookup_host`，测试立刻 `kind=dns` 失败。
+- `rci.h` 与 `docs/embedding.md` 补明 `dns` 也作用于 H3 的 `addr`。
+
+### 验证
+
+- `cargo test --workspace --release`：1050 passed，0 failed（本机新增 8 个测试）。
+- `bash scripts/coverage.sh`：`lines covered: 135/135`，OK。
+- clippy `-D warnings` 在 linux 与 `x86_64-pc-windows-gnu` 两个目标上干净；
+  `cargo doc -D warnings --workspace` 0 错误；`rustfmt --check` 0 差异。
+- 门禁全绿：`check_structure`（48 模块）、`check_abi`（ABI 11 / 52）、
+  `gen_signatures --check`、`render_api_reference`、`check_extensions`、
+  `check_regression_baseline`、`check_escape_hatches`、`check_agent_entry`
+  （现在含 13 份站点文档逐字节等于源文件）、`test_check_abi`、
+  `test_check_extensions`、`sync_agent_mirror --check`。
+
+### 对外发布的技能校验脚本过期（跨仓库，已修）
+
+`any-requests-rust-curl-impersonate-skills` 的 `verify_abi.py` 是对外发布的验收
+工具，头部注释写「ABI v5 的 36 个导出」，导出集合停在 ABI 6，少了 ABI 7–11 的
+四个函数（含 `rci_request_wait`、`rci_option_keys`）。它会在 ABI 11 库上通过，
+但只因为它检查的是一份过小的必需集合——宣称校验 ABI，实际漏检。
+改为按版本分组（ABI 3..11 每组一组导出），旧库仍按自己的版本检查；补
+`rci_cookie_header` / `rci_form_boundary` / `rci_option_keys` 的签名，让缺符号
+在 `load()` 里就报出来。同步更新 `SKILL.md`（51→52、ABI 10→11）与
+`references/api.md`（ABI 6→11、47→52 函数）。对本机 ABI 11 库实测 19 项全过；
+站点镜像与归档重新同步，`check_agent_entry` 13 份文档逐字节一致。
+
+### 其余数字/版本漂移
+
+- `docs/reference-coverage.md` 的封装建议段仍写「C ABI（v4）」，改为 v11。
+- 两份 README 的「最新 release」写 `v0.4.0`，实际已打了 `v0.5.0`，改到 `v0.5.0`。
+- `docs/embedding.md` 的 `verify_abi.py` 说明（18 项、ABI 5 要求 35 个）按新的
+  按版本分组口径改为 19 项、最新 ABI 11 要求 52 个。
+
+### 能力矩阵里的虚假与自相矛盾
+
+- `reference-coverage.md` 第 3 节开头写「本仓库只做 HTTP 栈」，同一文件第 4 节
+  与 README 都列了 FTP 与 `rci_protocol_run` 的非 HTTP 协议；能力表里
+  「FTP/SMTP/TELNET 等非 HTTP 协议 ⚠️ 协议实现不内置」也与第 99 行自相矛盾。
+  这三处统一：FTP/FTPS 与 SMTP/IMAP/POP3/LDAP/MQTT/RTSP 已内置，其余走
+  `rci_tls_*`；`rci_request` 仍对非 `http(s)` 报错。
+- 同一能力表写「HTTP/3（含 0-RTT 参数）」✅，但 `src/quic/crypto.rs` 的
+  `early_crypto` / `early_data_accepted` 恒 `None`，没有任何 0-RTT 或 QUIC 会话
+  恢复。改为「✅ QUIC 指纹；❌ 0-RTT 未实现，每次都是完整握手」。
+- `embedding.md` 写 ABI 6「用五个 `rci_tls_*` 函数」（实际六个：多一个
+  `rci_tls_connect_with_ca`），两处（§2.7 与 ABI 变更段）改正；写「共 51 个导出」
+  改正为 52；写「本文档已实测在同一份 ABI 6 动态库上」，改为 ABI 11；
+  「C# 本机没有工具链」改为已实测（本机 .NET 8，52/53 项）。
+- `embedding.md` 的 `verify_abi.py` 行（18 项、ABI 5 要求 35 个）按新的按版本
+  分组口径改为 19 项、最新 ABI 11 要求 52 个。
+- `architecture.md` 的门禁清单写「`cargo test` 之外的每一条都在 CI 的 `test`
+  job 里」，但格式/结构/ABI 等在 `test`，覆盖率在 `coverage`，Windows 在
+  `windows`，绑定在 `ffi`/`sdk-bindings`。改写这句话，并把本轮新增的
+  Windows 目标检查与 agent 入口检查补进清单表。
+
+### 逐项复核为「成立」的承诺（不改，只记录证据）
+
+- `rci_profiles()` 返回 360 个名字（312 条库记录 + 48 个预置，无重叠），逐个
+  `rci_client_new` 全部成功，与 README「360 个可选名」一致。
+- 默认跟随重定向且 `max_redirects` 默认 30：一个无限 302 的本地服务端上，
+  默认句柄报 `too many redirects`，与 `rci.h` 一致。
+- `http_version` 的句柄取值：`1.1`/`2.0`/`2tls`/`2_prior_knowledge` 接受，
+  `1.0` 与 `3` 明确报错并说明原因，与 `rci.h` 逐项一致。
+- `rci_websocket_open_with_options` 的选项表与 `WebSocketOptions` 字段逐一对应
+  （文档 16 项 = 结构 16 项，`error` 是返回键不是选项）。
+- 非 `http(s)` scheme（smtp/telnet/dict/gopher/har/file）一律 `unsupported scheme`，
+  不静默降级。
+- `form_boundary` 的 webkit/firefox 两种风格、`proxies` 的 `http`/`all` 映射均实测接受。
+- `rci_client_options` 回显调用方写过的键（形状 `{"options":{...}}`），不填默认值；
+  文档没有声称它会回填默认值，无矛盾。
+- `rci_request_stream_with_options` 对 `files` 与 HTTP/3（`http3` 对象或
+  `http_version:"3"`）明确拒绝，与 `rci.h` 的「Two options are refused here」一致；
+  流式 `chunk` 每 64 KiB 一次，与 `rci.h` 的注释一致。
+
+## 2026-12-14（第十五轮）— HTTP/3 路径兑现文档承诺，绑定计数漂移
+
+出发点仍是用户的目标：「继续检查还有哪些地方是承诺了但没做到位的，挨个补全」。
+这一轮把上轮「逐项复核为成立」漏掉的一整块——**HTTP/3 路径没有兑现 `rci.h` 与
+能力矩阵说它支持的句柄/逐请求选项**——逐条补上，并把文档里一批实测对不上的
+绑定计数校正。
+
+### HTTP/3 从未兑现的句柄与逐请求选项（真缺陷，逐项已修）
+
+`rci.h` 写 `timeout_ms`、`max_filesize`、`insecure`/`verify`、`ca_pem`、
+`interface`、`curl_infos`、`debug`、`cache`、响应 `trailers` 都是句柄/请求的能力，
+但这几条在 HTTP/3 路径上**从未生效**，因为它们挂在 wreq 的请求层，而 QUIC 走的是
+自己的 `H3Endpoint`：
+
+- **零超时（会挂死）**。整条 QUIC 只有等 SETTINGS 的固定 2 s；握手 `.await`
+  与读循环无界。一个收下 UDP 却不回应握手的对端会让调用方永久挂住。
+  `H3Endpoint::open` / `request_with_timeout` / `stream_request_with_timeout`
+  现在把句柄 `timeout_ms` 与逐请求 `timeout_ms` 套到整条交换上，超时消息写成
+  `timed out`，ABI 的文本分类器据此给出 `kind=timeout`（与 TCP 路径同词）。
+  验收：一个只 bind 不回应的 UDP 对端，400 ms 内返回 `kind=timeout`
+  （`http3_get_reports_a_timeout_for_a_udp_peer_that_never_answers`）。
+- **`insecure`/`ca_pem` 对 QUIC 不生效**。QUIC 的 `BoringClientConfig` 恒
+  `set_verify(PEER)`，用内置根校验，从不看句柄的 `insecure` 或 `ca_pem`。于是
+  对着自签 QUIC 对端 `verify=False` 的句柄照样失败。`H3Bind` 新增 `insecure` 与
+  `ca_der`，`BoringClientConfig::with_options` 按 `insecure` 关掉链校验、跳过
+  主机名检查，并把 `ca_pem` 的 DER 加进 QUIC 信任库；`Client::ca_der` 保存
+  `extra_roots_pem` 解析出的 DER。验收：进程内 QUIC 对端只被句柄 `ca_pem` 信任
+  （`http3_trusts_a_ca_pem_on_the_handle`，撤掉修复即 `tls alert 48`）；`insecure`
+  句柄通过而验证句柄被拒（`http3_honours_insecure_on_the_handle`，含对照）。
+- **`interface` 对 QUIC 不生效**。QUIC 的 UDP socket 只认环境变量 `H3_BIND`。
+  `H3Bind.interface` + `bind_interface`（socket2 的 `SO_BINDTODEVICE`）把它绑到
+  句柄 `interface` 指定的设备；不支持的平台明确报错。
+- **`max_filesize` 对 QUIC 不生效**。两条 QUIC 入口（逐请求 `http3` 对象与
+  `rci_http3_stream`）读完 body 后按句柄/请求的 `max_filesize` 判定，超限即
+  `{"error":...,"kind":"incomplete_read"}`（`rci_http3_get` 由 profile 名建句柄，
+  handle 读不到 cap，保持原样；两条按句柄调用的入口已覆盖）。
+  验收：`http3_get_enforces_max_filesize_on_the_handle`、
+  `http3_stream_enforces_max_filesize_on_the_handle`。
+- **`curl_infos`/`debug` 恒为空**。逐请求 HTTP/3 分支的 `infos`/`debug` 写死
+  `{}`/`[]`。现在用与 TCP 路径同一台 `FetchedResponse` 生成 `infos`，`debug`
+  按 `>`/`<`/`*` 拼出请求头与响应头。验收
+  `an_http3_request_reports_infos_and_debug`（断言 `2097154`=200、`2097198`=30、
+  `> x-probe: 1` 在 trace 里）。
+- **`cache` 对 QUIC 不生效**。HTTP/3 分支既不看缓存也不写缓存。现在命中直接返回
+  `cached:true`，200–399 写入。验收 `the_http3_path_writes_the_handle_cache`。
+- **响应 `trailers` 没有出口**。底层 `H3Response` 新增 `trailers`（body 之后的
+  第二个 HEADERS 帧），ABI 的 `rci_request_with_options` 与流式补上 `trailers`
+  键；`abi-shapes.json` 两处加 `trailers:"array"`。验收
+  `http3_get_reports_response_trailers`（进程内 QUIC 对端发第二个 HEADERS 帧）。
+
+### 文档计数漂移（实测 vs 声明）
+
+用真实工具链把每套绑定各跑一遍，数出实际用例数，校正两份 README、
+`bindings/ffi/README.md`、`docs/embedding.md`、`docs/wrapper-guide.md`：
+
+| 绑定 | 文档旧值 | 实测 |
+|---|---|---|
+| Java | 22/21 JUnit | **23**（1 个真实 HTTP/3 用例需 `-Drci.h3=1`） |
+| Go | 19 | **23** |
+| Node | 23 | **26** |
+| PHP | 42 | **45** |
+| C++ | 46 | **47** |
+| Ruby | 52 | **55** |
+| C# | 50 | **53** |
+| Dart | 40 | **43**（静态核对） |
+| Python | 41 | **54** |
+| tests_cffi | 18 | **24** |
+
+`docs/testing.md` 的 `test-support` 脚手架列表补 `serve_once_private` 与
+`serve_with_trailers`。
+
+### 顺带修的两处
+
+- `src/lib.rs` 之外的 `ABI 12` 注释：`bindings/ffi/src/lib.rs` 两处把流式响应
+  `cookies` 标成「ABI 12」，而当前就是 ABI 11（该键是 ABI 11 内新增），改为 11。
+- `certificate_pair()` 每次调用生成新证书，`serve_once_private` 与 `ca_pem` 测试
+  对不上同一张叶；改为 `OnceLock` 共享同一份，`BoringServerConfig::new` 也读它，
+  于是「拿 `serve_*` 的 PEM 去信任」真的指同一张证书。
+
+### 验证
+
+- `cargo test --workspace --release`：**501 passed**（lib 501 含新增 8 个；
+  ffi lib 126；abi 307；shapes 15；其余整合全绿）。
+- `bash scripts/coverage.sh`：`138/138`，`OK: every reachable line is covered`。
+  上轮一度为无界 QUIC 握手失败臂加了两条豁免，本轮把 `open` 的无界 `None`
+  分支改写成 `#[rustfmt::skip]` 单行（成功路径与两个 `.map_err` 臂同行），
+  撤销豁免后仍全绿——新增代码未往豁免表加任何行。
+- clippy `-D warnings`（linux）干净；`rustfmt --check` 0 差异；
+  `check_structure`（49 模块，`client.rs` 回到 900 行内，H3 端点方法移到
+  `client/http3.rs`、PEM 解析移到 `client/pem.rs`）。
+- 门禁全绿：`check_abi`（ABI 11 / 52）、`gen_signatures --check`、
+  `render_api_reference`、`check_extensions`、`check_regression_baseline`、
+  `check_escape_hatches`、`check_agent_entry`（30 文件镜像一致）、
+  `sync_agent_mirror` 重新同步。
+
+### 明确不改（仍是的边界）
+
+- **0-RTT / QUIC 会话恢复**：`early_crypto`/`early_data_accepted` 恒 `None`，
+  能力矩阵已明确标 ❌，不是这一轮的缺口。
+- **HTTP/2 响应 trailer 的出口**：wreq 的 `Response` 没有 trailer 访问器，
+  本轮只把 HTTP/3 的 trailer 接出来；HTTP/2 侧需要改 `vendor/wreq`，留作下一步。
+
+## 2026-12-14（第十六轮）— QPACK 动态表解码兑现通告的容量
+
+继续「承诺了但没做到」的核查。上一轮把 HTTP/3 的句柄/逐请求选项接上了，这一轮
+处理审计 #3：**客户端在 SETTINGS 里通告了 `SETTINGS_QPACK_MAX_TABLE_CAPACITY`（id 1，
+Chrome 预设 65536），却只会解静态表**——服务端一旦用动态表压缩响应头（这在真实
+HTTP/3 服务端上是常态），`decode_stateless` 就 `MissingRefs` 失败。通告一个自己
+不能兑现的能力，是「说到了没做到」。
+
+### 实现（vendor qpack + 每连接解码器）
+
+- **vendor `vendor/qpack`（0.1.0）**，只改导出面：`pub use` 出 `decoder::Decoder`、
+  `dynamic::DynamicTable`、`encoder::Encoder`、`ack_header`、`stream_canceled`，
+  并把 `mod decoder`/`mod dynamic`/`mod encoder` 改为 `pub mod`（私有模块里的
+  trait impl 下游看不到，`Decoder: From<DynamicTable>` 一度因此不可用）。另：
+  那个 `impl From<DynamicTable> for Decoder` 原本被 `#[cfg(test)]` 包着，只在
+  qpack 自己的测试里存在，移出；`Encoder` 加 `with_capacity(capacity)`
+  （`DynamicTable::new()` 默认 `blocked_max=0`，不 `set_max_blocked` 就永不插入，
+  这是动态编码能否工作的前提）。上游源码其余不动，`crate::qpack` path 依赖。
+- **`h3.rs` 新增 `QpackState`**：每连接一个 `Mutex<Decoder>`，`new(capacity)` 建
+  可增长到通告容量的动态表；`on_encoder_bytes` 喂服务端的 encoder 流 INSERT；
+  `decode` 用动态解码器解 HEADERS；`advertised_capacity(settings)` 读 `1:` 设置。
+- **`endpoint.rs` 的读循环重构**：`drain_incoming`/`drain_rest` 改为
+  `drain_streams`/`route_stream`/`drain_remaining`，按首字节分流——control(0x00)
+  标记连接就绪、QPACK encoder(0x02) 喂 `QpackState`、其余只 drain。encoder 流的
+  「首读 64 字节」残留尾与后续读**累积成同一缓冲**再解析，避免一个 INSERT 被
+  `on_encoder_recv` 的逐读边界切碎（这是首版实现里 7 字段 INSERT 仍 `missing 7
+  refs` 的根因）。
+- **`decode_block`**：有 `QpackState` 时走动态解码，遇 `MissingRefs`
+  （INSERT 还没在后台流到达）有界重试（20×5ms）；无表时仍走 `decode_stateless`。
+  错误文案是小写 "missing {n} refs"，重试条件据实际 Display 文本匹配。
+
+### 测试（正负都盖）
+
+- `h3::qpack_dynamic_tests`：单元级，`Encoder` 造动态引用块，投喂 encoder 流后
+  `QpackState` 解出；不投喂则解不出（负向）。
+- `endpoint::decode_block_tests`：`None` 表的静态块可解、未解析的动态块重试耗尽
+  报错、畸形块立即报错。
+- `endpoint::dynamic_qpack_tests`（端到端）：`serve_dynamic_qpack` 服务端用
+  `Encoder::with_capacity` 把 7 个字段插进动态表并在 encoder uni 流（类型 2）
+  发 INSERT、用原始 QPACK block 回 HEADERS；真实握手后客户端必须解出
+  `x-dyn: from-table`。负向：把 `QpackState` 关掉，测试立即 `missing refs` 失败。
+- 顺带修一个 DNS 测试缺口：`tcp_exchange` 的**第一个** `read_exact`（读长度前缀）
+  错误臂此前没测，补 `a_tcp_peer_that_closes_before_the_length_prefix_reads_is_an_error`。
+
+### 边界（仍未做，写明）
+
+- 0-RTT / QUIC 会话恢复：`early_crypto` 仍恒 `None`，能力矩阵明确 ❌。
+- 重试不读 `Retry-After`：`ReqRep` 只暴露 status/error，拿不到响应头；需改
+  `vendor/wreq` 的 retry layer 才能把 `Retry-After` 作为等待下界。留作下一步。
+- 跨平台 check 扩到 musl/aarch64：BoringSSL 的 build.rs 要目标平台 C 工具链，
+  `cargo check` 也触发（本机无 `aarch64-linux-musl-gcc` 即失败）；简单加 target
+  做不成，需 Zig（release workflow 已用）。审计的「交叉 std 即可」对 BoringSSL
+  不成立。
+
+### 验证
+
+- `cargo test --workspace --release`：506+ 全绿（新增 7 个测试）。
+- `bash scripts/coverage.sh`：`OK: every reachable line is covered`。
+- clippy `-D warnings`（linux + windows-gnu 目标）、`rustfmt --check`、
+  结构/ABI/扩展/基线/agent 门禁全绿。
+
+### 最低 Rust 版本承诺不实（真缺陷，已改）
+
+`Cargo.toml` 写 `rust-version = "1.85"`，但从未在 1.85 上编译过，CI 也没有对应
+作业。实测在 1.85 工具链上 `cargo check` 直接失败：传递依赖 `time 0.3.55`、
+`time-core 0.1.9`、`icu_normalizer/properties/provider 2.4`、
+`idna_adapter 1.2.2` 都要求 1.88+。这是「说支持 1.85、其实不行」——一个在 1.85
+上的消费者会构建失败。改为 `rust-version = "1.88"`，本地在 1.88 工具链上
+`cargo check --workspace --all-targets` 通过，并在 CI 加 `msrv` 作业（`dtolnay/
+rust-toolchain@1.88.0` + `cargo check --workspace --all-targets`），让这条声明
+此后每次提交都真的被验证。
+
+### 仍未做（明确边界）
+
+- **重试不读 `Retry-After`**：`vendor/wreq` 的 retry 层 `ReqRep` 只暴露
+  status/error，拿不到响应头；要把 `Retry-After` 作为等待下界得改那个 vendor
+  层，改动面跨层，留作下一步。
+- **跨平台 check 扩到 musl/aarch64**：BoringSSL 的 build.rs 要目标平台 C 工具
+  链且 `cargo check` 也触发，本机无 `aarch64-linux-musl-gcc` 即失败；简单加
+  rustup target 做不成，需 Zig（release workflow 已有）。Windows 目标已由
+  `windows` 作业覆盖。

@@ -25,6 +25,9 @@ import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PUBLISHED = os.path.join(ROOT, "website", "public", "skills", "rust-curl-impersonate-native")
+# Everything above and through `doc_pairs()` is data and pure functions, so
+# `check_agent_entry.py` execs this file's definitions instead of duplicating
+# the document list. Nothing here has a side effect on import.
 SKILL = "skills/rust-curl-impersonate-native"
 # The marketplace manifest sits one level above the skill, next to it on the
 # site, so `plugin marketplace add <site-url>` resolves the same plugin the

@@ -73,10 +73,28 @@ fn a_request_response_matches_the_frozen_shape() {
 fn an_http3_response_matches_the_frozen_shape() {
     let headers = vec![(":status".to_string(), "200".to_string()), ("x-quic".to_string(), "h3".to_string())];
     let mut sample = parse(&http3_json(&headers, b"<body>").expect("a valid HTTP/3 response maps"));
-    // `rci_http3_get` adds the parsed Set-Cookie list on top of what
-    // `http3_json` returns; the frozen shape records that key.
+    // `rci_http3_get` adds the parsed Set-Cookie list and the response
+    // trailers on top of what `http3_json` returns; the frozen shape records
+    // both keys.
     sample["cookies"] = serde_json::json!([]);
+    sample["trailers"] = serde_json::json!([]);
     assert_shape("rci_http3_get", &sample);
+}
+
+/// A streamed HTTP/3 reply is the same object a whole-body one is, with the
+/// body folded into the callback. The frozen shape is what a binding decodes,
+/// so the streamed path may not drop keys the non-streamed one has.
+#[test]
+fn a_streamed_http3_reply_matches_the_frozen_shape() {
+    let sample = serde_json::json!({
+        "status": 200, "version": "HTTP/3.0", "url": "https://example.com/",
+        "headers": [], "cookies": [], "ok": true, "reason": "OK",
+        "elapsed_ms": 1, "download_size": 0, "upload_size": 0,
+        "header_size": 0, "response_size": 0, "redirect_count": 0,
+        "history": [], "body": "", "body_is_text": true,
+        "decoded_text": "", "body_base64": "",
+    });
+    assert_shape("rci_http3_stream", &sample);
 }
 
 #[test]
@@ -109,6 +127,12 @@ unsafe fn take_owned(pointer: *mut std::os::raw::c_char) -> String {
     let text = CStr::from_ptr(pointer).to_str().unwrap().to_string();
     rust_curl_impersonate_ffi::rci_string_free(pointer);
     text
+}
+
+#[test]
+fn option_keys_matches_the_frozen_shape() {
+    let sample = parse(&rust_curl_impersonate_ffi::option_keys_json());
+    assert_shape("rci_option_keys", &sample);
 }
 
 #[test]
@@ -191,6 +215,7 @@ fn the_compile_time_guard_pins_every_exported_function() {
         "rci_websocket_send_kind",
         "rci_websocket_close_with",
         "rci_websocket_open_with_options",
+        // rci_http3_stream is asserted by `a_streamed_http3_reply_matches_the_frozen_shape` below.
         "rci_http3_stream",
         "rci_websocket_open_with_callbacks",
         "rci_websocket_run",
@@ -209,6 +234,8 @@ fn the_compile_time_guard_pins_every_exported_function() {
         "rci_cookie_header",
         // ABI 9
         "rci_form_boundary",
+        // ABI 11
+        "rci_option_keys",
     ];
     for name in exports {
         assert!(pinned.contains(&name), "build.rs did not pin `{name}`; the guard is incomplete");
@@ -228,7 +255,7 @@ fn the_detailed_response_shape_is_held() {
         "upload_size": 0, "header_size": 100, "response_size": 102,
         "request": null, "request_size": 0, "redirect_url": null,
         "history": [], "text": null, "encoding": "utf-8", "cached": false,
-        "infos": {}, "debug": [], "cookies": []
+        "infos": {}, "debug": [], "cookies": [], "trailers": []
     });
     let expected = &abi_shapes()["responses"]["rci_request_with_options"];
     for (key, kind) in expected.as_object().expect("a shape") {
@@ -276,7 +303,7 @@ fn the_websocket_frame_shape_is_held() {
 
 #[test]
 fn the_stream_abort_shape_is_held() {
-    // A completion is `{"cookies":[...]}` (ABI 12); an abort is
+    // A completion is `{"cookies":[...]}` (ABI 11); an abort is
     // `{"aborted":true}`. Both share the frozen shape, so the sample carries
     // both keys.
     let sample = serde_json::json!({"aborted": true, "cookies": []});

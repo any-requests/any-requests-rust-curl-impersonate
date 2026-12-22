@@ -38,6 +38,7 @@ extern RciClient *rci_client_new(const char * profile);
 extern RciClient *rci_client_new_with_options(const char * profile, const char * options_json);
 extern void rci_client_free(RciClient * handle);
 extern char *rci_client_profile(RciClient * handle);
+extern char *rci_option_keys(void);
 extern char *rci_request(RciClient * handle, const char * method, const char * url, const uint8_t * body, size_t body_len);
 extern char *rci_request_with(RciClient * handle, const char * method, const char * url, const char * headers_json, const char * body);
 extern char *rci_get(const char * profile, const char * url);

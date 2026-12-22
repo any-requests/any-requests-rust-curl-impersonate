@@ -20,7 +20,7 @@ require 'fiddle/import'
 require 'json'
 
 module RciSupport
-  ABI_VERSION = 10
+  ABI_VERSION = 11
 
   # A failure reported by the library: a NULL handle or an {"error": ...} reply.
   class Error < StandardError; end
@@ -462,7 +462,7 @@ class Rci
   DECLARATIONS = {
     rci_version: 0, rci_targets: 0, rci_profiles: 0, rci_profile_info: 1,
     rci_client_new: 1, rci_client_new_with_options: 2, rci_client_free: 1,
-    rci_client_profile: 1, rci_request: 5, rci_request_with: 5, rci_get: 2,
+    rci_client_profile: 1, rci_option_keys: 0, rci_request: 5, rci_request_with: 5, rci_get: 2,
     rci_http3_get: 4, rci_client_last_headers: 1, rci_client_activity: 1,
     rci_last_error: 0, rci_load_fingerprints: 1, rci_string_free: 1,
     # ABI 3

@@ -1076,7 +1076,11 @@ mod roots_tests {
     #[test]
     fn the_webpki_root_bundle_loads() {
         // A test root in the process-wide table exercises the test-only loop,
-        // and the bundled roots exercise the webpki loop.
+        // and the bundled roots exercise the webpki loop. The table is shared
+        // with the QUIC peer tests, so this takes the same one-at-a-time lock
+        // and leaves it empty afterwards.
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let serial = runtime.block_on(crate::quic::testserver::serial());
         let (cert, _key) = crate::quic::testserver::certificate_pair();
         let der = cert.to_der().unwrap();
         TEST_ROOTS.lock().unwrap().push(der);
@@ -1084,5 +1088,7 @@ mod roots_tests {
         install_roots(&mut builder, &[]).unwrap();
         let parsed = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().filter(|der| X509::from_der(der).is_ok()).count();
         assert!(parsed > 10, "the bundle has parseable roots: {parsed}");
+        TEST_ROOTS.lock().unwrap().clear();
+        drop(serial);
     }
 }

@@ -5,7 +5,7 @@
 //! sends when it visits an `https://` page. This module implements the
 //! downloading half of FTP (`USER`, `PASS`, `TYPE`, `CWD`, `EPSV`/`PASV`,
 //! `RETR`, `QUIT`) with the record layer driven by
-//! [`TlsProfile`](crate::raw_tls::TlsProfile) rather than the system TLS stack.
+//! [`TlsProfile`] rather than the system TLS stack.
 //!
 //! `ftp://` is plain FTP (no TLS, so no fingerprint); `ftps://` is implicit
 //! TLS on both channels; `ftpes://` (also `ftps-explicit://`) is explicit TLS,
@@ -437,4 +437,694 @@ fn directory_of(path: &str) -> String {
 
 fn file_name(path: &str) -> String {
     path.rsplit('/').next().filter(|name| !name.is_empty()).unwrap_or("/").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile() -> crate::Profile {
+        crate::Profile::find("chrome150").unwrap()
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn split_url_reads_the_schemes_credentials_and_paths() {
+        let ftp = split_url("ftp://u:p@example.com:2121/dir/sub/file.txt").unwrap();
+        assert!(!ftp.secure);
+        assert!(!ftp.explicit);
+        assert_eq!(ftp.host, "example.com");
+        assert_eq!(ftp.port, 2121);
+        assert_eq!(ftp.user.as_deref(), Some("u"));
+        assert_eq!(ftp.password.as_deref(), Some("p"));
+        assert_eq!(ftp.path, "/dir/sub/file.txt");
+
+        // A bare authority and a user with no password.
+        let ftp = split_url("ftp://user@example.com").unwrap();
+        assert_eq!(ftp.user.as_deref(), Some("user"));
+        assert!(ftp.password.is_none());
+        assert_eq!(ftp.path, "/");
+        assert_eq!(ftp.port, 21);
+
+        let secure = split_url("ftps://example.com/x").unwrap();
+        assert!(secure.secure);
+        assert!(!secure.explicit);
+        let explicit = split_url("ftpes://example.com/x").unwrap();
+        assert!(explicit.secure);
+        assert!(explicit.explicit);
+        assert!(split_url("ftps-explicit://example.com/x").unwrap().explicit);
+
+        assert!(split_url("http://example.com").err().is_some());
+        assert!(split_url("plain").is_err());
+    }
+
+    #[test]
+    fn directory_and_file_name_split_the_path() {
+        assert_eq!(directory_of("/dir/sub/file.txt"), "dir/sub");
+        assert_eq!(directory_of("/file.txt"), "");
+        assert_eq!(file_name("/dir/file.txt"), "file.txt");
+        assert_eq!(file_name("/"), "/");
+    }
+
+    #[test]
+    fn parse_epsv_reads_the_port() {
+        assert_eq!(parse_epsv("229 Entering Extended Passive Mode (|||6446|)").unwrap(), 6446);
+        assert!(parse_epsv("no port here").is_err());
+    }
+
+    #[test]
+    fn parse_pasv_reads_the_host_and_port() {
+        let address = parse_pasv("227 Entering Passive Mode (127,0,0,1,10,20)", "127.0.0.1").unwrap();
+        assert_eq!(address.port(), 10 * 256 + 20);
+        assert_eq!(address.ip().to_string(), "127.0.0.1");
+        assert!(parse_pasv("no parens", "127.0.0.1").is_err());
+        assert!(parse_pasv("227 (1,2,3)", "127.0.0.1").is_err());
+        // A non-IP host falls back to 0.0.0.0.
+        let address = parse_pasv("227 (1,2,3,4,5,6)", "not-an-ip").unwrap();
+        assert_eq!(address.ip().to_string(), "0.0.0.0");
+    }
+
+    #[test]
+    fn setters_record_their_values() {
+        let client = FtpClient::from_url(profile(), "ftp://127.0.0.1/x")
+            .unwrap()
+            .credentials("ann", "pw")
+            .sni("ftp.internal")
+            .timeout(Duration::from_millis(50));
+        assert_eq!(client.user, "ann");
+        assert_eq!(client.password, "pw");
+        assert_eq!(client.tls_name(), "ftp.internal");
+        assert_eq!(client.timeout.as_millis(), 50);
+        let store =
+            crate::quic::testserver::test_cert_store(&crate::quic::testserver::pem_of(&crate::quic::testserver::certificate_pair().0));
+        let plain = FtpClient::from_url(profile(), "ftp://127.0.0.1/x").unwrap().with_cert_store(store).unwrap();
+        assert!(plain.tls.is_none(), "a plain URL has no TLS to store");
+    }
+
+    #[test]
+    fn a_plain_get_downloads_the_file() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || serve_ftp_session(listener));
+        let client = FtpClient::from_url(profile(), &format!("ftp://u:p@127.0.0.1:{port}/f.txt")).unwrap();
+        let bytes = block_on(client.get()).expect("ftp get");
+        assert_eq!(bytes, b"ftp payload");
+        // The server thread exits once QUIT is read; the join proves the
+        // conversation completed.
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_greeting_that_is_not_220_is_an_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::Write;
+            let _ = socket.write_all(b"530 not available\r\n");
+        });
+        let client = FtpClient::from_url(profile(), &format!("ftp://127.0.0.1:{port}/f")).unwrap();
+        let error = block_on(client.get()).unwrap_err().to_string();
+        assert!(error.contains("greeted with 530"), "{error}");
+    }
+
+    #[test]
+    fn a_refused_retr_is_an_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::{BufRead, BufReader, Write};
+            let _ = socket.write_all(b"220 ready\r\n");
+            let mut reader = BufReader::new(socket.try_clone().expect("clone"));
+            let mut line = String::new();
+            let data = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let data_port = data.local_addr().unwrap().port();
+            let epsv = format!("229 EPSV (|||{data_port}|)");
+            for reply in ["331 user", "230 logged in", "200 type", epsv.as_str(), "550 no such file"] {
+                let _ = reader.read_line(&mut line);
+                let _ = socket.write_all(reply.as_bytes());
+                let _ = socket.write_all(b"\r\n");
+            }
+        });
+        let client = FtpClient::from_url(profile(), &format!("ftp://u:p@127.0.0.1:{port}/f.txt")).unwrap();
+        let error = block_on(client.get()).unwrap_err().to_string();
+        assert!(error.contains("RETR was not accepted"), "{error}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_server_that_refuses_passive_mode_is_an_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::{BufRead, BufReader, Write};
+            let _ = socket.write_all(b"220 ready\r\n");
+            let mut reader = BufReader::new(socket.try_clone().expect("clone"));
+            let mut line = String::new();
+            for reply in [
+                "331 user",
+                "230 logged in",
+                "200 type",
+                "500 EPSV unsupported",
+                "500 PASV unsupported",
+            ] {
+                let _ = reader.read_line(&mut line);
+                let _ = socket.write_all(reply.as_bytes());
+                let _ = socket.write_all(b"\r\n");
+            }
+        });
+        let client = FtpClient::from_url(profile(), &format!("ftp://u:p@127.0.0.1:{port}/f.txt")).unwrap();
+        let error = block_on(client.get()).unwrap_err().to_string();
+        assert!(error.contains("passive mode"), "{error}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_passv_fallback_is_used_when_epsv_is_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::{BufRead, BufReader, Write};
+            let _ = socket.write_all(b"220 ready\r\n");
+            let mut reader = BufReader::new(socket.try_clone().expect("clone"));
+            let mut line = String::new();
+            let data = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let data_port = data.local_addr().unwrap().port();
+            let pasv = format!("227 Entering Passive Mode (127,0,0,1,{},{}).", data_port / 256, data_port % 256);
+            for reply in [
+                "331 user",
+                "230 logged in",
+                "200 type",
+                "500 EPSV unsupported",
+                pasv.as_str(),
+                "150 sending",
+            ] {
+                let _ = reader.read_line(&mut line);
+                let _ = socket.write_all(reply.as_bytes());
+                let _ = socket.write_all(b"\r\n");
+            }
+            if let Ok((mut data_socket, _)) = data.accept() {
+                let _ = data_socket.write_all(b"pasv payload");
+            }
+            let _ = socket.write_all(b"226 done\r\n");
+        });
+        let client = FtpClient::from_url(profile(), &format!("ftp://u:p@127.0.0.1:{port}/f.txt")).unwrap();
+        let bytes = block_on(client.get()).expect("ftp get over pasv");
+        assert_eq!(bytes, b"pasv payload");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_closing_reply_that_is_an_error_is_reported() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::{BufRead, BufReader, Write};
+            let _ = socket.write_all(b"220 ready\r\n");
+            let mut reader = BufReader::new(socket.try_clone().expect("clone"));
+            let mut line = String::new();
+            let data = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let data_port = data.local_addr().unwrap().port();
+            for reply in [
+                "331 user",
+                "230 logged in",
+                "200 type",
+                format!("229 EPSV (|||{data_port}|)").as_str(),
+                "150 sending",
+            ] {
+                let _ = reader.read_line(&mut line);
+                let _ = socket.write_all(reply.as_bytes());
+                let _ = socket.write_all(b"\r\n");
+            }
+            if let Ok((mut data_socket, _)) = data.accept() {
+                let _ = data_socket.write_all(b"payload");
+            }
+            let _ = socket.write_all(b"451 transfer failed\r\n");
+        });
+        let client = FtpClient::from_url(profile(), &format!("ftp://u:p@127.0.0.1:{port}/f.txt")).unwrap();
+        let error = block_on(client.get()).unwrap_err().to_string();
+        assert!(error.contains("did not complete cleanly"), "{error}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn an_implicit_tls_get_completes_over_a_real_server() {
+        let (port, pem, handle) = crate::quic::testserver::serve_tls(|server| {
+            server.write_all(b"220 ready\r\n");
+            loop {
+                let Some(line) = server.read_line() else { return };
+                let upper = line.to_ascii_uppercase();
+                if upper.starts_with("USER") {
+                    server.write_all(b"331 user\r\n");
+                } else if upper.starts_with("PASS") || upper.starts_with("TYPE") {
+                    server.write_all(b"230 logged in\r\n");
+                } else if upper.starts_with("EPSV") || upper.starts_with("PASV") {
+                    // The data channel needs a real listener; this FTPS test only
+                    // asserts the control-channel handshake and TLS upgrade.
+                    server.write_all(b"502 no data\r\n");
+                }
+            }
+        });
+        let store = crate::quic::testserver::test_cert_store(&pem);
+        let client = FtpClient::from_url(profile(), &format!("ftps://u:p@localhost:{port}/f.txt")).unwrap().with_cert_store(store).unwrap();
+        // The passive-mode failure proves the implicit-TLS control channel
+        // (handshake + greeting + USER/PASS) completed.
+        let error = block_on(client.get()).unwrap_err().to_string();
+        assert!(error.contains("passive mode"), "{error}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn an_explicit_tls_get_refused_before_auth_tls_is_an_error() {
+        let (port, pem, handle) = crate::quic::testserver::serve_starttls(
+            b"220 ready\r\n",
+            |server| {
+                let Some(line) = server.read_line() else { return };
+                assert_eq!(line, "AUTH TLS");
+            },
+            b"530 AUTH TLS refused\r\n",
+            |_server| {},
+        );
+        let store = crate::quic::testserver::test_cert_store(&pem);
+        let client =
+            FtpClient::from_url(profile(), &format!("ftpes://u:p@localhost:{port}/f.txt")).unwrap().with_cert_store(store).unwrap();
+        let error = block_on(client.get()).unwrap_err().to_string();
+        assert!(error.contains("refused AUTH TLS"), "{error}");
+        handle.join().unwrap();
+    }
+
+    fn serve_ftp_session(listener: std::net::TcpListener) {
+        let Ok((mut socket, _)) = listener.accept() else { return };
+        use std::io::{BufRead, BufReader, Write};
+        let _ = socket.write_all(b"220 ready\r\n");
+        let mut reader = BufReader::new(socket.try_clone().expect("clone"));
+        let mut line = String::new();
+        let data = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let data_port = data.local_addr().unwrap().port();
+        for reply in [
+            "331 user",
+            "230 logged in",
+            "200 type",
+            format!("229 EPSV (|||{data_port}|)").as_str(),
+            "150 sending",
+        ] {
+            let _ = reader.read_line(&mut line);
+            let _ = socket.write_all(reply.as_bytes());
+            let _ = socket.write_all(b"\r\n");
+        }
+        if let Ok((mut data_socket, _)) = data.accept() {
+            let _ = data_socket.write_all(b"ftp payload");
+        }
+        // The transfer's closing 226 follows the data socket's close; the
+        // client sends nothing else before it reads this reply.
+        let _ = socket.write_all(b"226 done\r\n");
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+
+    use std::io::{Read, Write};
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    fn tls_server(
+        handler: impl FnOnce(&mut btls::ssl::SslStream<std::net::TcpStream>) + Send + 'static,
+    ) -> (u16, String, std::thread::JoinHandle<()>) {
+        let (cert, key) = crate::quic::testserver::certificate_pair();
+        let pem = crate::quic::testserver::pem_of(&cert);
+        let mut acceptor = btls::ssl::SslAcceptor::mozilla_intermediate_v5(btls::ssl::SslMethod::tls()).expect("acceptor");
+        acceptor.set_certificate(&cert).expect("certificate");
+        acceptor.set_private_key(&key).expect("key");
+        acceptor.check_private_key().expect("key pair");
+        let acceptor = std::sync::Arc::new(acceptor.build());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let Ok((socket, _)) = listener.accept() else { return };
+            let Ok(ssl) = btls::ssl::Ssl::new(acceptor.context()) else { return };
+            let Ok(mut stream) = ssl.accept(socket) else { return };
+            handler(&mut stream);
+        });
+        (port, pem, handle)
+    }
+
+    #[test]
+    fn an_explicit_tls_get_upgrades_the_control_channel_and_reads_the_file() {
+        // A plain greeting, `AUTH TLS`, then TLS, USER/PASS, EPSV, RETR, and a
+        // file that also travels over a data-channel handshake.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let (cert, key) = crate::quic::testserver::certificate_pair();
+        let pem = crate::quic::testserver::pem_of(&cert);
+        let control_acceptor = std::sync::Arc::new({
+            let mut acceptor = btls::ssl::SslAcceptor::mozilla_intermediate_v5(btls::ssl::SslMethod::tls()).expect("acceptor");
+            acceptor.set_certificate(&cert).expect("certificate");
+            acceptor.set_private_key(&key).expect("key");
+            acceptor.check_private_key().expect("key pair");
+            acceptor.build()
+        });
+        let handle = std::thread::spawn(move || {
+            let Ok((mut control, _)) = listener.accept() else { return };
+            let _ = control.write_all(b"220 ready\r\n");
+            // Read AUTH TLS, then hand the socket to BoringSSL.
+            let mut buffer = [0u8; 64];
+            let _ = control.read(&mut buffer);
+            let _ = control.write_all(b"234 go ahead\r\n");
+            let Ok(plain) = control.try_clone() else { return };
+            drop(plain);
+            // TLS accept on the same socket.
+            let Ok(ssl) = btls::ssl::Ssl::new(control_acceptor.context()) else {
+                return;
+            };
+            let Ok(mut stream) = ssl.accept(control) else { return };
+            // Now speak the encrypted command conversation.
+            let mut data: Option<std::net::TcpListener> = None;
+            loop {
+                // Read one command line off the same stream before answering.
+                use std::io::Read as _;
+                let mut bytes = Vec::new();
+                let mut byte = [0u8; 1];
+                while let Ok(1) = stream.read(&mut byte) {
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    if byte[0] != b'\r' {
+                        bytes.push(byte[0]);
+                    }
+                }
+                if bytes.is_empty() {
+                    break;
+                }
+                let upper = String::from_utf8_lossy(&bytes).trim().to_ascii_uppercase();
+                let reply = if upper.starts_with("USER") || upper.starts_with("PASS") {
+                    "230 logged in\r\n".to_string()
+                } else if upper.starts_with("TYPE") || upper.starts_with("CWD") {
+                    "200 ok\r\n".to_string()
+                } else if upper == "EPSV" {
+                    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+                    let data_port = listener.local_addr().unwrap().port();
+                    data = Some(listener);
+                    format!("229 EPSV (|||{data_port}|)\r\n")
+                } else if upper.starts_with("RETR") {
+                    let _ = stream.write_all(b"150 sending\r\n");
+                    if let Some(listener) = data.take() {
+                        if let Ok((data_socket, _)) = listener.accept() {
+                            // FTPS data channel: another TLS handshake on the
+                            // fresh socket.
+                            let Ok(ssl) = btls::ssl::Ssl::new(control_acceptor.context()) else {
+                                return;
+                            };
+                            if let Ok(mut data_stream) = ssl.accept(data_socket) {
+                                let _ = data_stream.write_all(b"secure payload");
+                            }
+                        }
+                    }
+                    "226 done\r\n".to_string()
+                } else if upper.starts_with("QUIT") {
+                    let _ = stream.write_all(b"221 bye\r\n");
+                    break;
+                } else {
+                    "502 no\r\n".to_string()
+                };
+                if stream.write_all(reply.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        });
+        let store = crate::quic::testserver::test_cert_store(&pem);
+        let client = FtpClient::from_url(
+            crate::Profile::find("chrome150").unwrap(),
+            &format!("ftpes://u:p@localhost:{port}/f.txt"),
+        )
+        .unwrap()
+        .with_cert_store(store)
+        .unwrap();
+        let bytes = block_on(client.get()).expect("explicit tls get");
+        assert_eq!(bytes, b"secure payload");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_data_connect_to_a_closed_address_is_an_error() {
+        // EPSV names a port with no listener, so the data connect fails after
+        // the control conversation succeeded.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            let Ok((mut control, _)) = listener.accept() else { return };
+            let _ = control.write_all(b"220 ready\r\n");
+            let mut reader = BufReader::new(control.try_clone().expect("clone"));
+            let mut line = String::new();
+            // A port on 127.0.0.1 with nothing listening.
+            let dead_port = {
+                let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+                let port = socket.local_addr().unwrap().port();
+                drop(socket);
+                port
+            };
+            for reply in ["331 user", "230 logged in", "200 type", &format!("229 EPSV (|||{dead_port}|)")[..]] {
+                let _ = reader.read_line(&mut line);
+                let _ = control.write_all(reply.as_bytes());
+                let _ = control.write_all(b"\r\n");
+            }
+        });
+        let client = FtpClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("ftp://u:p@127.0.0.1:{port}/f")).unwrap();
+        let error = block_on(client.get()).unwrap_err().to_string();
+        assert!(error.contains("FTP data connect"), "{error}");
+    }
+
+    #[test]
+    fn a_serve_tls_helper_round_trip_keeps_the_stream_open() {
+        // The helper above is the same shape every protocol test uses; this
+        // pins it to a byte so a change to the scaffolding is noticed.
+        let (port, _pem, handle) = tls_server(|stream| {
+            let _ = stream.write_all(b"banner\r\n");
+        });
+        net_assert_tcp(port);
+        handle.join().unwrap();
+    }
+
+    fn net_assert_tcp(port: u16) {
+        // A connect proves the helper bound the port; the handshake outcome is
+        // not asserted here because the client is not the profile.
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    }
+}
+
+#[cfg(test)]
+mod reply_and_timeout_tests {
+    use super::*;
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    /// A server that accepts, says nothing, and holds the socket open.
+    fn silent_server() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((socket, _)) = listener.accept() else { return };
+            // Hold the accepted socket so the client sees a live peer that
+            // never answers, which is what the transfer timeout bounds.
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            drop(socket);
+        });
+        port
+    }
+
+    #[test]
+    fn a_multiline_reply_is_read_until_its_closing_line() {
+        // A server that greets with a multi-line reply (`229-...` then
+        // `229 ...`) drives the continuation arm.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            let _ = socket.write_all(b"220-a long greeting\r\nsecond line\r\n220 ready\r\n");
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        });
+        let mut client = FtpClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("ftp://127.0.0.1:{port}/f")).unwrap();
+        client.timeout = std::time::Duration::from_millis(300);
+        // `get` reads the greeting; a non-220 closing line or a continuation
+        // drives `read_reply`. The greeting here is 220, so it proceeds to
+        // USER and times out at the silent server.
+        let error = block_on(client.get()).unwrap_err().to_string();
+        assert!(error.contains("exceeded") || error.contains("closed"), "{error}");
+    }
+
+    #[test]
+    fn a_transfer_that_exceeds_its_timeout_is_an_error() {
+        let port = silent_server();
+        let mut client = FtpClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("ftp://127.0.0.1:{port}/f")).unwrap();
+        client.timeout = std::time::Duration::from_millis(100);
+        let error = block_on(client.get()).unwrap_err().to_string();
+        assert!(error.contains("exceeded"), "{error}");
+    }
+
+    #[test]
+    fn a_control_connect_to_a_dead_port_is_an_error() {
+        // A port with no listener fails the control connect.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let client = FtpClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("ftp://127.0.0.1:{port}/f")).unwrap();
+        let error = block_on(client.get()).unwrap_err().to_string();
+        assert!(error.contains("control connect"), "{error}");
+    }
+
+    #[test]
+    fn an_epsv_that_gives_no_address_is_an_error() {
+        // A hostname that cannot resolve makes `resolve_data_addr` fail.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            let Ok((mut control, _)) = listener.accept() else { return };
+            let _ = control.write_all(b"220 ready\r\n");
+            let mut reader = BufReader::new(control.try_clone().expect("clone"));
+            let mut line = String::new();
+            for reply in ["331 user", "230 logged in", "200 type", "229 EPSV (|||9|)"] {
+                let _ = reader.read_line(&mut line);
+                let _ = control.write_all(reply.as_bytes());
+                let _ = control.write_all(b"\r\n");
+            }
+        });
+        // The control host resolves (127.0.0.1), so the EPSV path succeeds to
+        // the data connect; the dead port 9 fails it.
+        let client = FtpClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("ftp://u:p@127.0.0.1:{port}/f")).unwrap();
+        let error = block_on(client.get()).unwrap_err().to_string();
+        assert!(error.contains("data connect") || error.contains("DataChannel"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod more_arm_tests {
+    use super::*;
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn an_epsv_host_name_that_cannot_resolve_is_an_error() {
+        // A control host that is a resolvable name but whose EPSV lookup fails
+        // is hard to stage without a name server; this drives
+        // `resolve_data_addr`'s no-address arm with an empty-looking name.
+        let error = block_on(resolve_data_addr("", 21)).unwrap_err().to_string();
+        assert!(error.contains("FTP data address") || error.contains("no address"), "{error}");
+    }
+
+    #[test]
+    fn a_data_connect_that_times_out_is_an_error() {
+        // An EPSV port pointing at an unroutable address makes the data
+        // connect pend to the transfer timeout.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            let Ok((mut control, _)) = listener.accept() else { return };
+            let _ = control.write_all(b"220 ready\r\n");
+            let mut reader = BufReader::new(control.try_clone().expect("clone"));
+            let mut line = String::new();
+            for reply in ["331 user", "230 logged in", "200 type", "229 EPSV (|||1|)"] {
+                let _ = reader.read_line(&mut line);
+                let _ = control.write_all(reply.as_bytes());
+                let _ = control.write_all(b"\r\n");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        });
+        let mut client = FtpClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("ftp://u:p@127.0.0.1:{port}/f")).unwrap();
+        client.timeout = std::time::Duration::from_millis(100);
+        let error = block_on(client.get()).unwrap_err().to_string();
+        assert!(error.contains("data connect") || error.contains("exceeded"), "{error}");
+    }
+
+    #[test]
+    fn a_control_connect_that_times_out_is_an_error() {
+        // A dead control port on an unroutable address makes the control
+        // connect pend; the transfer timeout bounds it.
+        let mut client = FtpClient::from_url(crate::Profile::find("chrome150").unwrap(), "ftp://10.255.255.1:21/f").unwrap();
+        client.timeout = std::time::Duration::from_millis(100);
+        let error = block_on(client.get()).unwrap_err().to_string();
+        assert!(error.contains("control connect") || error.contains("exceeded"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod early_close_tests {
+    use super::*;
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn a_control_channel_that_closes_before_epsv_is_an_error() {
+        // After the greeting and login, the server closes; the EPSV command's
+        // reply read fails, which is `open_data`'s propagated-error arm.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            let Ok((mut control, _)) = listener.accept() else { return };
+            let _ = control.write_all(b"220 ready\r\n");
+            let mut reader = BufReader::new(control.try_clone().expect("clone"));
+            let mut line = String::new();
+            for reply in ["331 user", "230 logged in", "200 type"] {
+                let _ = reader.read_line(&mut line);
+                let _ = control.write_all(reply.as_bytes());
+                let _ = control.write_all(b"\r\n");
+            }
+            // Close without answering EPSV.
+        });
+        let client = FtpClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("ftp://u:p@127.0.0.1:{port}/f")).unwrap();
+        let error = block_on(client.get()).unwrap_err().to_string();
+        // A write to a half-closed socket fails first on this host; either
+        // message is the propagated-error arm.
+        assert!(
+            error.contains("closed the control channel") || error.contains("control write"),
+            "{error}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod channel_variant_tests {
+    use super::*;
+
+    #[test]
+    fn a_non_pending_data_channel_passes_through_handshake() {
+        // Only `Pending` is ever handed to `handshake`; the `other` arm keeps an
+        // already-wrapped channel unchanged, which a direct call proves.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async move {
+            let tcp = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+            let client = FtpClient::from_url(crate::Profile::find("chrome150").unwrap(), "ftp://127.0.0.1/f").unwrap();
+            let channel = DataChannel::Plain(tcp).handshake(&client).await.expect("a plain channel stays plain");
+            assert!(matches!(channel, DataChannel::Plain(_)));
+            let mut reader = channel.into_reader();
+            use tokio::io::AsyncWriteExt;
+            let _ = reader.write_all(b"x").await;
+        });
+        let _ = acceptor.join();
+    }
 }

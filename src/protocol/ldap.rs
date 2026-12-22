@@ -236,3 +236,283 @@ fn ber_result_code(message: &[u8]) -> Option<u8> {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::time::Duration;
+
+    const BIND_OK: &[u8] = &[0x30, 0x0c, 0x02, 0x01, 0x02, 0x61, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00];
+
+    fn profile() -> crate::Profile {
+        crate::Profile::find("chrome150").unwrap()
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    /// Read one BER message from a `std::io` reader.
+    fn read_ber<R: std::io::Read>(reader: &mut R) -> Vec<u8> {
+        let mut header = [0u8; 2];
+        reader.read_exact(&mut header).expect("ber header");
+        let length = if header[1] & 0x80 == 0 {
+            header[1] as usize
+        } else {
+            let count = (header[1] & 0x7f) as usize;
+            let mut extra = vec![0u8; count];
+            reader.read_exact(&mut extra).expect("ber length");
+            extra.iter().fold(0usize, |acc, byte| acc << 8 | *byte as usize)
+        };
+        let mut body = vec![0u8; length];
+        reader.read_exact(&mut body).expect("ber body");
+        let mut full = header.to_vec();
+        full.append(&mut body);
+        full
+    }
+
+    #[test]
+    fn a_non_ldap_scheme_is_an_error() {
+        let result = LdapClient::from_url(profile(), "http://x");
+        assert!(result.err().is_some());
+        assert!(LdapClient::from_url(profile(), "plain").is_err());
+    }
+
+    #[test]
+    fn a_url_carries_credentials_and_the_default_ports() {
+        let client = LdapClient::from_url(profile(), "ldap://user@127.0.0.1").unwrap();
+        assert_eq!(client.user.as_deref(), Some("user"));
+        assert!(client.password.is_none());
+        assert_eq!(client.port, 389);
+        assert!(client.explicit, "ldap:// is StartTLS");
+
+        let client = LdapClient::from_url(profile(), "ldap://u:p@127.0.0.1:1389").unwrap();
+        assert_eq!(client.user.as_deref(), Some("u"));
+        assert_eq!(client.password.as_deref(), Some("p"));
+        assert_eq!(client.port, 1389);
+
+        let secure = LdapClient::from_url(profile(), "ldaps://127.0.0.1").unwrap();
+        assert!(!secure.explicit, "ldaps:// is implicit TLS");
+        assert_eq!(secure.port, 636);
+    }
+
+    #[test]
+    fn a_sni_and_store_are_recorded() {
+        let store =
+            crate::quic::testserver::test_cert_store(&crate::quic::testserver::pem_of(&crate::quic::testserver::certificate_pair().0));
+        let client = LdapClient::from_url(profile(), "ldaps://127.0.0.1").unwrap().sni("ldap.internal").with_cert_store(store).unwrap();
+        assert_eq!(client.tls_name(), "ldap.internal");
+        assert!(client.tls.is_some());
+    }
+
+    #[test]
+    fn ber_helpers_encode_the_shapes_ldap_expects() {
+        // A short length stays one byte; a length >= 0x80 grows to the long form.
+        assert_eq!(length(7), vec![7u8]);
+        let long = length(200);
+        assert_eq!(long[0], 0x81);
+        assert_eq!(*long.last().unwrap(), 200);
+        // `BER_STARTTLS` wraps `1.3.6.1.4.1.1466.20037`.
+        assert_eq!(BER_STARTTLS[0], 0x77);
+        // The anonymous BindRequest and the simple one differ in the auth field.
+        let anonymous = ber_bind_anonymous();
+        assert_eq!(anonymous[0], 0x60);
+        assert!(anonymous.ends_with(&[0x80, 0x00]));
+        let simple = ber_bind_simple("cn=x", "pw");
+        assert_eq!(simple[0], 0x60);
+        assert!(simple.windows(4).any(|window| window == b"cn=x"));
+        // A BindResponse with resultCode 0 reads back as 0, and one without
+        // the BindResponse op reads back as `None`.
+        assert_eq!(ber_result_code(BIND_OK), Some(0));
+        assert_eq!(ber_result_code(&[0x30, 0x02, 0x00, 0x00]), None);
+    }
+
+    #[test]
+    fn bind_over_a_plain_server_reads_a_success_reply() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::Write;
+            let _ = read_ber(&mut socket);
+            let _ = socket.write_all(BIND_OK);
+        });
+        let client = LdapClient::from_url(profile(), &format!("ldap://127.0.0.1:{port}")).unwrap().plain();
+        block_on(client.bind()).expect("plain bind");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_refused_bind_reports_the_result_code() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::Write;
+            let _ = read_ber(&mut socket);
+            // resultCode 49 (invalidCredentials).
+            let _ = socket.write_all(&[0x30, 0x0c, 0x02, 0x01, 0x02, 0x61, 0x07, 0x0a, 0x01, 0x31, 0x04, 0x00, 0x04, 0x00]);
+        });
+        let client = LdapClient::from_url(profile(), &format!("ldap://127.0.0.1:{port}")).unwrap().plain();
+        let error = block_on(client.bind()).unwrap_err().to_string();
+        assert!(error.contains("49"), "{error}");
+    }
+
+    #[test]
+    fn a_message_that_is_not_a_sequence_is_an_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::Write;
+            let _ = read_ber(&mut socket);
+            let _ = socket.write_all(&[0x31, 0x00]);
+        });
+        let client = LdapClient::from_url(profile(), &format!("ldap://127.0.0.1:{port}")).unwrap().plain();
+        let error = block_on(client.bind()).unwrap_err().to_string();
+        assert!(error.contains("not an LDAP message"), "{error}");
+    }
+
+    #[test]
+    fn bind_over_starttls_upgrades_after_the_extended_request() {
+        let (port, pem, handle) = crate::quic::testserver::serve_starttls(
+            b"",
+            |server| {
+                // StartTLS ExtendedRequest, then its response (a BER message).
+                let _ = server.read_ber();
+            },
+            &[0x30, 0x0c, 0x02, 0x01, 0x01, 0x78, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00],
+            |server| {
+                // The simple bind follows the TLS upgrade.
+                let _ = server.read_ber();
+                server.write_all(BIND_OK);
+            },
+        );
+        let mut client = LdapClient::from_url(profile(), &format!("ldap://u:p@localhost:{port}"))
+            .unwrap()
+            .with_cert_store(crate::quic::testserver::test_cert_store(&pem))
+            .unwrap();
+        client.timeout = Duration::from_secs(5);
+        block_on(client.bind()).expect("starttls bind");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn bind_over_implicit_tls_completes() {
+        let (port, pem, handle) = crate::quic::testserver::serve_tls(|server| {
+            let _ = server.read_ber();
+            server.write_all(BIND_OK);
+        });
+        let mut client = LdapClient::from_url(profile(), &format!("ldaps://localhost:{port}"))
+            .unwrap()
+            .with_cert_store(crate::quic::testserver::test_cert_store(&pem))
+            .unwrap();
+        client.timeout = Duration::from_secs(5);
+        block_on(client.bind()).expect("implicit tls bind");
+        handle.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod form_tests {
+    use super::*;
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn a_message_with_a_long_form_length_is_read() {
+        // A response whose body is >= 128 bytes takes the long-form length
+        // (`0x81 <len>`), the arm `read_message` otherwise skips.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            let mut buffer = [0u8; 256];
+            let _ = socket.read(&mut buffer);
+            // A BindResponse with resultCode 0 and a 130-byte padding body.
+            let mut reply = vec![0x30u8, 0x81, 0x82];
+            reply.extend_from_slice(&[0x02, 0x01, 0x02, 0x61, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00]);
+            reply.extend_from_slice(&[0u8; 130]);
+            let _ = socket.write_all(&reply);
+        });
+        let client = LdapClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("ldap://127.0.0.1:{port}")).unwrap().plain();
+        block_on(client.bind()).expect("a long-form bind reply");
+    }
+
+    #[test]
+    fn a_bind_response_with_no_result_code_is_an_error() {
+        // `ber_result_code` returning `None` leaves the result at u8::MAX, so
+        // the bind fails; this drives that arm.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            let mut buffer = [0u8; 256];
+            let _ = socket.read(&mut buffer);
+            // A message that is not a BindResponse (no 0x61).
+            let _ = socket.write_all(&[0x30, 0x02, 0x02, 0x02]);
+        });
+        let client = LdapClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("ldap://127.0.0.1:{port}")).unwrap().plain();
+        let error = block_on(client.bind()).unwrap_err().to_string();
+        assert!(error.contains("LDAP bind result"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn a_silent_server_times_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((socket, _)) = listener.accept() else { return };
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            drop(socket);
+        });
+        let mut client =
+            LdapClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("ldap://127.0.0.1:{port}")).unwrap().plain();
+        client.timeout = std::time::Duration::from_millis(100);
+        let error = block_on(client.bind()).unwrap_err().to_string();
+        assert!(error.contains("exceeded"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod malformed_result_tests {
+    use super::*;
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn a_bind_response_without_an_enumerated_result_code_is_an_error() {
+        // The BindResponse op (0x61) is present but its body is not an
+        // ENUMERATED result code, which `ber_result_code` reports as `None`.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            let mut buffer = [0u8; 256];
+            let _ = socket.read(&mut buffer);
+            // 30 07 02 01 02 61 02 04 03 — a BindResponse whose body is an
+            // OCTET STRING, not the ldapResult ENUMERATED.
+            let _ = socket.write_all(&[0x30, 0x07, 0x02, 0x01, 0x02, 0x61, 0x02, 0x04, 0x03]);
+        });
+        let client = LdapClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("ldap://127.0.0.1:{port}")).unwrap().plain();
+        let error = block_on(client.bind()).unwrap_err().to_string();
+        assert!(error.contains("LDAP bind result"), "{error}");
+    }
+}

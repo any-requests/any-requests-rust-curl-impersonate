@@ -15,7 +15,7 @@
  * point: PHP is the one language where the declarations are hand-held.
  */
 
-const RCI_ABI_VERSION = 10;
+const RCI_ABI_VERSION = 11;
 
 class RciError extends RuntimeException {}
 
@@ -400,6 +400,7 @@ RciClient *rci_client_new(const char *profile);
 RciClient *rci_client_new_with_options(const char *profile, const char *options_json);
 void rci_client_free(RciClient *handle);
 char *rci_client_profile(RciClient *handle);
+char *rci_option_keys(void);
 char *rci_request(RciClient *handle, const char *method, const char *url, const uint8_t *body, size_t body_len);
 char *rci_request_with(RciClient *handle, const char *method, const char *url, const char *headers_json, const char *body);
 char *rci_get(const char *profile, const char *url);

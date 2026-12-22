@@ -9,7 +9,7 @@
 
 本文档回答三件事：**底层到底暴露了哪些函数和签名**、**这些函数返回的 JSON
 长什么样**，以及**每种语言怎么把库接进来**。文中「已实测」的说法，都在本机
-同一份 ABI 6 动态库上实际编译并运行过：C（动态/静态）、C++、Python
+同一份 ABI 11 动态库上实际编译并运行过：C（动态/静态）、C++、Python
 （ctypes 封装）、Java（JNA 封装，含 HTTP/3）、Node（koffi）、Go（cgo）、
 PHP（FFI）、Ruby（Fiddle）、C#（P/Invoke）、Dart（`dart:ffi`，SDK 3.14.2）。
 Swift 与 Android 本机没有对应工具链，那几节按标准写法给出、未实测。
@@ -57,10 +57,10 @@ C ABI 没有反射，语言侧只能从头文件和导出表得到真相。本�
 **`tools/gen_signatures.py` 是命令行版，并且是 CI 门禁**：
 
 ```sh
-python3 tools/gen_signatures.py --check    # Java 的 22 条声明必须与 rci.h 一致
-python3 tools/gen_signatures.py --java     # 打印该 Java 接口方法体
-python3 tools/gen_signatures.py --go       # 打印一个可编译的 C 声明块（cgo /* */ 里用）
-python3 tools/gen_signatures.py --list     # 打印全部函数签名与 ABI 版本
+python3 -I tools/gen_signatures.py --check  # Java 声明必须与 rci.h 一致（当前 52 条）
+python3 -I tools/gen_signatures.py --java   # 打印该 Java 接口方法体
+python3 -I tools/gen_signatures.py --go     # 打印一个可编译的 C 声明块（cgo /* */ 里用）
+python3 -I tools/gen_signatures.py --list   # 打印全部函数签名与 ABI 版本
 ```
 
 `--check` 已经接进 CI：头文件加了函数而 Java 封装没跟，构建就红。Java 封装
@@ -142,7 +142,7 @@ cc main.c -L lib -l:librust_curl_impersonate_ffi.a -lstdc++ -lpthread -ldl -lm
 
 ## 2. native API 全表
 
-ABI 版本 **10**，`rci_version()` 返回它。共 **51 个函数**，全部 `extern "C"`，
+ABI 版本 **11**，`rci_version()` 返回它。共 **52 个函数**，全部 `extern "C"`，
 逐函数的完整参考（原型、所有权、`options_json` 键、回调 typedef、返回 JSON 键）
 见 [native-api.md](native-api.md)；下表是快速摘要，
 签名以 `rci.h` 为准。v1 的全部签名和 JSON 字段在 v2 里保持不变。
@@ -209,7 +209,7 @@ ABI 版本 **10**，`rci_version()` 返回它。共 **51 个函数**，全部 `e
 | `proxies` | 对象 | 无 | 按 scheme/主机选代理（curl_cffi 的 `proxies=`）：`{"http":…,"https":…,"all":…,"https://host":…}`，先取 URL scheme 的条目、再退回 `all`，主机专属条目最高优先；不能与 `proxy` 同用 |
 | `proxy_auth` | `["user","pass"]` | 无 | 所选代理的 Basic 认证（curl_cffi 的 `proxy_auth=`）；代理 URL 里的 userinfo 同样可用 |
 | `follow_redirects` | 布尔 | `true` | 是否跟随重定向；`false` 原样返回第一个 3xx（与 curl_cffi 的 `allow_redirects=True` 一致）。这是 ABI 4 的行为变化：按 ABI 3 写的封装若要旧的"返回 3xx"，必须显式设 `false` |
-| `follow_safe` | 布尔 | `false` | 跟随重定向时，`true` 拒绝解析到环回/私网/链路本地的目标 |
+| `follow_safe` | 布尔 | `false` | 跟随重定向时，`true` 拒绝解析到环回/私网/链路本地的目标；解析用的是句柄自己的 `dns=`/`doh_url=` 解析器，而非系统解析器 |
 | `max_redirects` | 整数 | `30` | 跟随链的跳数上限 |
 | `default_encoding` | 字符串 | `utf-8` | 响应没有 Content-Type charset 时 `text`/`encoding` 用的编码 |
 | `cache` | 布尔 / 整数 / 对象 | 关 | 响应缓存：`true` 为 1 秒 TTL，整数为秒数（`0` 永不过期），对象可设 `expires_seconds`/`methods`/`ignored`/`max_entries` |
@@ -457,8 +457,8 @@ print(reply["status"], reply["version"])
 ## 4. Java / Kotlin
 
 归档里的 `java/` 是一份**可直接 `mvn package` 的 JNA 封装**：`RciLibrary`
-`RciLibrary` 接口声明 51 个函数，`RustCurlImpersonate` 门面类包出
-`Profile` / `Settings` / `Client` / `Response`，并带 21 个 JUnit 测试（对本地
+`RciLibrary` 接口声明 52 个函数，`RustCurlImpersonate` 门面类包出
+`Profile` / `Settings` / `Client` / `Response`，并带 23 个 JUnit 测试（对本地
 测试服务器跑 HTTP/1.x 与 HTTP/2 请求，另有一条真实 HTTP/3 用例）。
 
 ### 4.1 Maven 依赖
@@ -530,15 +530,16 @@ MethodHandle rciGet = linker.downcallHandle(
 - `.so` 放 `src/main/jniLibs/<abi>/librust_curl_impersonate_ffi.so`，
   JNA 在 Android 上同样可用（`Native.load` 会自动从 `jniLibs` 找）。
   Android 共享库运行时需要 NDK 的 `libc++_shared.so`。
-- 更常见的是走 NDK C++ + JNI：include `rci.h`，在 `.cpp` 里调 51 个函数，
+- 更常见的是走 NDK C++ + JNI：include `rci.h`，在 `.cpp` 里调 52 个函数，
   Kotlin 侧只面对你写的 `external fun`。静态库则不必带 `libc++_shared.so`。
 
 ---
 
 ## 5. 其它语言
 
-C、C++、Node、Go、PHP 这几节已实测；Swift、C#、Android 本机没有工具链，
-命令按公开工具链的标准写法给出，接进来之前先按 §8 跑一次自检。
+C、C++、Node、Go、PHP、Ruby、C#（.NET 8）、Java 这几节已实测；Swift、Android
+与 Dart 本机没有工具链（Dart 的测试只做过静态核对），命令按公开工具链的标准
+写法给出，接进来之前先按 §8 跑一次自检。
 
 实测方式：`main.c` 用 `gcc` 动态链接、`g++ -x c` 与 `cc … -lstdc++` 两种静态
 链接都跑通（均输出 `abi 2` 与 200）；`main.cpp` 用 `g++` 跑通；Go 经 cgo、
@@ -786,7 +787,7 @@ native 侧同时补了两项（文档同步在 ``rci.h`` 与 ``docs/native-api.m
   与显式 ``http3`` 对象同用报错；非 https URL 报错。实测 ``quic.nginx.org``
   用 ``http_version="v3"`` 返回 ``200 HTTP/3.0``。
 
-验证：`python3 -m pytest bindings/ffi/python/tests_cffi -q`（18 项，其中
+验证：`python3 -m pytest bindings/ffi/python/tests_cffi -q`（24 项，其中
 `test_dual_run` 会在装了真实 curl_cffi 的机器上把同一段用户代码在两套实现上
 各跑一遍逐字段比对）。
 
@@ -796,7 +797,7 @@ native 侧同时补了两项（文档同步在 ``rci.h`` 与 ``docs/native-api.m
 
 ```toml
 [dependencies]
-any-requests-rust-curl-impersonate = { git = "https://github.com/any-requests/any-requests-rust-curl-impersonate" }
+rust-curl-impersonate = { git = "https://github.com/any-requests/any-requests-rust-curl-impersonate" }
 ```
 
 ---
@@ -829,7 +830,7 @@ any-requests-rust-curl-impersonate = { git = "https://github.com/any-requests/an
 ALPS、ECH、padding、签名算法都不依赖 HTTP。所以同一个预置的 ClientHello 可以架在
 FTP 控制通道、SMTP/IMAP/POP3 STARTTLS，或你自己的协议上。
 
-ABI 6 用五个函数把这条路径暴露出来（Rust 侧是 `rust_curl_impersonate::raw_tls::TlsProfile`）：
+ABI 6 用六个 `rci_tls_*` 函数（connect / connect_with_ca / read / write / shutdown / free）把这条路径暴露出来（Rust 侧是 `rust_curl_impersonate::raw_tls::TlsProfile`）：
 
 ```c
 /* 连 TCP，再用手指定预置的握手。alpn_json 传 NULL 用预置自己的 ALPN，
@@ -947,9 +948,10 @@ akamai: 1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p
   `rci_request_with_options`、`rci_client_options`、`rci_client_cookies`）；ABI 5
   新增了 4 个（`rci_request_upload` 流式上传，`rci_request_start` / `rci_request_poll` /
   `rci_request_job_free` 后台任务），后来又补了 8 个（H3 流式、WebSocket 回调与
-  ping/pong、cookie 写入口）；ABI 6 新增 5 个 raw TLS 函数（`rci_tls_connect` /
-  `rci_tls_read` / `rci_tls_write` / `rci_tls_shutdown` / `rci_tls_free`），让 FTP、
-  SMTP STARTTLS 等**非 HTTP 协议**也能带同一个预置的 ClientHello。ABI 4 还
+  ping/pong、cookie 写入口）；ABI 6 新增 6 个 raw TLS 函数（`rci_tls_connect` /
+  `rci_tls_connect_with_ca` / `rci_tls_read` / `rci_tls_write` / `rci_tls_shutdown` /
+  `rci_tls_free`）加上 FTP 与协议运行器，让 FTP、SMTP STARTTLS 等**非 HTTP 协议**
+  也能带同一个预置的 ClientHello。ABI 4 还
   带一个**可观察的语义变化**：重定向默认改为跟随（与 curl_cffi 一致）；依赖 ABI 3
   「返回首个 3xx」行为的封装必须显式传 `follow_redirects: false`。
 - **ABI 是只增不改的。** 一个函数一旦随某个 `v*` 发布，它的签名和它返回的 JSON
@@ -971,7 +973,7 @@ akamai: 1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p
      （用相对路径 include 而非 build script：build script 会让 llvm-cov 把本包
      自身的测试归到 cdylib 那份代码上，报出一大片假未覆盖，搞挂覆盖率门禁。）
   2. **测试期兜底。** `bindings/ffi/tests/shapes.rs`：一个测试核对生成的守卫
-     正好钉住全部 51 个导出（防止守卫被裁或锁文件被抽空），另外几个测试调用真实
+     正好钉住全部 52 个导出（防止守卫被裁或锁文件被抽空），另外几个测试调用真实
      实现产出 JSON 样本，与 `abi-shapes.json` 冻结的键比对（返回体改名/删键会
      失败）。这些都在 `cargo test --workspace` 里跑。
   3. **CI 门禁。** `tools/check_abi.py` 每次提交核对多处一致：锁文件、头文件、
@@ -987,14 +989,14 @@ akamai: 1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p
      **不要**为了加函数而把顶部 `ABI version` 往上抬——只有不兼容的 ABI 才抬版本。
   2. Rust 侧写 `#[no_mangle] pub extern "C" fn`，文档注释加 `ABI n, added 日期.`。
   3. 若返回结构化 JSON，在 `abi-shapes.json` 加对应条目。
-  4. `python3 tools/check_abi.py --add` 冻结它（会重写 `abi-lock.json` 并重生成
+  4. `python3 -I tools/check_abi.py --add` 冻结它（会重写 `abi-lock.json` 并重生成
      `abi_guard_generated.rs`），再 `--render-timeline` 重生成总表。三个文件一起提交。
-  5. `python3 tools/gen_signatures.py --check` 看缺了哪条 Java 声明，按 `--java`
+  5. `python3 -I tools/gen_signatures.py --check` 看缺了哪条 Java 声明，按 `--java`
      补上。Python 封装不用动——它读头文件。
   6. 提交。CI 会再核对六处一致。
 
 当前的完整时间线见 [`abi-timeline.md`](abi-timeline.md)（ABI 1 的 7 个函数、
-ABI 2 的 10 个函数、ABI 3 的 5 个函数、ABI 4 的 5 个函数、ABI 5 的 12 个函数、ABI 6 的 6 个 raw TLS 函数 + FTP、`rci_protocol_run`，ABI 7 的 1 个流式带选项请求（`rci_request_stream_with_options`）、ABI 8 的 `rci_cookie_header`、ABI 9 的 `rci_form_boundary`、ABI 10 的 `rci_request_wait`，共 51 个）。
+ABI 2 的 10 个函数、ABI 3 的 5 个函数、ABI 4 的 5 个函数、ABI 5 的 12 个函数、ABI 6 的 6 个 raw TLS 函数 + FTP、`rci_protocol_run`，ABI 7 的 1 个流式带选项请求（`rci_request_stream_with_options`）、ABI 8 的 `rci_cookie_header`、ABI 9 的 `rci_form_boundary`、ABI 10 的 `rci_request_wait`、ABI 11 的 `rci_option_keys`，共 52 个）。
 
 ---
 
@@ -1014,7 +1016,7 @@ claude plugin install rust-curl-impersonate-native@any-requests-rust-curl-impers
 | 脚本 | 作用 |
 |---|---|
 | `fetch_library.py` | 按本机（含 musl/glibc 区分）或 `--target` 选 18 个目标之一，从 GitHub 下载（断点续传）、对 `SHA256SUMS` 校验、解包到 `rci/` |
-| `verify_abi.py` | 18 项离线检查（ABI >= 3 且声明的导出一个不少——ABI 5 要求 35 个，ABI 4 按 27 个、v0.4.0 的 ABI 3 按 22 个放行、48 预置、`NULL` 句柄/字符串、错误路径）；加 `--echo` 再断言 JA4 与 Akamai h2 与抓包一致 |
+| `verify_abi.py` | 19 项离线检查（ABI >= 3 且声明的导出一个不少——按库自己报告的版本检查到那一代：最新 ABI 11 要求 52 个，`v0.4.0` 的 ABI 3 按 22 个放行；48 预置、`NULL` 句柄/字符串、错误路径）；加 `--echo` 再断言 JA4 与 Akamai h2 与抓包一致 |
 | `gen_declarations.py` | 从 `rci.h` 生成 Java 接口、可编译的 cgo 声明块、ctypes `argtypes/restype`，不靠手抄 |
 | `local_echo_server.py` | 离线回显服务，验证请求路径、头合并、重定向策略、二进制 body 解码 |
 
@@ -1022,10 +1024,11 @@ claude plugin install rust-curl-impersonate-native@any-requests-rust-curl-impers
 它们与本章源码同源。skill 的 `references/api.md` 就是 §2 的机器可读化版本，
 `references/troubleshooting.md` 把常见故障映射到原因。
 
-这个 skill 在 2026-12-03 面向 ABI 4 重写（skill 自带的绑定已更新到 ABI 5）：35 个导出、`rci_client_options`/
-`rci_client_cookies`/terminate 的检查都进了 `verify_abi.py`，同时对 `v0.4.0`
-的 ABI 3 库按 22 个导出放行。本机构建的 ABI 5 库上 18 项离线检查全过，自带
-Python 封装 41 项、Java 封装 22 项测试全绿；`v0.3.0` 发布归档在 2026-11-27
+这个 skill 在 2026-12-11 更新到 **ABI 11**：`verify_abi.py` 现在按版本检查
+每一代新增的导出（ABI 3 的 22 个、直到 ABI 11 的 `rci_option_keys`），旧库按
+自己的版本只检查到那一代，所以 `v0.4.0` 的 ABI 3 库仍然可用。`rci_client_options`/
+`rci_client_cookies`/terminate 的检查都在里面。本机构建的 ABI 11 库上 19 项离线
+检查全过；`v0.3.0` 发布归档在 2026-11-27
 实测过下载续传、`SHA256SUMS` 校验与 `--echo`（JA4
 `t13d1516h2_8daaf6152771_d8a2da3f94cd`），并从 GitHub 远程 `plugin
 marketplace add` + `plugin install` 走通。

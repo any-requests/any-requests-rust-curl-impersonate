@@ -67,7 +67,10 @@ cargo doc`（intra-doc 链接断掉会让发布站点出现死链）。
 
 ## 门禁清单
 
-`cargo test --workspace` 之外的每一条都在 CI 的 `test` job 里：
+`cargo test --workspace` 之外的每一条都在 CI 里：格式、结构、ABI、lint、
+文档、扩展与来源在 `test` job；覆盖率在 `coverage` job；跨平台编译在
+`windows` job（同一套 check/clippy 跑在 Windows 目标上）；几套语言绑定在
+`ffi`、`sdk-bindings` 两个 job。
 
 | 门禁 | 命令 | 防的是什么 |
 |---|---|---|
@@ -78,6 +81,9 @@ cargo doc`（intra-doc 链接断掉会让发布站点出现死链）。
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` | 见 `.cargo/config.toml`：`missing_debug_implementations`、`unused_qualifications` 等 |
 | 文档 | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace` | 发布站点是文档生成的，断链即死链 |
 | 覆盖率 | `bash scripts/coverage.sh` | 每条可达行都被执行，见 [testing.md](testing.md) |
+| 跨平台编译（Windows 目标） | `cargo check/clippy --workspace --all-targets --target x86_64-pc-windows-gnu` | 只在 Unix 成立的 `#[cfg]` 与平台专属调用：`v0.5.0` 的 Windows 作业曾因 `interface` 在没有 cfg 保护时全挂 |
+| 最低 Rust 版本 | `cargo check --workspace --all-targets` 在 1.88 工具链上 | `Cargo.toml` 的 `rust-version` 此前写 `1.85` 却从不真的在 1.85 上编译；实测传递依赖（`time`/`icu`/`idna_adapter`）要 1.88+，已改为 1.88 并在 CI 编译 |
+| agent 入口与站点副本 | `python3 -I scripts/check_agent_entry.py` | 镜像/归档/清单一致性，以及站点镜像的每份文档逐字节等于其源文件（旧的内联检查只验存在，不验内容） |
 
 格式配置有两个值和覆盖率有关，别随手改：`max_width = 140` 与
 `chain_width = 140`。llvm-cov 把 `.map_err(|_| ...)?` 的错误臂和成功路径记在

@@ -605,7 +605,7 @@ class RciLibrary {
     }
   }
 
-  static const int requiredAbiVersion = 10;
+  static const int requiredAbiVersion = 11;
 
   final String libraryPath;
   final DynamicLibrary dynamicLibrary;
@@ -627,6 +627,10 @@ class RciLibrary {
       dynamicLibrary.lookupFunction<_FreeHandleNative, _FreeHandleDart>('rci_client_free');
   late final _IdDart _profile =
       dynamicLibrary.lookupFunction<_IdNative, _IdDart>('rci_client_profile');
+  // ignore: unused_field
+  late final Pointer<Utf8> Function() _optionKeys = dynamicLibrary
+      .lookupFunction<Pointer<Utf8> Function(), Pointer<Utf8> Function()>(
+          'rci_option_keys');
   late final _RequestDart _request =
       dynamicLibrary.lookupFunction<_RequestNative, _RequestDart>('rci_request');
   late final _RequestWithDart _requestWith = dynamicLibrary

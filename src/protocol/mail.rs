@@ -266,3 +266,310 @@ fn quote_imap(value: &str) -> String {
         value.to_string()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile() -> crate::Profile {
+        crate::Profile::find("chrome150").unwrap()
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn a_non_mail_scheme_is_an_error() {
+        assert!(MailClient::from_url(profile(), "http://x").err().is_some());
+        assert!(MailClient::from_url(profile(), "plain").is_err());
+    }
+
+    #[test]
+    fn a_url_carries_credentials_and_the_default_ports() {
+        // imap: 143 plain, 993 implicit. No credentials.
+        let client = MailClient::from_url(profile(), "imap://127.0.0.1").unwrap();
+        assert!(client.imap);
+        assert!(client.explicit);
+        assert_eq!(client.port, 143);
+        assert!(client.user.is_none());
+
+        let secure = MailClient::from_url(profile(), "imaps://127.0.0.1").unwrap();
+        assert!(!secure.explicit);
+        assert_eq!(secure.port, 993);
+
+        // pop3: 110 plain, 995 implicit.
+        let pop = MailClient::from_url(profile(), "pop3://127.0.0.1").unwrap();
+        assert!(!pop.imap);
+        assert_eq!(pop.port, 110);
+        let pop_secure = MailClient::from_url(profile(), "pop3s://127.0.0.1").unwrap();
+        assert_eq!(pop_secure.port, 995);
+
+        let client = MailClient::from_url(profile(), "imap://u:p@127.0.0.1:1430").unwrap();
+        assert_eq!(client.user.as_deref(), Some("u"));
+        assert_eq!(client.password.as_deref(), Some("p"));
+        assert_eq!(client.port, 1430);
+    }
+
+    #[test]
+    fn a_quote_imap_escapes_spaces_and_quotes() {
+        assert_eq!(quote_imap("plain"), "plain");
+        assert_eq!(quote_imap("two words"), "\"two words\"");
+        assert_eq!(quote_imap("a\"b"), "\"a\\\"b\"");
+        assert_eq!(quote_imap("a\\b"), "\"a\\\\b\"");
+    }
+
+    #[test]
+    fn a_status_imap_reads_ok_no_and_bad() {
+        assert_eq!(status_imap("a002 OK done").unwrap().code, 200);
+        assert_eq!(status_imap("a002 NO missing").unwrap().code, 400);
+        assert_eq!(status_imap("a002 BAD syntax").unwrap().code, 500);
+        assert!(status_imap("a002 WHAT").is_err());
+    }
+
+    #[test]
+    fn a_sni_and_store_are_recorded() {
+        let store =
+            crate::quic::testserver::test_cert_store(&crate::quic::testserver::pem_of(&crate::quic::testserver::certificate_pair().0));
+        let client = MailClient::from_url(profile(), "imaps://127.0.0.1")
+            .unwrap()
+            .sni("mail.internal")
+            .timeout(Duration::from_millis(50))
+            .with_cert_store(store)
+            .unwrap();
+        assert_eq!(client.tls_name(), "mail.internal");
+        assert_eq!(client.timeout.as_millis(), 50);
+    }
+
+    #[test]
+    fn a_pop3_greeting_that_is_not_ok_is_an_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::Write;
+            let _ = socket.write_all(b"-ERR go away\r\n");
+        });
+        let client = MailClient::from_url(profile(), &format!("pop3://127.0.0.1:{port}")).unwrap().plain().timeout(Duration::from_secs(5));
+        let error = block_on(client.run("NOOP")).unwrap_err().to_string();
+        assert!(error.contains("POP3 greeting"), "{error}");
+    }
+
+    #[test]
+    fn an_imap_greeting_that_is_not_ok_is_an_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::Write;
+            let _ = socket.write_all(b"* BYE imap\r\n");
+        });
+        let client = MailClient::from_url(profile(), &format!("imap://127.0.0.1:{port}")).unwrap().plain().timeout(Duration::from_secs(5));
+        let error = block_on(client.run("CAPABILITY")).unwrap_err().to_string();
+        assert!(error.contains("IMAP greeting"), "{error}");
+    }
+
+    #[test]
+    fn a_plain_pop3_login_and_retr_runs_the_dotted_reply() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::{BufRead, BufReader, Write};
+            let _ = socket.write_all(b"+OK pop3\r\n");
+            let mut reader = BufReader::new(socket);
+            for (expected, reply) in [
+                ("USER u", "+OK user\r\n"),
+                ("PASS p", "+OK pass\r\n"),
+                ("RETR 1", "+OK body follows\r\nhello\r\n.\r\n"),
+                ("QUIT", "+OK bye\r\n"),
+            ] {
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                assert_eq!(line.trim(), expected);
+                let _ = reader.get_mut().write_all(reply.as_bytes());
+            }
+        });
+        let client =
+            MailClient::from_url(profile(), &format!("pop3://u:p@127.0.0.1:{port}")).unwrap().plain().timeout(Duration::from_secs(5));
+        let reply = block_on(client.run("RETR 1")).expect("pop3 retr");
+        assert_eq!(reply.status.code, 200);
+        assert!(reply.lines.iter().any(|line| line == "hello"), "{:?}", reply.lines);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_pop3_login_refusal_is_an_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::{BufRead, BufReader, Write};
+            let _ = socket.write_all(b"+OK pop3\r\n");
+            let mut reader = BufReader::new(socket.try_clone().expect("clone"));
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let _ = socket.write_all(b"-ERR user refused\r\n");
+        });
+        let client =
+            MailClient::from_url(profile(), &format!("pop3://u:p@127.0.0.1:{port}")).unwrap().plain().timeout(Duration::from_secs(5));
+        let error = block_on(client.run("NOOP")).unwrap_err().to_string();
+        assert!(error.contains("POP3 USER"), "{error}");
+    }
+
+    #[test]
+    fn an_imap_login_refusal_is_an_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::{BufRead, BufReader, Write};
+            let _ = socket.write_all(b"* OK imap ready\r\n");
+            let mut reader = BufReader::new(socket.try_clone().expect("clone"));
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let _ = socket.write_all(b"a001 NO bad credentials\r\n");
+        });
+        let client =
+            MailClient::from_url(profile(), &format!("imap://u:p@127.0.0.1:{port}")).unwrap().plain().timeout(Duration::from_secs(5));
+        let error = block_on(client.run("CAPABILITY")).unwrap_err().to_string();
+        assert!(error.contains("IMAP LOGIN"), "{error}");
+    }
+
+    #[test]
+    fn imap_over_implicit_tls_returns_a_tagged_reply() {
+        let (port, pem, handle) = crate::quic::testserver::serve_tls(|server| {
+            server.write_all(b"* OK imap ready\r\n");
+            let Some(line) = server.read_line() else { return };
+            assert!(line.starts_with("a001 LOGIN"), "{line}");
+            server.write_all(b"a001 OK logged in\r\n");
+            let Some(line) = server.read_line() else { return };
+            assert!(line.starts_with("a002 CAPABILITY"), "{line}");
+            server.write_all(b"* CAPABILITY IMAP4rev1\r\na002 OK done\r\n");
+            let Some(line) = server.read_line() else { return };
+            assert!(line.starts_with("a003 LOGOUT"), "{line}");
+        });
+        let mut client = MailClient::from_url(profile(), &format!("imaps://u:p@localhost:{port}"))
+            .unwrap()
+            .with_cert_store(crate::quic::testserver::test_cert_store(&pem))
+            .unwrap();
+        client.timeout = Duration::from_secs(5);
+        let reply = block_on(client.run("CAPABILITY")).expect("imap capability");
+        assert_eq!(reply.status.code, 200);
+        assert!(reply.lines.iter().any(|line| line.starts_with("*")), "{:?}", reply.lines);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn imap_starttls_upgrades_the_plain_conversation() {
+        let (port, pem, handle) = crate::quic::testserver::serve_starttls(
+            b"* OK imap ready\r\n",
+            |server| {
+                let Some(line) = server.read_line() else { return };
+                assert!(line.starts_with("a000 STARTTLS"), "{line}");
+            },
+            b"a000 OK begin tls\r\n",
+            |server| {
+                // The tagged OK that closes STARTTLS arrives after the handshake.
+                server.write_all(b"a000 OK begin tls\r\n");
+                let Some(line) = server.read_line() else { return };
+                assert!(line.starts_with("a002 NOOP"), "{line}");
+                server.write_all(b"a002 OK other\r\n");
+            },
+        );
+        let mut client = MailClient::from_url(profile(), &format!("imap://localhost:{port}"))
+            .unwrap()
+            .with_cert_store(crate::quic::testserver::test_cert_store(&pem))
+            .unwrap();
+        client.timeout = Duration::from_secs(5);
+        let reply = block_on(client.run("NOOP")).expect("imap starttls noop");
+        assert_eq!(reply.status.code, 200);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_pop3_starttls_refusal_is_an_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::{BufRead, BufReader, Write};
+            let _ = socket.write_all(b"+OK pop3\r\n");
+            let mut reader = BufReader::new(socket.try_clone().expect("clone"));
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            assert_eq!(line.trim(), "STLS");
+            let _ = socket.write_all(b"-ERR STLS not supported\r\n");
+        });
+        let client = MailClient::from_url(profile(), &format!("pop3://127.0.0.1:{port}")).unwrap().timeout(Duration::from_secs(5));
+        let error = block_on(client.run("NOOP")).unwrap_err().to_string();
+        assert!(error.contains("POP3 STLS"), "{error}");
+    }
+
+    #[test]
+    fn an_imap_starttls_refusal_is_an_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::{BufRead, BufReader, Write};
+            let _ = socket.write_all(b"* OK imap\r\n");
+            let mut reader = BufReader::new(socket.try_clone().expect("clone"));
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            assert!(line.starts_with("a000 STARTTLS"), "{line}");
+            let _ = socket.write_all(b"a000 NO cannot\r\n");
+        });
+        let client = MailClient::from_url(profile(), &format!("imap://127.0.0.1:{port}")).unwrap().timeout(Duration::from_secs(5));
+        let error = block_on(client.run("NOOP")).unwrap_err().to_string();
+        assert!(error.contains("IMAP STARTTLS"), "{error}");
+    }
+
+    #[test]
+    fn a_pop3_login_pass_refusal_is_an_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::{BufRead, BufReader, Write};
+            let _ = socket.write_all(b"+OK pop3\r\n");
+            let mut reader = BufReader::new(socket);
+            for (expected, reply) in [("USER u", "+OK user\r\n"), ("PASS p", "-ERR bad password\r\n")] {
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                assert_eq!(line.trim(), expected);
+                let _ = reader.get_mut().write_all(reply.as_bytes());
+            }
+        });
+        let client =
+            MailClient::from_url(profile(), &format!("pop3://u:p@127.0.0.1:{port}")).unwrap().plain().timeout(Duration::from_secs(5));
+        let error = block_on(client.run("NOOP")).unwrap_err().to_string();
+        assert!(error.contains("POP3 PASS"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn a_silent_server_times_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((socket, _)) = listener.accept() else { return };
+            std::thread::sleep(Duration::from_secs(3));
+            drop(socket);
+        });
+        let client = MailClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("pop3://127.0.0.1:{port}"))
+            .unwrap()
+            .plain()
+            .timeout(Duration::from_millis(100));
+        let error = block_on(client.run("NOOP")).unwrap_err().to_string();
+        assert!(error.contains("exceeded"), "{error}");
+    }
+}

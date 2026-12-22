@@ -1335,3 +1335,119 @@ mod http3_no_order_tests {
         assert!(prepared.http3_header_order().is_none());
     }
 }
+
+#[cfg(test)]
+mod override_list_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    fn emulation() -> Emulation {
+        Prepared::prepare(Profile::find("chrome150").unwrap(), &Overrides::default()).unwrap().emulation().clone()
+    }
+
+    fn overrides_with_lists() -> Overrides {
+        let mut overrides = Overrides::default();
+        overrides.cipher_list = Some("TLS_AES_128_GCM_SHA256".to_string());
+        overrides.curves = Some("X25519".to_string());
+        overrides.extension_order = Some("0-5-10".to_string());
+        overrides
+    }
+
+    #[test]
+    fn apply_tls_lists_writes_the_ciphers_curves_and_reordered_extensions() {
+        let mut emulation = emulation();
+        apply_tls_lists(&mut emulation, Some("TLS_AES_128_GCM_SHA256"), Some("X25519"), Some("0-5-10"));
+        let tls = emulation.tls_options.as_mut().unwrap();
+        assert_eq!(tls.cipher_list.as_deref(), Some("TLS_AES_128_GCM_SHA256"));
+        assert_eq!(tls.curves_list.as_deref(), Some("X25519"));
+        // A preset that already carries a permutation gets it reordered over
+        // the ids it holds, keeping only the ones the base can send.
+        let existing: Vec<wreq::tls::ExtensionType> = (0u16..11).map(wreq::tls::ExtensionType::from).collect();
+        tls.extension_permutation = Some(std::borrow::Cow::Owned(existing));
+        apply_tls_lists(&mut emulation, None, None, Some("0-5-10"));
+        let tls = emulation.tls_options.as_ref().unwrap();
+        let permutation = tls.extension_permutation.as_ref().unwrap();
+        assert_eq!(permutation.iter().count(), 3, "the three requested ids survive, in their new order");
+    }
+
+    #[test]
+    fn apply_tls_lists_leaves_an_unmatched_extension_order_alone() {
+        let mut emulation = emulation();
+        // An id list with no overlap keeps the base permutation.
+        let tls = emulation.tls_options.as_mut().unwrap();
+        let existing: Vec<wreq::tls::ExtensionType> = vec![wreq::tls::ExtensionType::from(5u16)];
+        tls.extension_permutation = Some(std::borrow::Cow::Owned(existing));
+        apply_tls_lists(&mut emulation, None, None, Some("65535"));
+        assert_eq!(
+            emulation.tls_options.as_ref().unwrap().extension_permutation.as_ref().unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn apply_overrides_applies_the_tls_lists_and_the_http2_weight() {
+        let mut emulation = emulation();
+        let mut overrides = overrides_with_lists();
+        overrides.stream_weight = Some(128);
+        apply_overrides(&mut emulation, &overrides).unwrap();
+        let tls = emulation.tls_options.as_ref().unwrap();
+        assert_eq!(tls.cipher_list.as_deref(), Some("TLS_AES_128_GCM_SHA256"));
+        let http2 = emulation.http2_options.as_ref().expect("http2 options");
+        let mut encoded = Vec::new();
+        http2.headers_stream_dependency.expect("a stream dependency").encode(&mut encoded);
+        // The wire weight is the fifth byte (byte-encoded as weight-1).
+        assert_eq!(encoded[4], 127, "the transport stores weight-1");
+    }
+
+    #[test]
+    fn apply_tls_rejects_a_stream_weight_outside_one_to_256() {
+        let mut emulation = emulation();
+        let mut overrides = overrides_with_lists();
+        overrides.stream_weight = Some(0);
+        let error = apply_overrides(&mut emulation, &overrides).unwrap_err();
+        assert!(error.contains("stream weight must be 1..=256"), "{error}");
+    }
+
+    #[test]
+    fn apply_stream_weight_with_no_dependency_uses_stream_zero() {
+        // The `None` arm: an emulation whose http2 options carry no stream
+        // dependency yet gets one rooted at stream zero.
+        let mut emulation = crate::Emulation::builder().http2_options(wreq::http2::Http2Options::default()).build(wreq::Group::new("lab"));
+        let http2 = emulation.http2_options.as_mut().unwrap();
+        http2.headers_stream_dependency = None;
+        apply_stream_weight(http2, 10).unwrap();
+        let dependency = http2.headers_stream_dependency.expect("a dependency is set");
+        assert_eq!(dependency.dependency_id(), wreq::http2::StreamId::zero());
+    }
+
+    #[test]
+    fn apply_stream_weight_keeps_the_existing_dependency_and_its_exclusivity() {
+        let mut emulation = emulation();
+        let http2 = emulation.http2_options.as_mut().unwrap();
+        // A dependency already set with the exclusive bit.
+        http2.headers_stream_dependency = Some(wreq::http2::StreamDependency::new(wreq::http2::StreamId::zero(), 10, true));
+        apply_stream_weight(http2, 1).unwrap();
+        let mut encoded = Vec::new();
+        http2.headers_stream_dependency.unwrap().encode(&mut encoded);
+        assert_eq!(encoded[4], 0, "weight 1 maps to 0");
+        // 256 maps to 255.
+        apply_stream_weight(http2, 256).unwrap();
+        let mut encoded = Vec::new();
+        http2.headers_stream_dependency.unwrap().encode(&mut encoded);
+        assert_eq!(encoded[4], 255);
+    }
+
+    #[test]
+    fn apply_tls_sets_the_minimum_version_and_the_lists() {
+        let mut emulation = emulation();
+        let mut overrides = Overrides::default();
+        overrides.cipher_list = Some("TLS_AES_128_GCM_SHA256".to_string());
+        overrides.curves = Some("X25519".to_string());
+        overrides.min_tls_version = Some("tlsv1_2".to_string());
+        apply_overrides(&mut emulation, &overrides).unwrap();
+        let tls = emulation.tls_options.as_ref().unwrap();
+        assert_eq!(tls.cipher_list.as_deref(), Some("TLS_AES_128_GCM_SHA256"));
+        assert_eq!(tls.curves_list.as_deref(), Some("X25519"));
+        assert!(tls.min_tls_version.is_some());
+    }
+}

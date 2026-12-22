@@ -16,7 +16,7 @@
 | 缺失 | — | 无（参考项目的 47 个全部存在） |
 | 额外 | — | `okhttp4_android` |
 | HTTP/3 专用指纹 | 10 个：chrome145/146/150/151/151_macos/152/152_macos、firefox147、safari270/270_ios | 同名 10 个函数 `http3_profile_*`，完全对应 |
-| 指纹数据来源 | 浏览器实测签名库 | 48 个预置 + 162 条独立真实抓包（含 Chromium 157、Chrome 158/159/160、Firefox 159–162 等参考项目尚未收录的版本）；Chrome 160 另有 NetLog 实测的 HTTP/3 传输参数与 SETTINGS |
+| 指纹数据来源 | 浏览器实测签名库 | 48 个预置 + 243 条独立真实抓包（含 Chromium 157、Chrome 158/159/160、Firefox 159–162 等参考项目尚未收录的版本）；Chrome 160 另有 NetLog 实测的 HTTP/3 传输参数与 SETTINGS |
 
 ## 2. 指纹字段
 
@@ -74,7 +74,7 @@ inner ClientHello 加密发送；服务端接受与否可以用 BoringSSL 的 `e
 |---|---|
 | HTTP/1.1 | ✅ |
 | HTTP/2 | ✅ |
-| HTTP/3（含 0-RTT 参数、QUIC 指纹） | ✅ |
+| HTTP/3（QUIC 指纹：传输参数、CID 长度、初始包号） | ✅ 指纹；❌ 0-RTT：QUIC 的早期密钥/会话恢复未实现，每次连接都是完整握手。`timeout_ms`/`max_filesize`/`insecure`/`ca_pem`/`interface` 与响应 `trailers` 都作用于 QUIC 路径；QPACK **动态表解码**已支持（预置通告的 `1:` 容量对应的 INSERT 会喂进每连接的 `QpackState`），编码仍只用静态表 |
 | WebSocket（permessage-deflate） | ✅ |
 | gzip / deflate / brotli / zstd | ✅ |
 | cookie 存储、逐条 `Cookie` 头拆分 | ✅ |
@@ -87,7 +87,7 @@ inner ClientHello 加密发送；服务端接受与否可以用 BoringSSL 的 `e
 | multipart（WebKit/Firefox 边界） | ✅ |
 | JSON、流式响应 | ✅（wreq 特性） |
 | 自定义 DNS（`dns=`、`doh_url=`）/ 直连查询 | ✅（自定义服务器与 DoH 走内置解析器；`lookup_origin`、`direct_queries` 查看查询） |
-| FTP/SMTP/TELNET 等非 HTTP 协议 | ⚠️ 协议*实现*不内置（`rci_request` 对非 `http(s)` scheme 返回 `unsupported scheme`，不静默降级）；但 **ABI 6 的 `rci_tls_*` 让指纹架在这些协议上**：调用方在裸 socket 上跑该预置的 ClientHello，再自己实现 FTP/SMTP 的命令与解析 |
+| 非 HTTP 协议 | curl 的全部协议未内置，但爬虫需要的这些实现了：**FTP/FTPS**（`rci_ftp_get`，含显式 FTPS）与 **SMTP/IMAP/POP3/LDAP/MQTT/RTSP**（`rci_protocol_run`，STARTTLS 或隐式 TLS）都跑预置的 ClientHello；其余协议（TELNET/DICT 等）用 **ABI 6 的 `rci_tls_*`** 在裸 socket 上跑指纹后自行实现。`rci_request` 对非 `http(s)` scheme 仍返回 `unsupported scheme`，不静默降级 |
 | curl 配置文件、`--impersonate` 命令行 | ❌ 未提供 CLI |
 
 ## 4. 交付形态
@@ -96,9 +96,9 @@ inner ClientHello 加密发送；服务端接受与否可以用 BoringSSL 的 `e
 |---|---|---|
 | 库 | libcurl-impersonate（C ABI） | Rust crate（rlib） |
 | 命令行 | `curl-impersonate` + 各浏览器 wrapper 脚本 | 无 bin target；`examples/` 有 8 个演示程序 |
-| C ABI 共享库 | ✅ | ✅ `bindings/ffi`（cdylib + `rci.h`，ABI 10：51 个导出函数，覆盖 profile 查询、带选项建客户端、请求头、二进制响应、HTTP/3、活动记录、运行时指纹注册、上传、后台任务、WebSocket、FTP 与 SMTP/IMAP/POP3/LDAP/MQTT/RTSP 等非 HTTP 协议；CI 校验头文件与导出表一致） |
-| 预编译二进制 / CI | ✅ 多平台 release | ✅ `.github/workflows/release.yml`，`v*` tag 产出 9 个平台的 cdylib（桌面/服务器目标另附 `echo`）与 `SHA256SUMS` |
-| 官方 Python/Node 绑定 | curl_cffi、impers | ✅ `bindings/ffi/python` 含 ctypes 绑定与 **curl_cffi 兼容层**（`from curl_cffi import requests` 一行切换，另一套 Node 绑定在 `bindings/ffi/node`）；ABI 10 是可直接封装的完整接口 |
+| C ABI 共享库 | ✅ | ✅ `bindings/ffi`（cdylib + `rci.h`，ABI 11：52 个导出函数，覆盖 profile 查询、带选项建客户端、请求头、二进制响应、HTTP/3、活动记录、运行时指纹注册、上传、后台任务、WebSocket、FTP 与 SMTP/IMAP/POP3/LDAP/MQTT/RTSP 等非 HTTP 协议；CI 校验头文件与导出表一致） |
+| 预编译二进制 / CI | ✅ 多平台 release | ✅ `.github/workflows/release.yml`，`v*` tag 产出 18 个平台的 cdylib 与静态库（桌面/服务器目标另附 `echo`）与 `SHA256SUMS` |
+| 官方 Python/Node 绑定 | curl_cffi、impers | ✅ `bindings/ffi/python` 含 ctypes 绑定与 **curl_cffi 兼容层**（`from curl_cffi import requests` 一行切换，另一套 Node 绑定在 `bindings/ffi/node`）；ABI 11 是可直接封装的完整接口 |
 
 ## 5. 编译与封装状态（实测）
 
@@ -106,16 +106,16 @@ inner ClientHello 加密发送；服务端接受与否可以用 BoringSSL 的 `e
 - `cargo build --release --examples`：通过，`echo` 等示例是可执行二进制（约 9.9 MB，
   BoringSSL 静态链接）。
 - `cargo build -p rust-curl-impersonate-ffi --release`：通过，产出
-  `librust_curl_impersonate_ffi.so`（约 9.9 MB），动态导出 39 个 `rci_*` 函数，
+  `librust_curl_impersonate_ffi.so`（约 9.9 MB），动态导出 52 个 `rci_*` 函数，
   与 `rci.h` 声明逐一对应（CI 与 release 都用 `nm -D`/`dumpbin` 校验）。
 - Python `ctypes` 调用 `rci_get("chrome150", "https://tls.peet.ws/api/all")`：
   HTTP 200、`h2`、UA `Chrome/150.0.0.0`、JA4 `t13d1516h2_8daaf6152771_d8a2da3f94cd`、
   Akamai h2 `1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p`。
-- `bindings/ffi/python/smoke.py` 对本地服务跑完 ABI v10 的全部函数：
+- `bindings/ffi/python/smoke.py` 对本地服务跑完 ABI v11 的全部函数：
   profile 查询、48 预置 + 库记录枚举、默认与带选项建客户端、GET/POST、
   请求头、非 UTF-8 body 的十六进制回传、`follow_redirects=false` 停在 302、
   错误路径、运行时注册记录（并验证覆盖同名的内置记录生效）。
-- Release 归档（9 个平台）内附 `python/demo.py` 与 `LIBRARY_PATH.md`，解压后设
+- Release 归档（18 个平台）内附 `python/demo.py` 与 `USING_THIS_ARCHIVE.md`（源文件是 `bindings/ffi/python/LIBRARY_PATH.md`），解压后设
   `RCI_LIB` 即可直接调用，无需克隆仓库。
 - HTTP/3：`rci_http3_get` 对 `quic.nginx.org` 用 chrome152/firefox147/safari270
   实测过 `status 200`、9 个响应头、2523 字节 body。该服务器按源 IP 限流并会间歇
@@ -128,9 +128,9 @@ inner ClientHello 加密发送；服务端接受与否可以用 BoringSSL 的 `e
 
 **可以开始。** 推荐路径：
 
-1. **Python / Node / Go / Java**：通过 `bindings/ffi` 的 C ABI（v4）。Python 用
+1. **Python / Node / Go / Java**：通过 `bindings/ffi` 的 C ABI（v11）。Python 用
    `ctypes` 或 `cffi`，Node 用 `ffi-napi`/`koffi`，Go 用 cgo，Java 用 JNA/Panama。
-   v4 已覆盖封装所需的全部面：profile 枚举与元数据（family/platform/fidelity/
+   v11 已覆盖封装所需的全部面：profile 枚举与元数据（family/platform/fidelity/
    deviation/has_http3）、带选项建客户端（超时/代理/默认头/重定向默认跟随/
    cookie 拆分/DNS/DoH/缓存/客户端证书）、逐请求选项（头/参数/JSON/form/
    multipart/auth/重定向/超时/proxy/`proxies`/`proxy_auth`/interface/dns/证书/

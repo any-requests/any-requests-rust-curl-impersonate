@@ -280,7 +280,9 @@ pub fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::base64;
+    use super::{base64, dot_stuff, SmtpClient};
+
+    use std::time::Duration;
 
     #[test]
     fn base64_matches_rfc4648_padding_rules() {
@@ -290,5 +292,235 @@ mod tests {
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"\0u\0p"), "AHUAcA==");
         assert_eq!(base64(b"\0u:p"), "AHU6cA==");
+    }
+
+    #[test]
+    fn dot_stuff_prefixes_leading_dots_and_keeps_a_crlf_join() {
+        assert_eq!(dot_stuff("plain\r\n.dot\r\n..two"), "plain\r\n..dot\r\n...two");
+        assert_eq!(dot_stuff(""), "");
+    }
+
+    #[test]
+    fn a_non_smtp_scheme_is_an_error() {
+        let result = SmtpClient::from_url(crate::Profile::find("chrome150").unwrap(), "http://x");
+        let error = result.err().expect("a non-SMTP URL is an error");
+        assert!(error.to_string().contains("not an SMTP URL"), "{error}");
+        assert!(SmtpClient::from_url(crate::Profile::find("chrome150").unwrap(), "smtpish").is_err());
+    }
+
+    #[test]
+    fn credentials_and_the_ehlo_name_are_parsed_from_the_url() {
+        // user with no password: `user@host`, and the password stays `None`.
+        let client = SmtpClient::from_url(crate::Profile::find("chrome150").unwrap(), "smtp://user@127.0.0.1:2525").unwrap();
+        assert_eq!(client.user.as_deref(), Some("user"));
+        assert!(client.password.is_none());
+        assert_eq!(client.host, "127.0.0.1");
+        assert_eq!(client.port, 2525);
+        // user:pass and an explicit ehlo name.
+        let client = SmtpClient::from_url(crate::Profile::find("chrome150").unwrap(), "smtp://u:p@127.0.0.1:2525")
+            .unwrap()
+            .ehlo_name("mx.example")
+            .timeout(Duration::from_millis(50))
+            .sni("mx.example");
+        assert_eq!(client.user.as_deref(), Some("u"));
+        assert_eq!(client.password.as_deref(), Some("p"));
+        assert_eq!(client.ehlo_name, "mx.example");
+        assert_eq!(client.sni.as_deref(), Some("mx.example"));
+        assert_eq!(client.timeout.as_millis(), 50);
+        // The default port for smtps is 465 and its TLS is implicit.
+        let secure = SmtpClient::from_url(crate::Profile::find("chrome150").unwrap(), "smtps://127.0.0.1").unwrap();
+        assert!(!secure.explicit);
+        assert_eq!(secure.port, 465);
+    }
+
+    #[test]
+    fn a_trust_store_can_be_installed_on_a_profile_handshake() {
+        let store =
+            crate::quic::testserver::test_cert_store(&crate::quic::testserver::pem_of(&crate::quic::testserver::certificate_pair().0));
+        let client = SmtpClient::from_url(crate::Profile::find("chrome150").unwrap(), "smtps://127.0.0.1")
+            .unwrap()
+            .with_cert_store(store)
+            .expect("store installed");
+        assert!(client.tls.is_some());
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn send_over_implicit_tls_reaches_a_real_server() {
+        let (port, pem, handle) = crate::quic::testserver::serve_tls(|server| {
+            server.write_all(b"220 ready\r\n");
+            loop {
+                let Some(line) = server.read_line() else { return };
+                let upper = line.to_ascii_uppercase();
+                if upper.starts_with("EHLO") {
+                    server.write_all(b"250 hello\r\n");
+                } else if upper.starts_with("AUTH PLAIN") {
+                    server.write_all(b"235 authenticated\r\n");
+                } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                    server.write_all(b"250 ok\r\n");
+                } else if upper.starts_with("DATA") {
+                    server.write_all(b"354 go\r\n");
+                } else if line == "." {
+                    server.write_all(b"250 accepted\r\n");
+                    return;
+                }
+            }
+        });
+        let client = SmtpClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("smtps://u:p@localhost:{port}"))
+            .unwrap()
+            .with_cert_store(crate::quic::testserver::test_cert_store(&pem))
+            .unwrap()
+            .message("me@example.com", &["you@example.com"], "hi", "body")
+            .timeout(Duration::from_secs(5));
+        let reply = block_on(client.send()).expect("smtp send over tls");
+        assert_eq!(reply.final_reply.code, 250);
+        assert!(reply.starttls.is_none(), "smtps is implicit, not STARTTLS");
+        assert_eq!(reply.auth.map(|status| status.code), Some(235));
+        assert_eq!(reply.greeting.code, 220);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn send_with_starttls_upgrades_the_plain_channel() {
+        let (port, pem, handle) = crate::quic::testserver::serve_starttls(
+            b"220 ready\r\n",
+            |server| {
+                // EHLO, then STARTTLS: the client reads the EHLO reply first.
+                for expected in ["EHLO localhost", "STARTTLS"] {
+                    let line = server.read_line().expect("command");
+                    assert_eq!(line, expected);
+                    let reply = if line.starts_with("EHLO") {
+                        "250 STARTTLS offered\r\n"
+                    } else {
+                        "220 go ahead\r\n"
+                    };
+                    server.write_all(reply.as_bytes());
+                }
+            },
+            b"",
+            |server| loop {
+                let Some(line) = server.read_line() else { return };
+                let upper = line.to_ascii_uppercase();
+                if upper.starts_with("EHLO") {
+                    server.write_all(b"250 hello\r\n");
+                } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                    server.write_all(b"250 ok\r\n");
+                } else if upper.starts_with("DATA") {
+                    server.write_all(b"354 go\r\n");
+                } else if line == "." {
+                    server.write_all(b"250 accepted\r\n");
+                    return;
+                }
+            },
+        );
+        let client = SmtpClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("smtp://localhost:{port}"))
+            .unwrap()
+            .with_cert_store(crate::quic::testserver::test_cert_store(&pem))
+            .unwrap()
+            .message("me@example.com", &["you@example.com"], "hi", "body")
+            .timeout(Duration::from_secs(5));
+        // The test server answers the plain EHLO with a STARTTLS offer, reads
+        // the STARTTLS, and completes the handshake before the second EHLO.
+        let reply = block_on(client.send()).expect("smtp send with starttls");
+        assert_eq!(reply.starttls.map(|status| status.code), Some(220));
+        assert_eq!(reply.final_reply.code, 250);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_server_that_offers_no_starttls_is_an_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::Write as _;
+            let _ = socket.write_all(b"220 ready\r\n");
+            let mut reader = std::io::BufReader::new(socket.try_clone().expect("clone"));
+            let mut line = String::new();
+            let _ = std::io::BufRead::read_line(&mut reader, &mut line);
+            // EHLO reply with no STARTTLS in its text.
+            let _ = socket.write_all(b"250 hello, no upgrade here\r\n");
+        });
+        let client = SmtpClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("smtp://127.0.0.1:{port}"))
+            .unwrap()
+            .message("a@b", &["c@d"], "s", "t")
+            .timeout(Duration::from_secs(5));
+        let error = block_on(client.send()).unwrap_err().to_string();
+        assert!(error.contains("did not offer STARTTLS"), "{error}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_greeting_that_is_not_2xx_is_an_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::Write as _;
+            let _ = socket.write_all(b"554 go away\r\n");
+        });
+        let client = SmtpClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("smtp://127.0.0.1:{port}"))
+            .unwrap()
+            .plain()
+            .message("a@b", &["c@d"], "s", "t")
+            .timeout(Duration::from_secs(5));
+        let error = block_on(client.send()).unwrap_err().to_string();
+        assert!(error.contains("greeting"), "{error}");
+    }
+
+    #[test]
+    fn a_command_that_is_refused_names_the_command() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::{Read, Write};
+            let _ = socket.write_all(b"220 ready\r\n");
+            let mut buf = [0u8; 256];
+            let _ = socket.read(&mut buf);
+            let _ = socket.write_all(b"250 hello\r\n");
+            let _ = socket.read(&mut buf);
+            let _ = socket.write_all(b"550 no such user\r\n");
+        });
+        let client = SmtpClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("smtp://127.0.0.1:{port}"))
+            .unwrap()
+            .plain()
+            .message("a@b", &["c@d"], "s", "t")
+            .timeout(Duration::from_secs(5));
+        let error = block_on(client.send()).unwrap_err().to_string();
+        assert!(error.contains("MAIL FROM"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    use std::time::Duration;
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn a_server_that_never_greets_times_out() {
+        // A server that accepts and stays silent hits the send timeout.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((socket, _)) = listener.accept() else { return };
+            std::thread::sleep(Duration::from_secs(3));
+            drop(socket);
+        });
+        let client = SmtpClient::from_url(crate::Profile::find("chrome150").unwrap(), &format!("smtp://127.0.0.1:{port}"))
+            .unwrap()
+            .plain()
+            .message("a@b", &["c@d"], "s", "t")
+            .timeout(Duration::from_millis(100));
+        let error = block_on(client.send()).unwrap_err().to_string();
+        assert!(error.contains("exceeded"), "{error}");
     }
 }

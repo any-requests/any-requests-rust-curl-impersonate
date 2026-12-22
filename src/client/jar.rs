@@ -122,3 +122,82 @@ impl Client {
         self.cookies.clear()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::client::Client;
+    use crate::profile::Profile;
+
+    fn client() -> Client {
+        Client::new(Profile::find("chrome150").unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_set_delete_and_clear_round_trip_the_jar() {
+        let client = client();
+        client.set_cookie(StoredCookie {
+            name: "a".into(),
+            value: "1".into(),
+            domain: "example.com".into(),
+            path: "/".into(),
+            secure: false,
+            http_only: false,
+            expires: 0,
+            host_only: false,
+        });
+        assert!(client.cookie_jar().iter().any(|cookie| cookie.name == "a"));
+        assert!(client.delete_cookie("a", "example.com", "/"));
+        assert!(!client.delete_cookie("missing", "example.com", "/"));
+        assert!(client.cookie_jar().iter().all(|cookie| cookie.name != "a"));
+        assert_eq!(client.clear_cookies(), 0);
+    }
+
+    #[test]
+    fn http3_cookie_headers_are_empty_for_no_cookie() {
+        let client = client();
+        assert!(client.http3_cookie_headers("https://example.com/", &[]).unwrap().is_empty());
+        let error = client.http3_cookie_headers("not a url", &[]).expect_err("bad url");
+        assert!(error.contains("invalid url"), "{error}");
+        // `split_cookies(false)` combines into one header; `true` splits one
+        // value per cookie over HTTP/3. Both arm shapes are exercised.
+        let combined = crate::Client::builder(Profile::find("chrome150").unwrap()).split_cookies(false).build().unwrap();
+        combined.seed_cookie("a", "1");
+        combined.seed_cookie("b", "2");
+        let values = combined.http3_cookie_headers("https://example.com/", &[]).unwrap();
+        assert_eq!(values.len(), 1, "the combined preset returns one header");
+        assert!(values[0].contains("a=1") && values[0].contains("b=2"), "{values:?}");
+
+        let split = crate::Client::builder(Profile::find("chrome150").unwrap()).split_cookies(true).build().unwrap();
+        split.seed_cookie("a", "1");
+        split.seed_cookie("b", "2");
+        let values = split.http3_cookie_headers("https://example.com/", &[]).unwrap();
+        assert_eq!(values.len(), 2, "a split preset returns one value per cookie");
+    }
+
+    #[test]
+    fn a_request_cookie_store_lays_the_requests_cookies_over_the_jar() {
+        let client = client();
+        client.seed_cookie("a", "1");
+        let store = client.request_cookie_store(vec![("b".to_string(), "2".to_string())]);
+        let uri: wreq::Uri = "https://example.com/".parse().unwrap();
+        let text = match store.cookies(&uri, wreq::Version::HTTP_11) {
+            wreq::cookie::Cookies::Compressed(value) => value.to_str().ok().map(str::to_string).unwrap_or_default(),
+            wreq::cookie::Cookies::Uncompressed(values) => {
+                values.iter().filter_map(|value| value.to_str().ok()).collect::<Vec<_>>().join("; ")
+            }
+            _ => String::new(),
+        };
+        assert!(text.contains("b=2"), "{text}");
+    }
+
+    #[test]
+    fn cookie_header_values_reject_a_bad_url_and_surface_the_jar() {
+        let client = client();
+        client.seed_cookie("a", "1");
+        let values = client.cookie_header_values("https://example.com/", &[], wreq::Version::HTTP_11).unwrap();
+        assert_eq!(values, vec!["a=1".to_string()]);
+        assert!(client.cookie_header_values("http://[::1", &[], wreq::Version::HTTP_11).is_err());
+    }
+}

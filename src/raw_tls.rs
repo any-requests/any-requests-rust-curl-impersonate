@@ -112,3 +112,31 @@ impl TlsProfile {
         self.handshake.options()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::profile::Profile;
+
+    #[test]
+    fn a_profile_yields_its_record_layer_options() {
+        let tls = TlsProfile::from_profile(Profile::find("chrome150").unwrap()).unwrap();
+        assert!(tls.options().cipher_list.is_some(), "the record names a cipher list");
+    }
+
+    #[test]
+    fn a_client_yields_its_record_layer_options() {
+        let client = crate::Client::new(Profile::find("chrome150").unwrap()).unwrap();
+        let tls = TlsProfile::from_client(&client).unwrap();
+        assert!(!tls.options().cipher_list.as_deref().unwrap_or_default().is_empty());
+    }
+
+    #[test]
+    fn a_store_can_be_installed_on_a_handshake() {
+        let store =
+            crate::quic::testserver::test_cert_store(&crate::quic::testserver::pem_of(&crate::quic::testserver::certificate_pair().0));
+        let tls = TlsProfile::from_profile(Profile::find("chrome150").unwrap()).unwrap().with_cert_store(store).unwrap();
+        assert!(tls.options().cipher_list.is_some());
+    }
+}

@@ -95,7 +95,9 @@
 //!   Netscape cookie line. [`Client::redirect_history`] records the status, a
 //!   tab, then the request URL that returned it. [`ClientBuilder::follow_safe`]
 //!   follows redirects and rejects a redirected connection whose address is
-//!   loopback, private, or link-local. The initial URL is not filtered.
+//!   loopback, private, or link-local; the check resolves the target through
+//!   the client's own resolver, so `dns=`/`doh_url=` cannot direct it onto a
+//!   private address unseen. The initial URL is not filtered.
 //! - **Proxy and DNS.** [`ClientBuilder::proxy_url`] accepts `http://`,
 //!   `https://` and `socks5://`. An HTTP/3 request through `socks5://` or
 //!   `socks5h://` uses UDP ASSOCIATE (command `0x03`). When origin DNS is
@@ -152,11 +154,12 @@ mod ws;
 /// Byte buffers handed to `Message::Binary` and returned by `Message::Binary`.
 pub use bytes::Bytes;
 pub use client::{Client, ClientBuilder};
+pub use dns::PolicyResolver;
 pub use form::FormBoundary;
 pub use policy::CookieProtocol;
 pub use prepare::{apply_overrides, apply_tls_lists, Overrides, Prepared};
 pub use profile::{Profile, ProfileSpec};
-pub use redirects::{redirect_target_blocked, ClientShares};
+pub use redirects::{redirect_target_blocked, redirect_target_blocked_for, ClientShares};
 /// How a custom method survives a followed redirect (curl's `CURLFOLLOW_*`).
 pub use wreq::redirect::FollowMethod;
 /// A client certificate for mTLS (`ClientBuilder::identity`).
@@ -177,14 +180,8 @@ pub use wreq::{Request, RequestBuilder, Response, SentRequest};
 // retry policy and the trust store.
 pub use wreq::retry::{Backoff as RetryBackoff, Policy as RetryPolicy};
 pub use wreq::tls::trust::{CertStore, CertStoreBuilder};
-/// FTP and FTPS with a profile's TLS fingerprint.
 pub mod ftp;
-/// SMTP, IMAP, POP3, LDAP, MQTT and RTSP with a profile's TLS fingerprint.
 pub mod protocol;
-/// Drive a profile's ClientHello on a stream the caller owns, then speak
-/// whatever protocol is on the other side (FTP over implicit TLS, SMTP
-/// STARTTLS, a custom one). The fingerprint is a TLS-level property, not an
-/// HTTP one: [`raw_tls`] is how a non-HTTP request carries the same hello.
 pub mod raw_tls;
 pub use ws::{WebSocketUpgrade, WsError, WsFrame};
 

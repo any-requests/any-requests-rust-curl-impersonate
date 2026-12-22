@@ -1569,7 +1569,7 @@ class StreamResponse:
             # The ABI's text rule applies here too: valid UTF-8 is text.
             "body_is_text": _is_utf8(body),
             "chunks": list(chunks),
-            # ABI 12: the response's parsed `Set-Cookie` rows, when the
+            # ABI 11: the response's parsed `Set-Cookie` rows, when the
             # streaming entry reported them; the binding does not re-split.
             "cookies": parsed_cookies,
         }

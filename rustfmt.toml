@@ -26,3 +26,11 @@ max_width = 140
 # genuinely long expression worth seeing across lines.
 chain_width = 140
 use_field_init_shorthand = true
+# rustfmt 1.9 (the stable toolchain CI uses as of 2026-05) wraps every
+# `let ... else { ... };` over two lines because the option defaults to 80, a
+# width this file never sets. `max_width`/`chain_width` are 140 so a short
+# error arm stays on the covered line the coverage gate measures; the let-else
+# arm is the same kind of expression, so it gets the same width. Without this
+# the formatting gate fails on code that was formatted by the previous
+# rustfmt (1.7), which did not have the option.
+single_line_let_else_max_width = 140

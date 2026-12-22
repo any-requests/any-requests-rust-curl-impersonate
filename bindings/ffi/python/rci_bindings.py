@@ -1,4 +1,4 @@
-"""ctypes binding for the rust-curl-impersonate C ABI (ABI version 6).
+"""ctypes binding for the rust-curl-impersonate C ABI (ABI version 11).
 
 Copy this file into your project next to the library archive, or install it
 from the archive's ``python/`` directory. It has no third-party dependencies.
@@ -34,7 +34,7 @@ from urllib.parse import urljoin
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence, Optional
 
-ABI_VERSION = 10
+ABI_VERSION = 11
 
 # File name of the shared library per platform.
 LIB_NAMES = {
@@ -191,6 +191,7 @@ _BUILTIN_SIGNATURES = {
     ),
     "rci_client_free": (None, [ctypes.c_void_p], False),
     "rci_client_profile": (ctypes.c_void_p, [ctypes.c_void_p], True),
+    "rci_option_keys": (ctypes.c_void_p, [], True),
     "rci_request": (
         ctypes.c_void_p,
         [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t],
@@ -481,6 +482,18 @@ class Library:
         if "error" in reply:
             raise RciError(reply["error"])
         return reply
+
+    def option_keys(self) -> dict[str, list[str]]:
+        """The option keys each entry point accepts (ABI 11).
+
+        ``"handle"`` is what ``rci_client_new_with_options`` reads;
+        ``"request"`` is what the options-carrying request entries read. A
+        one-shot module call routes a keyword to the handle when it is in
+        ``handle`` and not in ``request``. Both lists come from the ABI's own
+        structs, so a key added to the library reaches a module call without
+        this binding being updated.
+        """
+        return self._take(self.dll.rci_option_keys())
 
     def form_boundary(self, profile: str, style: Optional[str] = None) -> str:
         """The multipart boundary the profile's browser would use (ABI 9).
@@ -1569,7 +1582,7 @@ class StreamResponse:
             # The ABI's text rule applies here too: valid UTF-8 is text.
             "body_is_text": _is_utf8(body),
             "chunks": list(chunks),
-            # ABI 12: the response's parsed `Set-Cookie` rows, when the
+            # ABI 11: the response's parsed `Set-Cookie` rows, when the
             # streaming entry reported them; the binding does not re-split.
             "cookies": parsed_cookies,
         }

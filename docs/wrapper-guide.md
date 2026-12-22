@@ -30,10 +30,10 @@
 
 ## 2. C ABI 能给你什么，不能给你什么
 
-ABI 10 有 51 个函数（逐函数参考见 `docs/native-api.md`，摘要见 `docs/embedding.md` §2）。封装的**能力边界**就在这张
+ABI 11 有 52 个函数（逐函数参考见 `docs/native-api.md`，摘要见 `docs/embedding.md` §2）。封装的**能力边界**就在这张
 表上，先看清再决定要不要自己加函数：
 
-**有：** 51 个函数中包含 `rci_cookie_header`（curl_cffi 的 `Cookie` 线上顺序与 scope 过滤，绑定不必再自己拼），48 个预置 + 库里全部记录的枚举与元数据、流式上传（`rci_request_upload` 从回调拉 body）、后台任务（`rci_request_start`/`poll`/`wait`/`job_free`，`wait` 在库里用条件变量阻塞，绑定不必自己写轮询+睡眠+截止）、带选项建句柄（超时/代理/默认头/
+**有：** 52 个函数中包含 `rci_cookie_header`（curl_cffi 的 `Cookie` 线上顺序与 scope 过滤，绑定不必再自己拼），48 个预置 + 库里全部记录的枚举与元数据、流式上传（`rci_request_upload` 从回调拉 body）、后台任务（`rci_request_start`/`poll`/`wait`/`job_free`，`wait` 在库里用条件变量阻塞，绑定不必自己写轮询+睡眠+截止）、带选项建句柄（超时/代理/默认头/
 重定向策略/cookie 拆分/http1_only）、带逐请求头与任意方法的请求、二进制安全响应
 （非 UTF-8 走十六进制）、一次性 GET、HTTP/3 GET、最近响应头、cookie 变更与
 重定向历史、运行时注册指纹记录、句柄释放、线程局部错误串。
@@ -155,7 +155,7 @@ python3 bindings/ffi/python/testserver.py 8765 &
   归档里已处理过。
 - **Python**：`bindings/ffi/python/rci_bindings.py` 加载时直接解析 `rci.h`，头文件里的签名
   自动到位；22 个用例 + 1 个可选 HTTP/3 用例。
-- **Java**：`bindings/ffi/java` 是独立 Maven 工程，JNA + 零 JSON 依赖，21 个 JUnit 用例（1 个联网用例默认跳过）。
+- **Java**：`bindings/ffi/java` 是独立 Maven 工程，JNA + 零 JSON 依赖，23 个 JUnit 用例（1 个真实 HTTP/3 用例需 -Drci.h3=1 才运行，否则跳过）。
 - **Node**：`koffi` 3.3.8 实测同步调用返回 200；`fn.async(...)` 还能把调用挪到
   线程池，实测 250 ms 的请求期间主线程定时器照常触发（回调式或 `await` 包装均可）。
 - **Go**：cgo 编译器会**拒绝**把 `void *` 传回 `void *` 形参，所以句柄的 C 类型
@@ -233,7 +233,7 @@ python3 bindings/ffi/python/testserver.py 8765 &
    句柄类操作走 `off_runtime(...)`（在已进入 runtime 的线程上调用会 abort）、
    新键加进 `Options`（`deny_unknown_fields` 会替你拒绝拼错的键）。
 3. **同步改三处**：`bindings/ffi/rci.h`（权威声明）、
-   `bindings/ffi/java/.../RciLibrary.java`（可跑 `python3 tools/gen_signatures.py --check`
+   `bindings/ffi/java/.../RciLibrary.java`（可跑 `python3 -I tools/gen_signatures.py --check`
    看缺哪条，`--java` 会打印方法体）、以及 `rci_version()` 的 ABI 版本号
    ——**加函数也要 bump**，否则下游无法判断新函数是否存在。
 4. **跑门禁**：`cargo test -p rust-curl-impersonate-ffi`、`gen_signatures.py --check`、

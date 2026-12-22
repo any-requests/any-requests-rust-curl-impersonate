@@ -479,7 +479,7 @@ pub fn trust_anchors(spec: &str) -> Result<TrustAnchors, String> {
 /// The bytes are validated here so a malformed record fails at build time
 /// rather than at the first handshake.
 pub fn trust_anchors_hex(hex: &str) -> Result<Vec<u8>, String> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err("trust anchor hex has an odd length".to_string());
     }
     let mut wire = Vec::with_capacity(hex.len() / 2);

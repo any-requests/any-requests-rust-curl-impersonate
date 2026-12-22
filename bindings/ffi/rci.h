@@ -5,9 +5,10 @@
  * response arrives. Strings returned by this library are owned by it and must
  * be released with rci_string_free.
  *
- * ABI version 10. `rci_version()` returns it. Every function present in
- * versions 1 to 9 keeps its signature and its JSON shape, so an older
- * caller keeps working. ABI 9 added one function and new response keys;
+ * ABI version 11. `rci_version()` returns it. Every function present in
+ * versions 1 to 10 keeps its signature and its JSON shape, so an older
+ * caller keeps working. ABI 11 adds one function, `rci_option_keys`.
+ *
  * ABI 10 adds no function, only option keys:
  *   - `curl_cffi` on the handle and request options: a curl_cffi-shaped
  *     argument object (`timeout`, `verify`, `cert`, `data`, `files`,
@@ -41,6 +42,10 @@
  *   - `rci_form_boundary`, `decoded_text`, `body_base64` on every response,
  *     and the request option `body_encoding` ("text", "hex", "base64").
  * `body` keeps its ABI 1–8 meaning exactly, so an older caller is unaffected.
+ * ABI 11 details:
+ *   - `rci_option_keys` reports the option keys each entry point accepts, so a
+ *     binding that splits `curl_cffi.requests.get(url, timeout=...)` keywords
+ *     between a handle and a request stops copying the list by hand.
  *
  * The ABI is append-only: once a function ships in a release (a `v*` tag) its
  * prototype and its JSON shape are frozen, and a new capability arrives as a
@@ -135,7 +140,11 @@ RciClient *rci_client_new(const char *profile);
  *                                  CURLFOLLOW_FIRSTONLY, applied to every
  *                                  request this handle sends,
  *     "follow_safe": false,         with follows enabled, true also refuses a
- *                                  redirect whose target is private/loopback,
+ *                                  redirect whose target is private/loopback;
+ *                                  resolved through the handle's own dns=/doh_url=
+ *                                  resolver, not the system one, so a custom
+ *                                  resolver cannot redirect onto a private
+ *                                  address the guard never saw,
  *     "max_redirects": 30,         cap a followed chain at this many hops,
  *     "pool_max_idle_per_host": 4,
  *     "headers": [["name","value"], ...],   added to every request; a null
@@ -149,10 +158,15 @@ RciClient *rci_client_new(const char *profile);
  *                                  around its own client, so ask for 1.0 per
  *                                  request instead; "3" is refused too.
  *     "insecure": false,           skip TLS certificate and hostname checks
+ *                                  (the QUIC handshake included),
  *     "connect_timeout_ms": 5000,  bound connection establishment alone,
- *     "interface": "eth0",         bind outbound sockets to this interface,
+ *     "interface": "eth0",         bind outbound sockets to this interface
+ *                                  (the HTTP/3 UDP socket included),
  *     "dns": "1.1.1.1,8.8.8.8",    DNS servers for lookups (string or array;
- *                                  "ip:port" accepted, port 53 otherwise),
+ *                                  "ip:port" accepted, port 53 otherwise).
+ *                                  It also carries the HTTP/3 `addr`: a name
+ *                                  there is resolved through this resolver,
+ *                                  not the system one,
  *     "doh_url": "https://1.1.1.1/dns-query",
  *                                  resolve through DNS-over-HTTPS instead;
  *                                  https only, wins over "dns",
@@ -219,6 +233,7 @@ RciClient *rci_client_new(const char *profile);
  *     "retry_backoff": "exponential",  linear (default, delay*attempt) or
  *                                  exponential (delay*2^(attempt-1)),
  *     "ca_pem": "<PEM>",           extra trust roots (curl_cffi verify=<path>),
+ *                                  added to the TCP and QUIC handshakes both,
  *     "no_system_proxy": true,     ignore HTTP(S)_PROXY/ALL_PROXY (curl_cffi trust_env=False),
  *     "default_encoding": "gbk",   charset for a response whose Content-Type
  *                                  names none (curl_cffi default_encoding),
@@ -284,6 +299,20 @@ void rci_client_free(RciClient *handle);
  * Free with rci_string_free. */
 /* @since ABI 2 (2026-11-25) */
 char *rci_client_profile(RciClient *handle);
+
+/* The option keys each entry point accepts, as {"handle":[...],
+ * "request":[...]}. rci_client_new_with_options reads the handle set; the
+ * options-carrying request entries (rci_request_with_options, rci_request_upload,
+ * rci_request_stream_with_options) read the request set. A set lists the strict
+ * struct's fields plus the requests-shaped spellings the ABI folds first
+ * (timeout, verify, cert, extra_fp, follow, data, curl_cffi).
+ *
+ * A binding that offers one-shot module functions (curl_cffi.requests.get(url,
+ * timeout=..., follow_redirects=...)) has to route each keyword to the handle or
+ * the request; both sets are here so the rule is `key in handle and key not in
+ * request` and no binding copies the list by hand. Free with rci_string_free. */
+/* @since ABI 11 (2026-12-10) */
+char *rci_option_keys(void);
 
 /* Stop a request running on another thread. The call in flight on the handle
  * reports {"error":"terminated"} and returns; later calls return it at once.
@@ -410,7 +439,8 @@ char *rci_http3_get(const char *profile,
  * config; `addr`/`host` are the QUIC peer and authority; `method`,
  * `headers_json` ([[name,value],...] or NULL) and `body` (NUL-terminated, or
  * NULL) are the request. Returns the ordinary response JSON after the stream
- * finishes; a non-zero `chunk` return aborts the read as an error. */
+ * finishes (including the response's parsed `cookies`, which also reach the
+ * handle's jar); a non-zero `chunk` return aborts the read as an error. */
 /* @since ABI 5 (2026-12-04) */
 char *rci_http3_stream(RciClient *handle,
                        const char *addr,
@@ -680,11 +710,13 @@ char *rci_websocket_close(RciClient *handle);
  *   "response_size":154, "redirect_count":0,
  *   "primary_ip":"1.2.3.4", "primary_port":443,
  *   "local_ip":"172.16.0.2", "local_port":51234
- * Over HTTP/3 the response carries `status`, `version` ("HTTP/3.0"), `url`,
- * `headers`, `body`/`body_is_text`, `ok`/`reason`, `elapsed_ms`, `upload_size`,
- * `download_size`, `header_size`, `redirect_count` (0), `primary_ip` and
- * `primary_port`; a response `Set-Cookie` reaches the handle's jar. Failure:
- * {"error":"..."}. */
+ * Over HTTP/3 the response carries everything the HTTP/1.1-or-2 shape does,
+ * including `infos` (the requested CURLINFO_* codes), `debug`, `trailers` and
+ * `cookies`; a response `Set-Cookie` reaches the handle's jar. The handle's
+ * `timeout_ms`, `max_filesize`, `insecure`/`verify`, `ca_pem` and `interface`
+ * all apply to the QUIC exchange too, as do the request's `timeout_ms` and
+ * `max_filesize`, so a QUIC peer that never answers is `kind=timeout` within
+ * the bound. Failure: {"error":"..."}. */
 /* @since ABI 4 (2026-12-03) */
 char *rci_request_with_options(RciClient *handle,
                                const char *method,

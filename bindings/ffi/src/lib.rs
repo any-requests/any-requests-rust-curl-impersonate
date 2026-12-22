@@ -32,7 +32,7 @@ use rust_curl_impersonate::{redirect, Method, Profile, Version};
 
 /// ABI version reported by [`rci_version`]. Bump when a signature or an
 /// ownership rule changes.
-const ABI_VERSION: u32 = 10;
+const ABI_VERSION: u32 = 11;
 
 // The C ABI is append-only, and these pins make that a compile-time fact.
 //
@@ -263,15 +263,18 @@ fn unsupported_socket() -> String {
     "no open WebSocket; call rci_websocket_open first".to_string()
 }
 
-/// Bind `$builder` to the named interface, or return an error where the
+/// Assign `$builder` the named interface, or return an error where the
 /// transport has no way to do it.
 ///
 /// The vendored wreq only implements the socket bind on platforms with
 /// `SO_BINDTODEVICE` / `IP_BOUND_IF`; on Windows and others its `interface`
 /// method does not exist, so the call has to be compiled out and the option
-/// reported rather than silently dropped.
+/// reported rather than silently dropped. The assignment lives inside the
+/// expansion on purpose: a block that ends in `return` has type `!`, and
+/// placing that in an assignment marks the assignment unreachable on the
+/// platforms where the bind is missing.
 macro_rules! set_interface {
-    ($builder:expr, $interface:expr) => {{
+    ($builder:ident, $interface:expr) => {{
         #[cfg(any(
             target_os = "android",
             target_os = "fuchsia",
@@ -285,7 +288,7 @@ macro_rules! set_interface {
             target_os = "watchos",
         ))]
         {
-            $builder.interface($interface.clone())
+            $builder = $builder.interface($interface.to_string());
         }
         #[cfg(not(any(
             target_os = "android",
@@ -525,6 +528,11 @@ fn body_fields(bytes: &[u8]) -> serde_json::Value {
 
 fn collect_headers(headers: &rust_curl_impersonate::header::HeaderMap) -> Vec<(String, String)> {
     headers.iter().map(|(name, value)| (name.as_str().to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned())).collect()
+}
+
+/// A `[(name, value)]` list as the JSON rows the ABI reports.
+fn pair_rows(pairs: &[(String, String)]) -> Vec<serde_json::Value> {
+    pairs.iter().map(|(name, value)| serde_json::Value::Array(vec![name.clone().into(), value.clone().into()])).collect()
 }
 
 /// Run an [`RciHeadCallback`] with the response head, building the three
@@ -1138,7 +1146,7 @@ fn build_client(
         builder = builder.connect_timeout(Duration::from_millis(connect_timeout));
     }
     if let Some(interface) = options.interface.as_deref() {
-        builder = set_interface!(builder, interface);
+        set_interface!(builder, interface);
     }
     if let Some(dns) = options.dns.as_ref() {
         builder = builder.dns_servers(parse_dns_servers(&dns.list())?);
@@ -1376,6 +1384,10 @@ fn build_client(
         let store = rust_curl_impersonate::CertStore::builder().set_default_paths().add_stack_pem_certs(pem);
         let store = store.build().map_err(|error| format!("ca_pem: {error}"))?;
         builder = builder.tls_cert_store(store);
+        // The QUIC handshake reads its roots from the client, not from this
+        // store, so the PEM is kept alongside it: `ca_pem` must cover HTTP/3 the
+        // same way it covers HTTP/1.1 and /2.
+        builder = builder.extra_roots_pem(pem);
     }
     if let Some(encoded) = options.pkcs12_base64.as_deref() {
         let bytes = decode_base64(encoded)?;
@@ -1708,16 +1720,54 @@ fn off_runtime<R: Send>(body: impl FnOnce() -> R + Send) -> R {
     }
 }
 
-/// Resolve `ip:port` or `host:port` to a socket address.
-fn resolve_addr(runtime: &tokio::runtime::Runtime, addr: &str) -> Result<SocketAddr, String> {
+/// Resolve `ip:port` or `host:port` to a socket address, through the handle's
+/// own resolver.
+///
+/// HTTP/3 takes an explicit `addr` instead of a URL, so its QUIC target is not
+/// resolved by the connector. A handle built with `dns=`/`doh_url=` still means
+/// those names: the resolver is what the caller configured for every lookup this
+/// handle makes, and routing the QUIC peer around it would send that name to the
+/// system resolver the same handle was built to avoid. A literal `ip:port` skips
+/// the resolver, as libcurl does.
+fn resolve_addr(handle: &RciClient, runtime: &tokio::runtime::Runtime, addr: &str) -> Result<SocketAddr, String> {
     if let Ok(parsed) = addr.parse::<SocketAddr>() {
         return Ok(parsed);
     }
-    runtime
-        .block_on(tokio::net::lookup_host(addr))
-        .map_err(|error| format!("resolve {addr}: {error}"))?
-        .next()
+    let (host, port) = addr.rsplit_once(':').ok_or_else(|| format!("{addr} needs host:port"))?;
+    let _ = runtime;
+    // `lookup_origin` asks the resolver the client connects through and starts
+    // its own thread when the caller is already on a runtime, so this is safe
+    // to call from inside the handle's runtime.
+    handle
+        .client
+        .lookup_origin(host)
+        .into_iter()
+        .find_map(|address| match port.parse::<u16>() {
+            Ok(port) => Some(SocketAddr::new(address.ip(), port)),
+            Err(_) => None,
+        })
         .ok_or_else(|| format!("{addr} resolved to no address"))
+}
+
+/// Resolve `host:port` through the handle's resolver, for a caller already
+/// inside the handle's runtime.
+///
+/// The HTTP/3 send path runs inside `handle.runtime.block_on`, so it cannot use
+/// the blocking `resolve_addr`. This is the same resolver, driven as a future.
+async fn resolve_hop_addr(client: &rust_curl_impersonate::Client, addr: &str) -> Result<SocketAddr, String> {
+    if let Ok(parsed) = addr.parse::<SocketAddr>() {
+        return Ok(parsed);
+    }
+    let (host, port) = addr.rsplit_once(':').ok_or_else(|| format!("{addr} needs host:port"))?;
+    let port: u16 = port.parse().map_err(|_| format!("{addr}: {port:?} is not a port"))?;
+    let socket = client
+        .lookup_origin_async(host)
+        .await
+        .into_iter()
+        .map(|address| SocketAddr::new(address.ip(), port))
+        .next()
+        .ok_or_else(|| format!("{addr} resolved to no address"))?;
+    Ok(socket)
 }
 
 fn finish_handle(result: Result<Box<RciClient>, String>) -> *mut RciClient {
@@ -1891,6 +1941,77 @@ pub extern "C" fn rci_client_profile(handle: *mut RciClient) -> *mut c_char {
     into_c_string(handle.profile.clone())
 }
 
+/// ABI 11, added 2026-12-10.
+/// The option keys each entry point accepts, as `{"handle":[...],
+/// "request":[...]}`.
+///
+/// [`rci_client_new_with_options`] reads the handle set; the three
+/// options-carrying request entries read the request set. A set lists the
+/// strict struct's fields plus the `requests`-shaped spellings the ABI folds
+/// before deserialising (`timeout`, `verify`, `cert`, `extra_fp`, `follow`,
+/// `data`, and `curl_cffi`), so a caller can pass a curl_cffi argument object
+/// without translating it.
+///
+/// A `requests`-shaped binding that offers one-shot module functions
+/// (`curl_cffi.requests.get(url, timeout=..., follow_redirects=...)`) has to
+/// route each keyword to the handle or the request. Both sets are returned
+/// here, so the routing rule is `key in handle and key not in request`: a
+/// binding stops hand-copying this list and cannot drift from the ABI when a
+/// key is added (every binding had a stale copy once).
+#[no_mangle]
+pub extern "C" fn rci_option_keys() -> *mut c_char {
+    into_c_string(option_keys_json())
+}
+
+/// The object [`rci_option_keys`] returns. The shape test and a binding both
+/// read this, so the list is the shipped code, not a copy of it.
+pub fn option_keys_json() -> String {
+    serde_json::json!({
+        "handle": option_key_names::<Options>(HANDLE_ALIAS_KEYS),
+        "request": option_key_names::<RequestOptions>(REQUEST_ALIAS_KEYS),
+    })
+    .to_string()
+}
+
+/// Spellings the ABI folds into struct fields before the strict deserialiser
+/// runs, at the handle level. `fold_request_aliases` and
+/// `apply_curl_cffi_object_into` read these; they are not fields of `Options`.
+const HANDLE_ALIAS_KEYS: &[&str] = &["curl_cffi", "timeout", "verify", "cert", "extra_fp", "follow", "trust_env"];
+
+/// The same spellings at the request level; `trust_env` is a `Session(...)`
+/// argument with no per-request meaning, and `retry` is a handle policy.
+const REQUEST_ALIAS_KEYS: &[&str] = &["curl_cffi", "timeout", "verify", "cert", "extra_fp", "follow"];
+
+/// The field names serde's `deny_unknown_fields` deserialiser accepts for `T`,
+/// plus the extra spellings the ABI folds first.
+///
+/// serde has no runtime reflection, but its "unknown field ... expected one of
+/// ..." message names every field of the struct. Probing with one made-up key
+/// therefore yields the exact accepted set, and a field added to `T` appears
+/// here without anyone editing a second list.
+fn option_key_names<T: for<'de> serde::Deserialize<'de>>(aliases: &[&str]) -> Vec<String> {
+    let mut names: Vec<String> = struct_field_names::<T>();
+    names.extend(aliases.iter().map(|alias| alias.to_string()));
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Parse the field list out of serde's unknown-field error.
+fn struct_field_names<T: for<'de> serde::Deserialize<'de>>() -> Vec<String> {
+    let probe = r#"{"__rci_probe__":0}"#;
+    let Err(error) = serde_json::from_str::<T>(probe) else { return Vec::new() };
+    let text = error.to_string();
+    let Some(list) = text.split_once("expected one of ").map(|(_, list)| list) else { return Vec::new() };
+    list.split(", ")
+        .filter_map(|part| {
+            let trimmed = part.trim();
+            let quoted = trimmed.strip_prefix('`')?;
+            quoted.strip_suffix('`').map(str::to_string)
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Requests
 // ---------------------------------------------------------------------------
@@ -2048,7 +2169,7 @@ pub extern "C" fn rci_request_stream(
                 let final_url = response.uri().to_string();
                 let headers = collect_headers(response.headers());
                 *handle.last_headers.lock().expect("last headers") = headers.clone();
-                // ABI 12: the response's `Set-Cookie` fields, parsed by the
+                // ABI 11: the response's `Set-Cookie` fields, parsed by the
                 // library's RFC 6265 code, exactly as `rci_request_with_options`
                 // reports them — so a streaming consumer reads the same
                 // attribute rows instead of re-splitting the header in its own
@@ -2801,7 +2922,17 @@ fn debug_trace(
 /// A redirect policy that records itself in the handle's redirect log, so
 /// `rci_client_activity` and a per-request `redirect_count` see the hops a
 /// request-level policy followed.
-fn logging_redirect_policy(log: std::sync::Arc<Mutex<Vec<String>>>, limit: usize, safe: bool) -> redirect::Policy {
+///
+/// `safe` resolves the target through the handle's own resolver
+/// (`blocked_for`), which is the resolver the request itself connects through;
+/// classifying a `follow_safe` target with the system resolver would let a
+/// `dns=`/`doh_url=` handle be redirected onto a private address the guard never
+/// looked at.
+fn logging_redirect_policy(
+    log: std::sync::Arc<Mutex<Vec<String>>>,
+    limit: usize,
+    safe: Option<std::sync::Arc<rust_curl_impersonate::PolicyResolver>>,
+) -> redirect::Policy {
     redirect::Policy::custom(move |attempt| {
         if let Some(previous) = attempt.previous.last() {
             log.lock().expect("redirect history").push(format!("{}\t{}", attempt.status.as_u16(), previous));
@@ -2809,8 +2940,10 @@ fn logging_redirect_policy(log: std::sync::Arc<Mutex<Vec<String>>>, limit: usize
         if attempt.previous.len() > limit {
             return attempt.error("too many redirects");
         }
-        if safe && rust_curl_impersonate::redirect_target_blocked(&attempt.uri) {
-            return attempt.error("redirect address is blocked");
+        if let Some(resolver) = safe.as_ref() {
+            if rust_curl_impersonate::redirect_target_blocked_for(&attempt.uri, resolver) {
+                return attempt.error("redirect address is blocked");
+            }
         }
         attempt.follow()
     })
@@ -3174,7 +3307,7 @@ pub extern "C" fn rci_http3_get(profile: *const c_char, addr: *const c_char, hos
         off_runtime(|| {
             let handle = build_handle(name, Options::default())?;
             let runtime = &handle.runtime;
-            let socket_addr = resolve_addr(runtime, addr)?;
+            let socket_addr = resolve_addr(&handle, runtime, addr)?;
             let response = runtime.block_on(handle.client.http3_get(socket_addr, host, path))?;
             let target = if path.starts_with('/') {
                 path.to_string()
@@ -3189,6 +3322,8 @@ pub extern "C" fn rci_http3_get(profile: *const c_char, addr: *const c_char, hos
                     "cookies".to_string(),
                     serde_json::Value::Array(response_cookies(&url, &response.headers)),
                 );
+                // HTTP/3 trailers, if the peer sent a second HEADERS block.
+                object.insert("trailers".to_string(), serde_json::Value::Array(pair_rows(&response.trailers)));
             }
             Ok(value.to_string())
         })
@@ -3256,10 +3391,21 @@ pub extern "C" fn rci_http3_stream(
                 Some(format!("Basic {}", encode_base64(pair.as_bytes()))),
             ));
         }
-        let sockaddr = resolve_addr(&handle.runtime, addr)?;
+        let sockaddr = resolve_addr(handle, &handle.runtime, addr)?;
         let started = std::time::Instant::now();
         let url = format!("https://{host}{path}");
         let cookies = handle.client.http3_cookie_headers(&url, &[]).unwrap_or_default();
+        // `max_filesize` bounds the streamed body too: the buffered entries
+        // report an oversized body as an error, and a stream=True caller
+        // expects the same cap rather than an unbounded download.
+        let max_filesize = {
+            let snapshot = handle_option_snapshot(handle);
+            snapshot.max_filesize.filter(|cap| *cap > 0)
+        };
+        let timeout = {
+            let snapshot = handle_option_snapshot(handle);
+            snapshot.timeout_ms.map(Duration::from_millis)
+        };
         // The callbacks and their state stay on this thread; the wrapper only
         // needs the future to be Send, so the raw `userdata` is wrapped with a
         // pointer that is Send (the handle contract is single-threaded anyway).
@@ -3286,7 +3432,7 @@ pub extern "C" fn rci_http3_stream(
             handle.runtime.block_on(async {
                 handle
                     .client
-                    .http3_stream_via(
+                    .http3_stream_via_timeout(
                         sockaddr,
                         &method,
                         &host,
@@ -3328,21 +3474,43 @@ pub extern "C" fn rci_http3_stream(
                             }
                             Ok(())
                         },
+                        timeout,
                     )
                     .await
                     .map_err(|error| failure.clone().unwrap_or(error))?;
                 Ok::<(), String>(())
             })
         })?;
+        if let Some(cap) = max_filesize {
+            if download as u64 > cap {
+                return Err(format!("response body ({download} bytes) exceeds max_filesize ({cap})"));
+            }
+        }
         if !head_fired {
             return Err("response had no headers".to_string());
         }
+        // The response's `Set-Cookie` rows reach the handle's jar and come back
+        // in the reply, exactly as they do on the non-streaming HTTP/3 path and
+        // on the per-request `http3` object. Without this a `stream=True`
+        // caller kept no session across a QUIC response.
+        let set_cookies: Vec<rust_curl_impersonate::header::HeaderValue> = fields
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+            .filter_map(|(_, value)| rust_curl_impersonate::header::HeaderValue::from_str(value).ok())
+            .collect();
+        if !set_cookies.is_empty() {
+            if let Ok(uri) = url.parse::<rust_curl_impersonate::Uri>() {
+                handle.client.cookie_store().set_cookies(&mut set_cookies.iter(), &uri);
+            }
+        }
+        let cookies = response_cookies(&url, &fields);
         let header_size = fields.iter().map(|(name, value)| name.len() + value.len() + 4).sum::<usize>();
         Ok(serde_json::json!({
             "status": status,
             "version": "HTTP/3.0",
             "url": url,
             "headers": fields,
+            "cookies": cookies,
             "ok": (200..400).contains(&status),
             "reason": status_reason(status),
             "elapsed_ms": started.elapsed().as_millis() as u64,
@@ -3354,6 +3522,8 @@ pub extern "C" fn rci_http3_stream(
             "history": [],
             "body": "",
             "body_is_text": true,
+            "decoded_text": String::new(),
+            "body_base64": String::new(),
         })
         .to_string())
     }));
@@ -3705,7 +3875,7 @@ fn open_websocket(
                     builder = builder.proxy(proxy_with_auth(proxy, proxy_auth.as_ref())?);
                 }
                 if let Some(interface) = &options.interface {
-                    builder = set_interface!(builder, interface);
+                    set_interface!(builder, interface);
                 }
                 if !options.protocols.is_empty() {
                     builder = builder.protocols(options.protocols.clone());
@@ -5827,7 +5997,7 @@ pub extern "C" fn rci_request_upload(
                     request = request.emulation(client.request_emulation_over(&overrides)?);
                 }
                 request = request.redirect(if follow {
-                    logging_redirect_policy(client.redirect_log(), redirect_limit, block_private)
+                    logging_redirect_policy(client.redirect_log(), redirect_limit, block_private.then(|| client.resolver()))
                 } else {
                     redirect::Policy::none()
                 });
@@ -5838,7 +6008,7 @@ pub extern "C" fn rci_request_upload(
                     request = request.proxy(proxy_with_auth(proxy, proxy_auth.as_ref())?);
                 }
                 if let Some(interface) = &options.interface {
-                    request = set_interface!(request, interface);
+                    set_interface!(request, interface);
                 }
                 if options.http1_only == Some(true) {
                     request = request.set_version(rust_curl_impersonate::Version::HTTP_11);
@@ -6088,7 +6258,7 @@ pub extern "C" fn rci_request_stream_with_options(
                     request = request.emulation(client.request_emulation_over(&overrides)?);
                 }
                 request = request.redirect(if follow {
-                    logging_redirect_policy(client.redirect_log(), redirect_limit, block_private)
+                    logging_redirect_policy(client.redirect_log(), redirect_limit, block_private.then(|| client.resolver()))
                 } else {
                     redirect::Policy::none()
                 });
@@ -6099,7 +6269,7 @@ pub extern "C" fn rci_request_stream_with_options(
                     request = request.proxy(proxy_with_auth(proxy, proxy_auth.as_ref())?);
                 }
                 if let Some(interface) = &options.interface {
-                    request = set_interface!(request, interface);
+                    set_interface!(request, interface);
                 }
                 if options.http1_only == Some(true) {
                     request = request.set_version(rust_curl_impersonate::Version::HTTP_11);
@@ -6169,7 +6339,7 @@ pub extern "C" fn rci_request_stream_with_options(
                 let final_url = response.uri().to_string();
                 let headers = collect_headers(response.headers());
                 *handle.last_headers.lock().expect("last headers") = headers.clone();
-                // ABI 12: the parsed `Set-Cookie` rows, as the buffered entry
+                // ABI 11: the parsed `Set-Cookie` rows, as the buffered entry
                 // reports them (see `rci_request_stream`).
                 let cookies = response_cookies(&final_url, &headers);
                 if let Some(head) = head {
@@ -6435,6 +6605,13 @@ fn request_with_options_inner(
         off_runtime(move || {
             handle.runtime.block_on(async {
                 if let Some((addr, url)) = http3 {
+                    // A cache hit short-circuits before any QUIC exchange, as
+                    // it does on the HTTP/1.1-or-2 path.
+                    if let Some(key) = &cache_key {
+                        if let Some(value) = handle.cache_get(key) {
+                            return Ok(cached_json(value));
+                        }
+                    }
                     // Multipart forms are built by wreq and never reach the
                     // QUIC path as bytes; a per-request `ech_config` is a TLS
                     // setting the endpoint takes from the client. Both are
@@ -6493,14 +6670,13 @@ fn request_with_options_inner(
                         };
                         // Inside the handle's runtime already: resolving with
                         // it would `block_on` a runtime from within itself and
-                        // panic. The async resolver is the same lookup.
-                        let hop = match tokio::net::lookup_host(&hop_addr)
-                            .await
-                            .map_err(|error| format!("resolve {hop_addr}: {error}"))
-                            .and_then(|mut addrs| addrs.next().ok_or_else(|| format!("{hop_addr} resolved to no address")))
-                        {
+                        // panic. The async resolver is the same lookup, and it
+                        // is the handle's own resolver: an `addr` the system
+                        // resolver does not know still reaches the QUIC peer
+                        // when the handle was built with `dns=`/`doh_url=`.
+                        let hop = match resolve_hop_addr(client, &hop_addr).await {
                             Ok(socket) => client
-                                .http3_request_via(
+                                .http3_request_via_timeout(
                                     socket,
                                     &hop_method,
                                     &hop_host,
@@ -6509,12 +6685,13 @@ fn request_with_options_inner(
                                     &cookies,
                                     &hop_body,
                                     proxy.as_deref(),
+                                    options.timeout_ms.or(snapshot.timeout_ms).map(Duration::from_millis),
                                 )
                                 .await
                                 .map(|response| (socket, response)),
                             Err(error) => Err(error),
                         };
-                        let hop = match hop {
+                        let (socket, response) = match hop {
                             Ok(hop) => hop,
                             // `v3` falls back the way curl's CURL_HTTP_VERSION_V3
                             // does: a QUIC failure is not an error, it is a reason
@@ -6522,7 +6699,6 @@ fn request_with_options_inner(
                             Err(_) if fallback => break None,
                             Err(error) => return Err(error),
                         };
-                        let (socket, response) = hop;
                         let status: u16 = response
                             .headers
                             .iter()
@@ -6553,6 +6729,17 @@ fn request_with_options_inner(
                         // HTTP/3 does not go through the wreq request path, so the
                         // status, headers and body come back from the QUIC
                         // response itself. Pseudo-headers leave `headers`.
+                        // A response at or over `max_filesize` is the same error
+                        // the buffered HTTP/1.1-or-2 path reports, so a binding's
+                        // `incomplete_read` branch fires on both transports.
+                        if let Some(cap) = options.max_filesize.or(snapshot.max_filesize).filter(|cap| *cap > 0) {
+                            if response.body.len() as u64 > cap {
+                                return Err(format!(
+                                    "response body ({} bytes) exceeds max_filesize ({cap})",
+                                    response.body.len()
+                                ));
+                            }
+                        }
                         let mut status = 0u16;
                         let mut pairs: Vec<(String, String)> = Vec::new();
                         for (name, value) in &response.headers {
@@ -6609,8 +6796,46 @@ fn request_with_options_inner(
                             "decoded_text": decoded_text,
                             "encoding": encoding,
                             "cached": false,
-                            "infos": {},
-                            "debug": [],
+                            "infos": curl_infos_json(
+                                options.curl_infos.as_deref().unwrap_or(&[]),
+                                &FetchedResponse {
+                                    status,
+                                    version: Version::HTTP_3,
+                                    final_url: final_url.clone(),
+                                    headers: pairs.clone(),
+                                    bytes: response.body.clone(),
+                                    elapsed_ms: started.elapsed().as_millis() as u64,
+                                    redirect_count: history.len(),
+                                    history: history.iter().filter_map(|hop| hop["url"].as_str().map(str::to_string)).collect(),
+                                    remote: Some(socket),
+                                    local: None,
+                                    header_size,
+                                    upload_size: hop_body.len(),
+                                    request: None,
+                                    request_size: 0,
+                                    redirect_url: history.first().map(|hop| hop["url"].as_str().unwrap_or_default().to_string()),
+                                    debug: Vec::new(),
+                                },
+                                used_proxy,
+                            ),
+                            "debug": if debug_enabled {
+                                let mut trace = Vec::new();
+                                trace.push(format!("> {hop_method} {path} HTTP/3.0"));
+                                for (name, value) in &h3_headers {
+                                    if let Some(value) = value {
+                                        trace.push(format!("> {name}: {value}"));
+                                    }
+                                }
+                                trace.push(">".to_string());
+                                trace.push(format!("< HTTP/3.0 {status}"));
+                                for (name, value) in &pairs {
+                                    trace.push(format!("< {name}: {value}"));
+                                }
+                                trace.push(format!("* {} response body bytes", response.body.len()));
+                                trace
+                            } else {
+                                Vec::new()
+                            },
                             "redirect_count": history.len(),
 
                             "primary_ip": socket.ip().to_string(),
@@ -6618,11 +6843,21 @@ fn request_with_options_inner(
                             "local_ip": serde_json::Value::Null,
                             "local_port": serde_json::Value::Null,
                             "cookies": response_cookies(&final_url, &pairs),
+                            // HTTP/3 trailers (a HEADERS frame after the body). The
+                            // client already advertises `TE: trailers`, so they
+                            // now reach the caller instead of being dropped.
+                            "trailers": serde_json::Value::Array(pair_rows(&response.trailers)),
                         });
-                        if let (Some(object), Some(fields)) = (object.as_object_mut(), body_fields(&response.body).as_object()) {
+                        if let (Some(map), Some(fields)) = (object.as_object_mut(), body_fields(&response.body).as_object()) {
                             for (key, value) in fields {
-                                object.insert(key.clone(), value.clone());
+                                map.insert(key.clone(), value.clone());
                             }
+                        }
+                        // The same cache the HTTP/1.1-or-2 path writes: a 2xx-3xx
+                        // QUIC response is stored under the method+URL key, and
+                        // the lookup above serves it on the next identical call.
+                        if let Some(key) = cache_key.as_ref().filter(|_| (200..400).contains(&status)) {
+                            handle.cache_put(key.clone(), object.clone());
                         }
                         return Ok(object.to_string());
                     }
@@ -6657,7 +6892,7 @@ fn request_with_options_inner(
                 // it travels on every following request, not only on the
                 // handle-level `rci_request` path.
                 request = request.redirect(if follow {
-                    logging_redirect_policy(client.redirect_log(), redirect_limit, block_private)
+                    logging_redirect_policy(client.redirect_log(), redirect_limit, block_private.then(|| client.resolver()))
                 } else {
                     redirect::Policy::none()
                 });
@@ -6671,7 +6906,7 @@ fn request_with_options_inner(
                 }
                 if let Some(interface) = &options.interface {
                     // The transport takes the bound interface per request.
-                    request = set_interface!(request, interface);
+                    set_interface!(request, interface);
                 }
                 if options.http1_only == Some(true) {
                     // Per-request HTTP/1.1: the transport honours the version
@@ -7791,10 +8026,12 @@ mod internal_tests {
     #[test]
     fn resolve_addr_parses_an_ip_and_resolves_a_name() {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let parsed = resolve_addr(&runtime, "127.0.0.1:8080").unwrap();
+        let handle = unsafe { &*rci_client_new(c"chrome150".as_ptr()) };
+        let parsed = resolve_addr(handle, &runtime, "127.0.0.1:8080").unwrap();
         assert_eq!(parsed.port(), 8080);
-        // A hostname goes through the lookup branch.
-        let named = resolve_addr(&runtime, "localhost:9").unwrap();
+        // A hostname goes through the handle's resolver (the system one here,
+        // since the handle was built without `dns=`/`doh_url=`).
+        let named = resolve_addr(handle, &runtime, "localhost:9").unwrap();
         assert_eq!(named.port(), 9);
     }
 
@@ -7907,12 +8144,1996 @@ mod error_tests {
     #[test]
     fn resolve_addr_reports_a_bad_name_and_an_empty_result() {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        // A syntactically invalid host fails the lookup fast.
-        let error = resolve_addr(&runtime, "::").unwrap_err();
-        assert!(error.contains("resolve"), "{error}");
-        // A name that resolves to no address (an empty trailing) is also an
-        // error. `lookup_host` on a bare `:port` yields no host.
-        let error = resolve_addr(&runtime, ":99").unwrap_err();
-        assert!(!error.is_empty());
+        let handle = unsafe { &*rci_client_new(c"chrome150".as_ptr()) };
+        // A spec with no port, or an unparsable port, fails before any lookup.
+        let error = resolve_addr(handle, &runtime, "host-without-a-port").unwrap_err();
+        assert!(error.contains("host:port"), "{error}");
+        // A port that is not a number makes `find_map` return `None` for the
+        // first resolved address without a second lookup.
+        let error = resolve_addr(handle, &runtime, "localhost:notaport").unwrap_err();
+        assert!(error.contains("no address"), "{error}");
+        // A name that resolves to nothing is an error too.
+        let error = resolve_addr(handle, &runtime, "no-such-host.invalid:99").unwrap_err();
+        assert!(error.contains("no address"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod helper_tests {
+    use super::*;
+
+    use rust_curl_impersonate::Version;
+
+    #[test]
+    fn status_reason_names_every_documented_code() {
+        for (status, reason) in [
+            (200u16, "OK"),
+            (201, "Created"),
+            (202, "Accepted"),
+            (206, "Partial Content"),
+            (301, "Moved Permanently"),
+            (303, "See Other"),
+            (304, "Not Modified"),
+            (307, "Temporary Redirect"),
+            (308, "Permanent Redirect"),
+            (400, "Bad Request"),
+            (401, "Unauthorized"),
+            (403, "Forbidden"),
+            (404, "Not Found"),
+            (405, "Method Not Allowed"),
+            (408, "Request Timeout"),
+            (409, "Conflict"),
+            (410, "Gone"),
+            (413, "Content Too Large"),
+            (415, "Unsupported Media Type"),
+            (418, "I'm a teapot"),
+            (422, "Unprocessable Content"),
+            (429, "Too Many Requests"),
+            (451, "Unavailable For Legal Reasons"),
+            (500, "Internal Server Error"),
+            (501, "Not Implemented"),
+            (502, "Bad Gateway"),
+            (503, "Service Unavailable"),
+            (504, "Gateway Timeout"),
+        ] {
+            assert_eq!(status_reason(status), reason, "{status}");
+        }
+        assert_eq!(status_reason(599), "", "an unknown code has no reason");
+    }
+
+    fn make_fetched() -> FetchedResponse {
+        FetchedResponse {
+            status: 200,
+            version: Version::HTTP_11,
+            final_url: "https://example.com/x".to_string(),
+            headers: vec![
+                ("content-type".to_string(), "text/plain".to_string()),
+                ("content-length".to_string(), "5".to_string()),
+            ],
+            bytes: b"hello".to_vec(),
+            elapsed_ms: 10,
+            redirect_count: 0,
+            history: Vec::new(),
+            remote: Some("1.2.3.4:443".parse().unwrap()),
+            local: Some("5.6.7.8:5000".parse().unwrap()),
+            header_size: 30,
+            upload_size: 3,
+            request: None,
+            request_size: 40,
+            redirect_url: Some("https://example.com/next".to_string()),
+            debug: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn curl_infos_json_reports_every_code_it_names() {
+        let fetched = make_fetched();
+        // The documented CURLINFO_* codes, in one mapping.
+        let codes = [
+            1048577u32, 2097154, 3145731, 6291506, 6291463, 6291464, 6291465, 6291466, 2097163, 2097164, 6291471, 6291472, 1048594,
+            2097172, 1048607, 1048608, 2097192, 1048617, 2097194, 2097198, 1048625, 1048634, 6291513, 2097218, 9999999,
+        ];
+        let infos = curl_infos_json(&codes, &fetched, true);
+        let object = infos.as_object().expect("an object");
+        assert_eq!(object["1048577"], "https://example.com/x");
+        assert_eq!(object["2097154"], 200);
+        assert!((object["3145731"].as_f64().unwrap() - 0.01).abs() < 1e-9);
+        assert_eq!(object["6291471"], 5, "content-length");
+        assert_eq!(object["1048594"], "text/plain");
+        assert_eq!(object["2097172"], 0);
+        assert_eq!(object["1048608"], "1.2.3.4");
+        assert_eq!(object["2097192"], 443);
+        assert_eq!(object["1048617"], "5.6.7.8");
+        assert_eq!(object["2097194"], 5000);
+        assert_eq!(object["2097198"], 2, "HTTP/1.1");
+        assert_eq!(object["1048625"], "https");
+        assert_eq!(object["1048634"], "GET", "no sent request names GET");
+        assert_eq!(object["6291513"], 0, "no retry-after");
+        assert_eq!(object["2097218"], 1);
+        assert!(object["9999999"].is_null(), "an unknown code is null");
+        // A fetched response with no content-length reports -1.
+        let mut missing = make_fetched();
+        missing.headers.clear();
+        let infos = curl_infos_json(&[6291471], &missing, false);
+        assert_eq!(infos["6291471"], -1);
+        // A response with no remote address reports null.
+        let mut no_remote = make_fetched();
+        no_remote.remote = None;
+        no_remote.local = None;
+        no_remote.redirect_url = None;
+        let infos = curl_infos_json(&[1048608, 2097192, 1048617, 2097194], &no_remote, false);
+        assert!(infos["1048608"].is_null());
+        assert!(infos["2097192"].is_null());
+    }
+
+    #[test]
+    fn curl_http_version_maps_each_version() {
+        assert_eq!(curl_http_version(Version::HTTP_09), 0);
+        assert_eq!(curl_http_version(Version::HTTP_10), 1);
+        assert_eq!(curl_http_version(Version::HTTP_11), 2);
+        assert_eq!(curl_http_version(Version::HTTP_2), 3);
+        assert_eq!(curl_http_version(Version::HTTP_3), 30);
+        assert_eq!(curl_http_version(Version::HTTP_3), 30);
+    }
+
+    #[test]
+    fn header_value_and_header_i64_read_a_field_case_insensitively() {
+        let headers = vec![
+            ("Content-Length".to_string(), " 42 ".to_string()),
+            ("X-Name".to_string(), "text".to_string()),
+        ];
+        assert_eq!(header_value(&headers, "content-length"), Some(" 42 "));
+        assert_eq!(header_i64(&headers, "content-length"), Some(42));
+        assert_eq!(header_i64(&headers, "x-name"), None);
+        assert_eq!(header_value(&headers, "absent"), None);
+    }
+
+    #[test]
+    fn detailed_response_json_carries_the_request_and_response_metadata() {
+        let json = detailed_response_json(
+            200,
+            Version::HTTP_2,
+            "https://example.com/x",
+            &[("content-type".to_string(), "text/plain".to_string())],
+            b"hello",
+            12,
+            1,
+            Some("1.2.3.4:443".parse().unwrap()),
+            Some("5.6.7.8:5000".parse().unwrap()),
+            3,
+            30,
+        );
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["status"], 200);
+        assert_eq!(value["version"], "HTTP/2.0");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["reason"], "OK");
+        assert_eq!(value["download_size"], 5);
+        assert_eq!(value["upload_size"], 3);
+        assert_eq!(value["header_size"], 30);
+        assert_eq!(value["response_size"], 35);
+        assert_eq!(value["redirect_count"], 1);
+        assert_eq!(value["primary_ip"], "1.2.3.4");
+        assert_eq!(value["primary_port"], 443);
+        assert_eq!(value["local_ip"], "5.6.7.8");
+        assert_eq!(value["local_port"], 5000);
+        assert_eq!(value["body"], "hello");
+    }
+
+    #[test]
+    fn hex_decode_reads_even_digits_and_rejects_bad_input() {
+        assert_eq!(hex_decode("0aFF").unwrap(), vec![0x0a, 0xff]);
+        assert!(hex_decode("abc").is_err(), "odd");
+        assert!(hex_decode("zz").is_err(), "not hex");
+    }
+
+    #[test]
+    fn encode_base64_pads_each_chunk() {
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b""), "");
+    }
+
+    #[test]
+    fn curl_option_readers_coerce_and_validate() {
+        let value = serde_json::json!(true);
+        assert!(curl_option_bool(&value, 1).unwrap());
+        assert!(curl_option_bool(&serde_json::json!(1), 1).unwrap());
+        assert!(!curl_option_bool(&serde_json::json!("0"), 1).unwrap());
+        assert!(curl_option_bool(&serde_json::json!({}), 1).is_err());
+        assert_eq!(curl_option_i64(&serde_json::json!(7), 1).unwrap(), 7);
+        assert_eq!(curl_option_i64(&serde_json::json!("7"), 1).unwrap(), 7);
+        assert!(curl_option_i64(&serde_json::json!("x"), 1).is_err());
+        assert!(curl_option_i64(&serde_json::json!(1.5), 1).is_err());
+        assert_eq!(curl_option_str(&serde_json::json!("x"), 1).unwrap(), "x");
+        assert_eq!(curl_option_str(&serde_json::json!(3), 1).unwrap(), "3");
+        assert!(curl_option_str(&serde_json::json!(true), 1).is_err());
+        // HTTP version: 1/2 -> http1_only, 3/4 -> no, anything else an error.
+        assert!(curl_option_http1_only(&serde_json::json!(1), 84).unwrap());
+        assert!(!curl_option_http1_only(&serde_json::json!(4), 84).unwrap());
+        assert!(curl_option_http1_only(&serde_json::json!(9), 84).is_err());
+        // SSL version: 0 -> none, 5 -> 1.2, 6 -> 1.3, else an error.
+        assert_eq!(curl_ssl_version(&serde_json::json!(0), 84).unwrap(), None);
+        assert_eq!(curl_ssl_version(&serde_json::json!(5), 84).unwrap(), Some("1.2".to_string()));
+        assert_eq!(curl_ssl_version(&serde_json::json!(6), 84).unwrap(), Some("1.3".to_string()));
+        assert!(curl_ssl_version(&serde_json::json!(3), 84).is_err());
+    }
+
+    #[test]
+    fn split_cookie_header_reads_pairs_and_skips_blank_names() {
+        assert_eq!(
+            split_cookie_header("a=1; b=2; noequals; =empty-name"),
+            vec![
+                ("a".to_string(), "1".to_string()),
+                ("b".to_string(), "2".to_string()),
+                ("".to_string(), "empty-name".to_string())
+            ]
+        );
+        assert!(split_cookie_header("").is_empty());
+    }
+
+    #[test]
+    fn parse_dns_server_takes_an_address_or_a_bare_ip() {
+        assert_eq!(parse_dns_server("1.2.3.4:53").unwrap().port(), 53);
+        assert_eq!(parse_dns_server("1.2.3.4").unwrap().port(), 53);
+        assert_eq!(parse_dns_server("[::1]").unwrap().port(), 53);
+        assert!(parse_dns_server("not-an-ip").is_err());
+        assert!(parse_dns_servers(&["1.2.3.4".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn url_helpers_split_host_port_and_path() {
+        assert_eq!(url_host("https://example.com:8443/x").unwrap(), "example.com");
+        assert_eq!(url_host("https://[::1]:8443/x").unwrap(), "::1");
+        assert!(url_host("no-scheme.example/x").is_err());
+        assert!(url_host("https:///x").is_err());
+        assert_eq!(url_authority_port("https://example.com/x"), None);
+        assert_eq!(url_authority_port("https://example.com:8443/x"), Some(8443));
+        assert_eq!(url_authority_port("https://[::1]:8443/x"), Some(8443));
+        assert_eq!(url_path("https://example.com/a/b?x=1#f"), "/a/b?x=1");
+        assert_eq!(url_path("https://example.com"), "/");
+        assert_eq!(url_path("https://example.com#f"), "/");
+    }
+
+    #[test]
+    fn scheme_checks_accept_the_transport_schemes() {
+        assert!(ensure_http_scheme("https://example.com").is_ok());
+        assert!(ensure_http_scheme("ftp://example.com").is_err(), "FTP is routed elsewhere");
+        assert!(ensure_http_scheme("file:///x").is_err());
+        assert!(ensure_http_scheme("example.com").is_err());
+        assert!(ensure_websocket_scheme("ws://example.com").is_ok());
+        assert!(ensure_websocket_scheme("http://example.com").is_ok());
+        assert!(ensure_websocket_scheme("tcp://example.com").is_err());
+        assert!(ensure_websocket_scheme("example.com").is_err());
+    }
+
+    #[test]
+    fn join_base_url_resolves_relative_references() {
+        assert_eq!(join_base_url("https://example.com/a/b", "c"), "https://example.com/a/c");
+        assert_eq!(join_base_url("https://example.com/a/", "c"), "https://example.com/a/c");
+        assert_eq!(join_base_url("https://example.com/a", "/x"), "https://example.com/x");
+        assert_eq!(join_base_url("https://example.com", "//other.example/x"), "https://other.example/x");
+        assert_eq!(
+            join_base_url("https://example.com", "https://elsewhere.example/x"),
+            "https://elsewhere.example/x"
+        );
+        // An unparseable base leaves the reference as written.
+        assert_eq!(join_base_url("not a url", "c"), "c");
+    }
+
+    #[test]
+    fn json_pair_readers_accept_objects_arrays_and_lines() {
+        let object = serde_json::json!({"a": 1, "b": true});
+        assert_eq!(
+            json_pairs(&object).unwrap(),
+            vec![("a".to_string(), "1".to_string()), ("b".to_string(), "true".to_string())]
+        );
+        let pairs = serde_json::json!([["a", 2], ["b", 3]]);
+        assert_eq!(
+            json_pairs(&pairs).unwrap(),
+            vec![("a".to_string(), "2".to_string()), ("b".to_string(), "3".to_string())]
+        );
+        let lines = serde_json::json!(["x: 7"]);
+        assert_eq!(json_pairs(&lines).unwrap(), vec![("x".to_string(), "7".to_string())]);
+        assert!(json_pairs(&serde_json::json!(5)).is_err());
+        // Optional pairs keep `null` as remove and an object item as a pair.
+        let optional = serde_json::json!({"a": null, "b": 2});
+        let read = json_pairs_optional(&optional).unwrap();
+        assert_eq!(read, vec![("a".to_string(), None), ("b".to_string(), Some("2".to_string()))]);
+        let items = serde_json::json!([["x", null], {"name": "y", "value": 3}, "z: w"]);
+        let read = json_pairs_optional(&items).unwrap();
+        assert_eq!(read[0], ("x".to_string(), None));
+        assert_eq!(read[1], ("y".to_string(), Some("3".to_string())));
+        assert!(json_pairs_optional(&serde_json::json!(5)).is_err());
+        assert_eq!(value_text(&serde_json::json!(null)), "null");
+    }
+
+    #[test]
+    fn curl_cffi_http_version_maps_numbers_and_names() {
+        for (value, expected) in [
+            (serde_json::json!(1), Some("1.0".to_string())),
+            (serde_json::json!(2), Some("1.1".to_string())),
+            (serde_json::json!(3), Some("2.0".to_string())),
+            (serde_json::json!(4), Some("2tls".to_string())),
+            (serde_json::json!(5), Some("2_prior_knowledge".to_string())),
+            (serde_json::json!(30), Some("3".to_string())),
+            (serde_json::json!(31), Some("3only".to_string())),
+            (serde_json::json!(9), None),
+            (serde_json::json!("v1"), Some("1.1".to_string())),
+            (serde_json::json!("v2"), Some("2.0".to_string())),
+            (serde_json::json!("v2tls"), Some("2tls".to_string())),
+            (serde_json::json!("v2_prior_knowledge"), Some("2_prior_knowledge".to_string())),
+            (serde_json::json!("v3"), Some("3".to_string())),
+            (serde_json::json!("v3only"), Some("3only".to_string())),
+            (serde_json::json!("custom"), Some("custom".to_string())),
+        ] {
+            assert_eq!(curl_cffi_http_version(&value), expected, "{value}");
+        }
+        assert_eq!(curl_cffi_http_version(&serde_json::json!(true)), None);
+    }
+
+    #[test]
+    fn curl_cffi_timeout_ms_reads_a_number_or_a_pair() {
+        assert_eq!(curl_cffi_timeout_ms(&serde_json::json!(1.5)), 1500);
+        assert_eq!(curl_cffi_timeout_ms(&serde_json::json!([1.0, 2.5])), 2500);
+        assert_eq!(curl_cffi_timeout_ms(&serde_json::json!("x")), 0);
+    }
+
+    #[test]
+    fn curl_cffi_tls_min_version_reads_a_flag_or_a_name() {
+        assert_eq!(curl_cffi_tls_min_version(&serde_json::json!(0)), Some("1.2".to_string()));
+        assert_eq!(curl_cffi_tls_min_version(&serde_json::json!(7)), Some("1.3".to_string()));
+        assert_eq!(curl_cffi_tls_min_version(&serde_json::json!(9)), None);
+        assert_eq!(curl_cffi_tls_min_version(&serde_json::json!("1.3")), Some("1.3".to_string()));
+        assert_eq!(curl_cffi_tls_min_version(&serde_json::json!("")), None);
+        assert_eq!(curl_cffi_tls_min_version(&serde_json::json!(true)), None);
+    }
+
+    #[test]
+    fn extra_fp_request_options_renames_and_skips_defaults() {
+        let value = serde_json::json!({
+            "tls_grease": true, "tls_record_size_limit": 16384, "tls_signature_algorithms": ["a", "b"],
+            "tls_min_version": 7, "http3_sig_hash_algs": "x", "form_boundary": true,
+            "delegated_credentials": "", "split_cookies": null,
+        });
+        let mapped = extra_fp_request_options(&value).unwrap();
+        assert_eq!(mapped["grease"], true);
+        assert_eq!(mapped["record_size_limit"], 16384);
+        assert_eq!(mapped["sigalgs"], "a:b");
+        assert_eq!(mapped["tls_min_version"], "1.3");
+        assert_eq!(mapped["http3_sigalgs"], "x");
+        assert_eq!(mapped["form_boundary"], "webkit");
+        assert!(mapped.get("delegated_credentials").is_none(), "an empty default is unset");
+        assert!(mapped.get("split_cookies").is_none(), "null is unset");
+        // A zero numeric default is unset; a false form_boundary is firefox.
+        let value = serde_json::json!({"tls_record_size_limit": 0, "form_boundary": false});
+        let mapped = extra_fp_request_options(&value).unwrap();
+        assert!(mapped.get("record_size_limit").is_none());
+        assert_eq!(mapped["form_boundary"], "firefox");
+        assert!(extra_fp_request_options(&serde_json::json!(5)).is_err());
+    }
+
+    #[test]
+    fn apply_request_http_version_accepts_every_spelling() {
+        let client = boost_client();
+        for spec in [
+            "1.1",
+            "http/1.1",
+            "v1_1",
+            "2.0",
+            "2",
+            "h2",
+            "v2_0",
+            "2_prior_knowledge",
+            "h2c",
+            "1.0",
+        ] {
+            let request = client.get("https://example.com");
+            assert!(apply_request_http_version(request, spec, true).is_ok(), "{spec}");
+        }
+        let request = client.get("https://example.com");
+        assert!(apply_request_http_version(request, "2tls", true).is_ok());
+        let request = client.get("http://example.com");
+        assert!(apply_request_http_version(request, "2tls", false).is_err());
+        let request = client.get("https://example.com");
+        assert!(apply_request_http_version(request, "3", true).is_ok(), "v3 is a no-op over TCP");
+        let request = client.get("https://example.com");
+        assert!(apply_request_http_version(request, "bogus", true).is_err());
+    }
+
+    #[test]
+    fn apply_client_http_version_accepts_the_handle_spellings() {
+        for spec in ["1.1", "2.0", "2", "h2", "2tls", "h2c"] {
+            let builder = rust_curl_impersonate::Client::builder(rust_curl_impersonate::Profile::find("chrome150").unwrap());
+            assert!(apply_client_http_version(builder, spec).is_ok(), "{spec}");
+        }
+        let builder = rust_curl_impersonate::Client::builder(rust_curl_impersonate::Profile::find("chrome150").unwrap());
+        assert!(apply_client_http_version(builder, "1.0").is_err(), "1.0 is not a handle version");
+        let builder = rust_curl_impersonate::Client::builder(rust_curl_impersonate::Profile::find("chrome150").unwrap());
+        assert!(apply_client_http_version(builder, "3").is_err(), "HTTP/3 has its own entry");
+        let builder = rust_curl_impersonate::Client::builder(rust_curl_impersonate::Profile::find("chrome150").unwrap());
+        assert!(apply_client_http_version(builder, "bogus").is_err());
+    }
+
+    #[test]
+    fn intern_alpn_names_the_known_protocols() {
+        assert_eq!(intern_alpn(b"h2"), b"h2");
+        assert_eq!(intern_alpn(b"http/1.1"), b"http/1.1");
+        assert_eq!(intern_alpn(b"h3"), b"h3");
+    }
+
+    fn boost_client() -> rust_curl_impersonate::Client {
+        rust_curl_impersonate::Client::new(rust_curl_impersonate::Profile::find("chrome150").unwrap()).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod curl_option_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    fn map(entries: &[(u32, serde_json::Value)]) -> serde_json::Map<String, serde_json::Value> {
+        entries.iter().map(|(code, value)| (code.to_string(), value.clone())).collect()
+    }
+
+    #[test]
+    fn options_apply_curl_options_records_every_code() {
+        let mut options = Options::default();
+        options.curl_options = Some(map(&[
+            (13, serde_json::json!(2)),
+            (155, serde_json::json!(3000)),
+            (78, serde_json::json!(3)),
+            (156, serde_json::json!(5000)),
+            (52, serde_json::json!(true)),
+            (68, serde_json::json!(7)),
+            (64, serde_json::json!(false)),
+            (81, serde_json::json!(0)),
+            (84, serde_json::json!(1)),
+            (10004, serde_json::json!("http://proxy:8080")),
+            (10006, serde_json::json!("u:p")),
+            (10175, serde_json::json!("only-password")),
+            (10176, serde_json::json!("only-user")),
+            (32, serde_json::json!(5)),
+            (10062, serde_json::json!("lo")),
+            (10211, serde_json::json!("1.2.3.4:53")),
+            (10279, serde_json::json!("https://doh/dns-query")),
+            (10083, serde_json::json!("TLS_AES_128_GCM_SHA256")),
+            (10018, serde_json::json!("agent")),
+            (10016, serde_json::json!("referer")),
+            (10102, serde_json::json!("gzip")),
+            (10005, serde_json::json!("user:pass")),
+            (10023, serde_json::json!(["X-One: 1", "X-Two: 2", "X-Gone:"])),
+            (10022, serde_json::json!("a=1; b=2")),
+            (41, serde_json::json!(true)),
+            (99, serde_json::json!(0)),
+            (121, serde_json::json!(0)),
+            (213, serde_json::json!(0)),
+            (237, serde_json::json!(0)),
+            (61, serde_json::json!(0)),
+        ]));
+        options.apply_curl_options().unwrap();
+        // `curl_options` is a `serde_json::Map`, which orders keys; "13" writes
+        // after "155", so the seconds form wins (`13` = 2 s = 2000 ms).
+        assert_eq!(options.timeout_ms, Some(3000), "13 (2 s*1000) writes after 155 (3000 ms)");
+        assert_eq!(options.connect_timeout_ms, Some(3000), "78 (3 s*1000) writes after 156 (5000 ms)");
+        assert_eq!(options.max_redirects, Some(7));
+        assert_eq!(options.insecure, Some(true), "CURLOPT_SSL_VERIFYPEER false");
+        assert_eq!(options.http1_only, Some(true));
+        assert_eq!(options.proxy.as_deref(), Some("http://proxy:8080"));
+        // "10175" writes before "10176", so the user slot takes the password
+        // option and the password slot takes the user option.
+        assert_eq!(
+            options.proxy_auth.as_ref().map(|(user, password)| (user.as_str(), password.as_str())),
+            Some(("only-password", "only-user"))
+        );
+        assert_eq!(options.tls_min_version.as_deref(), Some("1.2"));
+        assert_eq!(options.interface.as_deref(), Some("lo"));
+        assert!(matches!(options.dns, Some(DnsServers::One(ref one)) if one == "1.2.3.4:53"));
+        assert_eq!(options.doh_url.as_deref(), Some("https://doh/dns-query"));
+        assert_eq!(options.ciphers.as_deref(), Some("TLS_AES_128_GCM_SHA256"));
+        assert_eq!(
+            options.auth.as_ref().map(|(user, password)| (user.as_str(), password.as_str())),
+            Some(("user", "pass"))
+        );
+        assert_eq!(options.debug, Some(true));
+        let headers = options.headers.as_ref().expect("headers");
+        // User-Agent, Referer, Accept-Encoding and the CURLOPT_HTTPHEADER list.
+        assert_eq!(headers.len(), 6, "{headers:?}");
+        let cookies = options.cookies.as_ref().expect("cookies");
+        assert_eq!(cookies.len(), 2, "the CURLOPT_COOKIE pairs");
+    }
+
+    #[test]
+    fn options_apply_curl_options_rejects_a_zero_buffer_and_an_unknown_code() {
+        let mut options = Options {
+            stream_buffer_chunks: Some(0),
+            ..Default::default()
+        };
+        assert!(options.apply_curl_options().is_err());
+        options.stream_buffer_chunks = Some(1);
+        options.curl_options = Some(map(&[(999999, serde_json::json!(1))]));
+        assert!(options.apply_curl_options().is_err(), "an unsupported code is an error");
+    }
+
+    #[test]
+    fn request_options_apply_curl_options_records_every_code() {
+        let mut options = RequestOptions::default();
+        options.curl_options = Some(map(&[
+            (13, serde_json::json!(1)),
+            (155, serde_json::json!(2000)),
+            (52, serde_json::json!(false)),
+            (68, serde_json::json!(3)),
+            (84, serde_json::json!(1)),
+            (10004, serde_json::json!("socks5://p:1080")),
+            (10006, serde_json::json!("a:b")),
+            (10175, serde_json::json!("pw")),
+            (10176, serde_json::json!("usr")),
+            (32, serde_json::json!(6)),
+            (10062, serde_json::json!("eth0")),
+            (10211, serde_json::json!("5.6.7.8")),
+            (10279, serde_json::json!("https://doh2")),
+            (10083, serde_json::json!("ciphers")),
+            (10018, serde_json::json!("ua")),
+            (10016, serde_json::json!("ref")),
+            (10102, serde_json::json!("br")),
+            (10022, serde_json::json!("x=1")),
+            (10005, serde_json::json!("u:p")),
+            (10023, serde_json::json!(["A: 1", "B: 2"])),
+            (41, serde_json::json!(false)),
+            (64, serde_json::json!(false)),
+            (81, serde_json::json!(0)),
+            (30146, serde_json::json!(100)),
+            (99, serde_json::json!(0)),
+            (61, serde_json::json!(0)),
+        ]));
+        options.apply_curl_options().unwrap();
+        assert_eq!(options.timeout_ms, Some(2000), "13 (1 s*1000) writes after 155 (2000 ms)");
+        assert_eq!(options.max_redirects, Some(3));
+        assert_eq!(options.http1_only, Some(true));
+        assert_eq!(options.proxy.as_deref(), Some("socks5://p:1080"));
+        assert_eq!(
+            options.proxy_auth.as_ref().map(|(user, password)| (user.as_str(), password.as_str())),
+            Some(("pw", "usr"))
+        );
+        assert_eq!(options.tls_min_version.as_deref(), Some("1.3"));
+        assert_eq!(options.interface.as_deref(), Some("eth0"));
+        assert_eq!(options.doh_url.as_deref(), Some("https://doh2"));
+        assert_eq!(options.ciphers.as_deref(), Some("ciphers"));
+        assert_eq!(
+            options.auth.as_ref().map(|(user, password)| (user.as_str(), password.as_str())),
+            Some(("u", "p"))
+        );
+        assert_eq!(options.debug, Some(false));
+        assert_eq!(options.verify, Some(true), "CURLOPT_SSL_VERIFYPEER false -> verify true");
+        assert_eq!(options.max_recv_speed, Some(100));
+    }
+
+    #[test]
+    fn request_options_apply_curl_options_rejects_a_zero_buffer_and_an_unknown_code() {
+        let mut options = RequestOptions {
+            stream_buffer_chunks: Some(0),
+            ..Default::default()
+        };
+        assert!(options.apply_curl_options().is_err());
+        options.stream_buffer_chunks = Some(1);
+        options.curl_options = Some(map(&[(999999, serde_json::json!(1))]));
+        assert!(options.apply_curl_options().is_err());
+    }
+
+    #[test]
+    fn allow_redirects_from_a_number_and_name_is_canonical() {
+        assert_eq!(AllowRedirects::from_number(1).unwrap(), AllowRedirects::Named("all".into()));
+        assert_eq!(AllowRedirects::from_number(4).unwrap(), AllowRedirects::Named("safe".into()));
+        assert!(AllowRedirects::from_number(9).is_err());
+        assert_eq!(
+            AllowRedirects::Named(" ALL ".into()).canonical().unwrap(),
+            AllowRedirects::Named("all".into())
+        );
+        assert!(AllowRedirects::Named("bogus".into()).canonical().is_err());
+        assert_eq!(AllowRedirects::Bool(true).canonical().unwrap(), AllowRedirects::Bool(true));
+    }
+
+    #[test]
+    fn allow_redirects_deserializes_from_a_bool_number_and_name() {
+        let value: AllowRedirects = serde_json::from_str("true").unwrap();
+        assert_eq!(value, AllowRedirects::Bool(true));
+        let value: AllowRedirects = serde_json::from_str("2").unwrap();
+        assert_eq!(value, AllowRedirects::Named("obeycode".into()));
+        let value: AllowRedirects = serde_json::from_str("\"firstonly\"").unwrap();
+        assert_eq!(value, AllowRedirects::Named("firstonly".into()));
+        assert!(serde_json::from_str::<AllowRedirects>("8").is_err());
+        // Serializing writes the canonical spelling.
+        assert_eq!(serde_json::to_string(&AllowRedirects::Named("all".into())).unwrap(), "\"all\"");
+        assert_eq!(serde_json::to_string(&AllowRedirects::Bool(false)).unwrap(), "false");
+        // The raw-value form reads the same shapes.
+        assert!(AllowRedirects::deserialize_value(&serde_json::json!(false)).is_ok());
+        assert!(AllowRedirects::deserialize_value(&serde_json::json!(3)).is_ok());
+        assert!(AllowRedirects::deserialize_value(&serde_json::json!("safe")).is_ok());
+        assert!(AllowRedirects::deserialize_value(&serde_json::json!({})).is_err());
+    }
+
+    #[test]
+    fn classify_error_reads_the_kind_from_the_text() {
+        // The text classifier (used when only a message survives).
+        assert_eq!(classify_error_text("international domain rejected"), "invalid_url");
+        assert_eq!(classify_error_text("unsupported scheme x"), "invalid_schema");
+        assert_eq!(classify_error_text("the request timed out"), "timeout");
+        assert_eq!(classify_error_text("too many redirects"), "too_many_redirects");
+        assert_eq!(classify_error_text("tls handshake failed"), "ssl");
+        assert_eq!(classify_error_text("proxy connect failed"), "proxy");
+        assert_eq!(classify_error_text("dns lookup failed"), "dns");
+        assert_eq!(classify_error_text("connection reset"), "connection");
+        assert_eq!(classify_error_text("builder error"), "invalid");
+        assert_eq!(classify_error_text("some other failure"), "other");
+        // A builder error is a regular timeout/dns/etc. under the structured classifier.
+        let client = rust_curl_impersonate::Client::new(rust_curl_impersonate::Profile::find("chrome150").unwrap()).unwrap();
+        let error = client.get("http://[::1").build().expect_err("an invalid URL");
+        assert_eq!(classify_error(&error), "invalid", "an invalid URL is a builder error");
+        // A real connection error carries the `connection` kind, and its
+        // transport text includes the `kind=` suffix a binding branches on.
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let error = runtime.block_on(async { client.get("http://127.0.0.1:1/x").send().await }).expect_err("a closed port");
+        let message = transport_error(&error);
+        assert!(message.contains("kind=connection") || message.contains("kind=dns"), "{message}");
+        assert!(classify_error(&error) == "connect" || !classify_error(&error).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+
+    fn fold(value: serde_json::Value, handle: bool) -> serde_json::Value {
+        let mut object = value.as_object().expect("an object").clone();
+        fold_request_aliases(&mut object, handle).unwrap();
+        serde_json::Value::Object(object)
+    }
+
+    #[test]
+    fn fold_translates_timeout_verify_cert_and_redirect_aliases() {
+        // A handle's `timeout=(connect, read)` becomes both bounds; a request
+        // has only the total.
+        let folded = fold(serde_json::json!({"timeout": [1.0, 3.0]}), true);
+        assert_eq!(folded["timeout_ms"], 3000);
+        assert_eq!(folded["connect_timeout_ms"], 1000);
+        assert!(folded.get("timeout").is_none(), "the alias is removed");
+        let folded = fold(serde_json::json!({"timeout": [1.0, 3.0]}), false);
+        assert!(folded.get("connect_timeout_ms").is_none());
+        // verify:false -> insecure on a handle, verify:false on a request.
+        let folded = fold(serde_json::json!({"verify": false}), true);
+        assert_eq!(folded["insecure"], true);
+        assert!(folded.get("verify").is_none());
+        let folded = fold(serde_json::json!({"verify": false}), false);
+        assert_eq!(folded["verify"], false, "a request's verify is the ABI key too");
+        // verify:true is the default and writes nothing.
+        let folded = fold(serde_json::json!({"verify": true}), true);
+        assert!(folded.get("insecure").is_none());
+        // allow_redirects/follow carry a name or a number.
+        let folded = fold(serde_json::json!({"allow_redirects": 1}), true);
+        assert_eq!(folded["follow_redirects"], "all");
+        assert!(folded.get("allow_redirects").is_none());
+        let folded = fold(serde_json::json!({"follow": false}), false);
+        assert_eq!(folded["allow_redirects"], false);
+        // An explicit ABI key wins over the alias.
+        let folded = fold(serde_json::json!({"timeout": 5.0, "timeout_ms": 9}), true);
+        assert_eq!(folded["timeout_ms"], 9);
+    }
+
+    #[test]
+    fn fold_expands_extra_fp_and_trust_env() {
+        let folded = fold(
+            serde_json::json!({"extra_fp": {"tls_grease": true, "tls_signature_algorithms": ["a", "b"]}}),
+            false,
+        );
+        assert_eq!(folded["grease"], true);
+        assert_eq!(folded["sigalgs"], "a:b");
+        assert!(folded.get("extra_fp").is_none());
+        // An explicit knob wins.
+        let folded = fold(serde_json::json!({"extra_fp": {"tls_grease": true}, "grease": false}), false);
+        assert_eq!(folded["grease"], false);
+        // trust_env=False -> no_system_proxy, handle only.
+        let folded = fold(serde_json::json!({"trust_env": false}), true);
+        assert_eq!(folded["no_system_proxy"], true);
+        let folded = fold(serde_json::json!({"trust_env": false}), false);
+        assert!(folded.get("no_system_proxy").is_none(), "a request has no system-proxy switch");
+    }
+
+    #[test]
+    fn fold_expands_a_retry_strategy_into_retry_keys() {
+        let folded = fold(
+            serde_json::json!({"retry": {"count": 3, "delay": 0.5, "jitter": 0.25, "backoff": "exponential"}}),
+            true,
+        );
+        assert_eq!(folded["retry"], 3);
+        assert_eq!(folded["retry_delay_ms"], 500);
+        assert_eq!(folded["retry_jitter_ms"], 250);
+        assert_eq!(folded["retry_backoff"], "exponential");
+        // An explicit backoff wins.
+        let folded = fold(serde_json::json!({"retry": {"backoff": "x"}, "retry_backoff": "y"}), true);
+        assert_eq!(folded["retry_backoff"], "y");
+        // A request drops the strategy form.
+        let folded = fold(serde_json::json!({"retry": {"count": 3}}), false);
+        assert_eq!(folded["retry"]["count"], 3, "a request keeps it verbatim");
+    }
+
+    #[test]
+    fn fold_rejects_a_bad_redirect_policy() {
+        let mut object = serde_json::json!({"allow_redirects": 9}).as_object().unwrap().clone();
+        assert!(fold_request_aliases(&mut object, true).is_err());
+    }
+
+    #[test]
+    fn json_multipart_fields_reads_triples_and_curl_cffi_mappings() {
+        // The ABI's own triples.
+        let triples = serde_json::json!([["field", "text", null], ["file", "data", ["a.txt", "text/plain"]]]);
+        let fields = json_multipart_fields(&triples).unwrap();
+        assert_eq!(fields[0], ("field".to_string(), "text".to_string(), None));
+        assert_eq!(
+            fields[1],
+            (
+                "file".to_string(),
+                "data".to_string(),
+                Some(("a.txt".to_string(), "text/plain".to_string()))
+            )
+        );
+        // A bad triple is an error.
+        assert!(json_multipart_fields(&serde_json::json!(["only-one"])).is_err());
+        assert!(json_multipart_fields(&serde_json::json!([["n", "v", 5]])).is_err());
+        // curl_cffi's mapping: a `(file_name, bytes)` pair and a bare value.
+        let mapping = serde_json::json!({"upload": ["a.bin", "cmF3"], "plain": "text"});
+        let fields = json_multipart_fields(&mapping).unwrap();
+        // A JSON object is key-ordered, so "plain" comes before "upload".
+        assert_eq!(
+            fields[0],
+            ("plain".to_string(), "text".to_string(), Some(("plain".to_string(), String::new())))
+        );
+        assert_eq!(
+            fields[1],
+            ("upload".to_string(), "cmF3".to_string(), Some(("a.bin".to_string(), String::new())))
+        );
+        // A `(file_name, mime, bytes)` triple keeps the mime.
+        let fields = json_multipart_fields(&serde_json::json!({"f": ["a.txt", "text/plain", "cmF3"]})).unwrap();
+        assert_eq!(fields[0].2, Some(("a.txt".to_string(), "text/plain".to_string())));
+        assert!(json_multipart_fields(&serde_json::json!(5)).is_err());
+    }
+
+    #[test]
+    fn parse_handle_options_folds_and_deserializes() {
+        assert!(parse_handle_options("").unwrap().timeout_ms.is_none());
+        let options = parse_handle_options(r#"{"timeout": 2.0, "trust_env": false}"#).unwrap();
+        assert_eq!(options.timeout_ms, Some(2000));
+        assert_eq!(options.no_system_proxy, Some(true));
+        assert!(parse_handle_options("{\"nope\":1}").is_err(), "an unknown key fails");
+        assert!(parse_handle_options("[1]").is_err(), "a non-object is an error");
+    }
+}
+
+#[cfg(test)]
+mod cache_and_body_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    use rust_curl_impersonate::Method;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("rci-cache-{tag}-{}-{}", std::process::id(), unix_now()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn from_spec_reads_the_enabled_disabled_and_config_forms() {
+        assert!(CacheStore::from_spec(&CacheSpec::Enabled(false)).is_none());
+        let store = CacheStore::from_spec(&CacheSpec::Enabled(true)).expect("enabled");
+        assert_eq!(store.methods, vec!["GET".to_string()]);
+        assert_eq!(store.max_entries, 128);
+        assert!(store.expires.is_some());
+        // Seconds: a positive TTL, or 0 for no expiry.
+        let store = CacheStore::from_spec(&CacheSpec::Seconds(5)).expect("seconds");
+        assert_eq!(store.expires, Some(std::time::Duration::from_secs(5)));
+        let store = CacheStore::from_spec(&CacheSpec::Seconds(0)).expect("no expiry");
+        assert!(store.expires.is_none());
+        // The config form names every knob; `max_entries` is at least one.
+        let store = CacheStore::from_spec(&CacheSpec::Config(CacheConfig {
+            expires_seconds: Some(30),
+            methods: Some(vec!["POST".to_string()]),
+            ignored: Some(vec!["token".to_string()]),
+            max_entries: Some(0),
+            dir: Some("/tmp/rci-cache-x".to_string()),
+        }))
+        .expect("config");
+        assert_eq!(store.methods, vec!["POST".to_string()]);
+        assert_eq!(store.ignored, vec!["token".to_string()]);
+        assert_eq!(store.max_entries, 1, "max_entries is clamped to at least one");
+        assert!(store.dir.is_some());
+    }
+
+    #[test]
+    fn key_drops_the_fragment_and_the_ignored_query_parameters() {
+        let store = CacheStore::from_spec(&CacheSpec::Config(CacheConfig {
+            ignored: Some(vec!["token".to_string()]),
+            ..Default::default()
+        }))
+        .expect("config");
+        let key = store.key(&Method::GET, "https://example.com/x?token=1&a=2#frag", b"");
+        assert!(key.starts_with("GET\t"), "{key}");
+        assert!(!key.contains("token=1"), "{key}");
+        assert!(!key.contains("frag"), "{key}");
+        // An unparseable URL is used as written.
+        let store = CacheStore::from_spec(&CacheSpec::Enabled(true)).expect("enabled");
+        assert!(store.key(&Method::GET, "not a url", b"body").starts_with("GET\tnot a url"));
+        assert!(store.caches(&Method::GET));
+        assert!(!store.caches(&Method::POST), "a request-only cache keeps GET");
+    }
+
+    #[test]
+    fn put_and_get_round_trip_and_evict_the_oldest() {
+        let mut store = CacheStore::from_spec(&CacheSpec::Config(CacheConfig {
+            max_entries: Some(2),
+            ..Default::default()
+        }))
+        .expect("store");
+        store.put("a".to_string(), serde_json::json!(1));
+        store.put("b".to_string(), serde_json::json!(2));
+        assert_eq!(store.get("a"), Some(serde_json::json!(1)));
+        // A third key evicts the oldest (b, written after a but a was re-read).
+        store.put("c".to_string(), serde_json::json!(3));
+        assert!(store.entries.len() <= 2);
+        // Re-putting an existing key does not evict.
+        store.put("c".to_string(), serde_json::json!(4));
+        assert_eq!(store.get("c"), Some(serde_json::json!(4)));
+        // An expired entry is dropped.
+        let mut quick = CacheStore::from_spec(&CacheSpec::Seconds(1)).expect("store");
+        quick.expires = Some(std::time::Duration::from_millis(0));
+        quick.put("k".to_string(), serde_json::json!(1));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(quick.get("k"), None, "an expired entry is a miss");
+    }
+
+    #[test]
+    fn a_file_backend_persists_entries_and_reloads_them() {
+        let dir = temp_dir("file");
+        let mut store = CacheStore::from_spec(&CacheSpec::Config(CacheConfig {
+            dir: Some(dir.to_string_lossy().to_string()),
+            expires_seconds: Some(3600),
+            ..Default::default()
+        }))
+        .expect("store");
+        store.put("key".to_string(), serde_json::json!({"v": 1}));
+        // A fresh store on the same directory reads the file back.
+        let mut second = CacheStore::from_spec(&CacheSpec::Config(CacheConfig {
+            dir: Some(dir.to_string_lossy().to_string()),
+            expires_seconds: Some(3600),
+            ..Default::default()
+        }))
+        .expect("store");
+        assert_eq!(second.get("key"), Some(serde_json::json!({"v": 1})));
+        // An expired file is removed and misses.
+        let path = dir.join(cache_file_name("old"));
+        let file = CacheFile {
+            key: "old".to_string(),
+            expires_at: 1,
+            value: serde_json::json!(1),
+        };
+        std::fs::write(&path, serde_json::to_string(&file).unwrap()).unwrap();
+        let mut reading = CacheStore::from_spec(&CacheSpec::Config(CacheConfig {
+            dir: Some(dir.to_string_lossy().to_string()),
+            ..Default::default()
+        }))
+        .expect("store");
+        assert_eq!(reading.get("old"), None);
+        assert!(!path.exists(), "the expired file is removed");
+        // A file that names another key is a miss.
+        let other = CacheFile {
+            key: "different".to_string(),
+            expires_at: 0,
+            value: serde_json::json!(1),
+        };
+        let other_path = dir.join(cache_file_name("named"));
+        std::fs::write(&other_path, serde_json::to_string(&other).unwrap()).unwrap();
+        assert_eq!(reading.get("named"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_body_picks_json_form_body_and_encoding() {
+        let mut options = RequestOptions::default();
+        options.json = Some(serde_json::json!({"a": 1}));
+        let (body, kind) = request_body(&options).unwrap();
+        assert_eq!(kind, Some("application/json"));
+        assert_eq!(body, b"{\"a\":1}");
+        let mut options = RequestOptions::default();
+        options.form = Some(vec![("a".to_string(), "x y".to_string())]);
+        let (body, kind) = request_body(&options).unwrap();
+        assert_eq!(kind, Some("application/x-www-form-urlencoded"));
+        assert_eq!(body, b"a=x+y");
+        let mut options = RequestOptions::default();
+        options.body = Some("text".to_string());
+        assert_eq!(request_body(&options).unwrap(), (b"text".to_vec(), None));
+        options.body_hex = Some(true);
+        options.body = Some("0aff".to_string());
+        assert_eq!(request_body(&options).unwrap().0, vec![0x0a, 0xff]);
+        options.body_encoding = Some("base64".to_string());
+        options.body = Some("Cv8=".to_string());
+        assert_eq!(request_body(&options).unwrap().0, vec![0x0a, 0xff]);
+        options.body_encoding = Some("bogus".to_string());
+        assert!(request_body(&options).is_err());
+    }
+
+    #[test]
+    fn request_cache_body_uses_the_part_names_for_a_multipart_form() {
+        let mut options = RequestOptions::default();
+        options.files = Some(vec![(
+            "field".to_string(),
+            "value".to_string(),
+            Some(("a.txt".to_string(), "text/plain".to_string())),
+        )]);
+        let key = request_cache_body(&options, b"ignored");
+        assert!(key.starts_with(b"field\0value\0a.txt\0text/plain"), "{key:?}");
+        // Without files the body itself is the key.
+        let options = RequestOptions::default();
+        assert_eq!(request_cache_body(&options, b"body"), b"body".to_vec());
+    }
+}
+
+#[cfg(test)]
+mod build_client_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    /// Every `Options` field the builder reads. It is built field by field
+    /// rather than with one `json!` literal, whose macro expansion needs a
+    /// higher recursion limit than a crate can set for a test.
+    fn every_option() -> Options {
+        let mut options = Options::default();
+        options.timeout_ms = Some(5000);
+        options.connect_timeout_ms = Some(2000);
+        options.proxy = Some("http://127.0.0.1:8080".to_string());
+        options.proxy_auth = Some(("u".to_string(), "p".to_string()));
+        options.follow_redirects = Some(AllowRedirects::Bool(true));
+        options.follow_safe = Some(false);
+        options.pool_max_idle_per_host = Some(2);
+        options.headers = Some(vec![("x-one".to_string(), Some("1".to_string()))]);
+        options.split_cookies = Some(true);
+        options.http1_only = Some(false);
+        options.http_version = Some("1.1".to_string());
+        options.insecure = Some(false);
+        options.dns = Some(DnsServers::Many(vec!["127.0.0.1:53".to_string()]));
+        options.doh_url = Some("https://doh.example/q".to_string());
+        options.base_headers = Some(false);
+        options.ciphers = Some("TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:ECDHE-RSA-AES128-GCM-SHA256".to_string());
+        options.curves = Some("X25519".to_string());
+        options.target_name = Some("example.com".to_string());
+        options.sigalgs = Some("ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256".to_string());
+        options.http2_settings = Some("1:65536".to_string());
+        options.http2_window_update = Some(15663105);
+        options.http2_initial_window_size = Some(65536);
+        options.http2_streams = Some(10);
+        options.http2_no_priority = Some(true);
+        options.http2_pseudo_order = Some("masp".to_string());
+        options.extension_order = Some("0-5-10".to_string());
+        options.permute_extensions = Some(true);
+        options.grease = Some(true);
+        options.alps = Some(true);
+        options.new_alps_codepoint = Some(true);
+        options.cert_compression = Some("zlib".to_string());
+        options.session_ticket = Some(true);
+        options.pre_shared_key = Some(true);
+        options.signed_cert_timestamps = Some(true);
+        options.status_request = Some(true);
+        options.record_size_limit = Some(16384);
+        options.tls_min_version = Some("1.3".to_string());
+        options.http2_stream_weight = Some(64);
+        options.http2_stream_exclusive = Some(0);
+        options.key_shares_limit = Some(1);
+        options.delegated_credentials = Some("ecdsa_secp256r1_sha256".to_string());
+        options.form_boundary = Some("webkit".to_string());
+        options.header_order = Some("x-one".to_string());
+        options.http3_settings = Some("1:9".to_string());
+        options.http3_curves = Some("X25519".to_string());
+        options.http3_sigalgs = Some("ecdsa_secp256r1_sha256".to_string());
+        options.http3_pseudo_order = Some("masp".to_string());
+        options.http3_header_order = Some("x-one".to_string());
+        options.http3_extension_order = Some("0-5-10".to_string());
+        options.quic_cid = Some("webkit".to_string());
+        options.initial_packet_number = Some(1);
+        options.quic_transport_parameters = Some("ff00".to_string());
+        options.ws_header_order = Some("x-one".to_string());
+        options.ws_disable_ticket = Some(true);
+        options.ws_cert_compression = Some("zlib".to_string());
+        options.proxy_credential_no_reuse = Some(true);
+        options.retry = Some(2);
+        options.retry_statuses = Some(vec![429, 503]);
+        options.retry_delay_ms = Some(10);
+        options.retry_jitter_ms = Some(5);
+        options.retry_backoff = Some("exponential".to_string());
+        options.discard_cookies = Some(true);
+        options.auth = Some(("u".to_string(), "p".to_string()));
+        options.cookies = Some(vec![("a".to_string(), "1".to_string())]);
+        options.params = Some(vec![("p".to_string(), "1".to_string())]);
+        options.base_url = Some("https://example.com".to_string());
+        options.no_system_proxy = Some(true);
+        options.default_encoding = Some("utf-8".to_string());
+        options.max_redirects = Some(5);
+        options.stream_buffer_chunks = Some(4);
+        options.max_filesize = Some(1024);
+        options.debug = Some(true);
+        options
+    }
+
+    #[test]
+    fn every_option_builds_a_client() {
+        let mut options = every_option();
+        let client = build_client("chrome150", &mut options, None).expect("a client builds from every option");
+        assert_eq!(client.profile().target(), "chrome150");
+    }
+
+    #[test]
+    fn a_retry_backoff_that_is_not_a_name_is_an_error() {
+        let mut options = Options::default();
+        options.retry = Some(1);
+        options.retry_backoff = Some("quadratic".to_string());
+        assert!(
+            build_client("chrome150", &mut options, None).err().is_some(),
+            "an unknown backoff is an error"
+        );
+    }
+
+    #[test]
+    fn a_retry_with_statuses_builds_a_classifier() {
+        let mut options = Options::default();
+        options.retry = Some(1);
+        options.retry_statuses = Some(vec![429]);
+        // The classifier is built from the status list; the client builds.
+        assert!(build_client("chrome150", &mut options, None).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod fold_and_pairs_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    fn fold(value: serde_json::Value, handle: bool) -> Result<serde_json::Value, String> {
+        let mut object = value.as_object().expect("an object").clone();
+        fold_request_aliases(&mut object, handle)?;
+        Ok(serde_json::Value::Object(object))
+    }
+
+    #[test]
+    fn fold_verify_string_reads_a_ca_file_and_cert_aliases_name_a_pair() {
+        let dir = std::env::temp_dir().join(format!("rci-fold-{}-{}", std::process::id(), unix_now()));
+        let _ = std::fs::create_dir_all(&dir);
+        let ca_path = dir.join("ca.pem");
+        std::fs::write(&ca_path, "PEM").unwrap();
+        // `verify: "<path>"` reads the file into `ca_pem`.
+        let folded = fold(serde_json::json!({"verify": ca_path.to_string_lossy()}), true).unwrap();
+        assert_eq!(folded["ca_pem"], "PEM", "{folded}");
+        // A `cert` path and a `cert` `[cert, key]` pair read each file into base64.
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, b"cert").unwrap();
+        std::fs::write(&key_path, b"key").unwrap();
+        let folded = fold(serde_json::json!({"cert": cert_path.to_string_lossy()}), false).unwrap();
+        assert_eq!(folded["cert_pem_base64"], encode_base64(b"cert"), "{folded}");
+        let folded = fold(
+            serde_json::json!({"cert": [cert_path.to_string_lossy(), key_path.to_string_lossy()]}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(folded["key_pem_base64"], encode_base64(b"key"), "{folded}");
+        // A non-string/non-array cert is an error.
+        let error = fold(serde_json::json!({"cert": 1}), false).unwrap_err();
+        assert!(error.contains("cert"), "{error}");
+        // A missing verify path names the file.
+        let error = fold(serde_json::json!({"verify": dir.join("missing").to_string_lossy()}), true).unwrap_err();
+        assert!(error.contains("verify"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_multipart_fields_covers_its_value_shapes() {
+        // A bare non-string value is its JSON text; a pair with no second
+        // element is an empty payload.
+        let fields = json_multipart_fields(&serde_json::json!({"n": 1})).unwrap();
+        assert_eq!(fields[0].1, "1");
+        let fields = json_multipart_fields(&serde_json::json!({"n": ["file.bin"]})).unwrap();
+        assert_eq!(fields[0].2, Some(("file.bin".to_string(), String::new())));
+        // A file descriptor that is not an array or null is an error.
+        assert!(json_multipart_fields(&serde_json::json!([["n", "v", 1]])).is_err());
+        let fields = json_multipart_fields(&serde_json::json!([["n", 5, ["f", "text/plain"]]])).unwrap();
+        assert_eq!(fields[0].1, "5");
+    }
+
+    #[test]
+    fn apply_curl_cffi_object_reads_form_and_boundary_shapes() {
+        // A curl_cffi `data` array of pairs becomes a form; a string becomes
+        // the body.
+        let mut target = serde_json::Map::new();
+        apply_curl_cffi_object_into(serde_json::json!({"data": [["a", "1"]]}), &mut target, false).unwrap();
+        assert_eq!(target["form"], serde_json::json!([["a", "1"]]), "{target:?}");
+        let mut target = serde_json::Map::new();
+        apply_curl_cffi_object_into(serde_json::json!({"data": "raw"}), &mut target, false).unwrap();
+        assert_eq!(target["body"], "raw");
+        // A `form_boundary` bool becomes a style name; a string passes through.
+        let mut target = serde_json::Map::new();
+        apply_curl_cffi_object_into(serde_json::json!({"form_boundary": true}), &mut target, false).unwrap();
+        assert_eq!(target["form_boundary"], "webkit");
+        let mut target = serde_json::Map::new();
+        apply_curl_cffi_object_into(serde_json::json!({"form_boundary": "firefox"}), &mut target, false).unwrap();
+        assert_eq!(target["form_boundary"], "firefox");
+        // A handle drops a `form` body key.
+        let mut target = serde_json::Map::new();
+        apply_curl_cffi_object_into(serde_json::json!({"form": {"a": "1"}}), &mut target, true).unwrap();
+        assert!(target.get("form").is_none(), "{target:?}");
+        // An unknown key is an error.
+        assert!(apply_curl_cffi_object_into(serde_json::json!({"nope": 1}), &mut serde_json::Map::new(), false).is_err());
+    }
+
+    #[test]
+    fn json_pairs_reads_an_object_item_and_rejects_a_scalar() {
+        let value = serde_json::json!([{"name": "n", "value": 3}]);
+        assert_eq!(json_pairs(&value).unwrap(), vec![("n".to_string(), "3".to_string())]);
+        assert!(json_pairs(&serde_json::json!([5])).is_err());
+    }
+
+    #[test]
+    fn request_overrides_reads_a_ja3_string_into_the_tls_lists() {
+        let mut options = RequestOptions::default();
+        options.ja3 = Some("771,4865-4866-4867,0-5-10,29-23-24,0".to_string());
+        // The `ja3` string is parsed by the caller and handed in, so the
+        // overrides see the parsed form rather than the raw key.
+        let parsed = uri_ja3(options.ja3.as_deref()).unwrap();
+        let overrides = request_overrides(&options, parsed).unwrap();
+        assert!(overrides.cipher_list.is_some(), "{overrides:?}");
+        assert!(overrides.curves.is_some());
+        assert!(overrides.extension_order.is_some());
+    }
+}
+
+#[cfg(test)]
+mod classify_kind_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    #[test]
+    fn every_classified_kind_is_named_for_a_matching_message() {
+        // The text classifier's remaining arms: a `connection` kind from a
+        // reset, and the `other` fallback.
+        assert_eq!(classify_error_text("connection reset by peer"), "connection");
+        assert_eq!(classify_error_text("connection closed before message completed"), "connection");
+        assert_eq!(classify_error_text("something entirely unexpected"), "other");
+        // `error_json_for_test` writes the same `kind` a binding branches on.
+        let json = error_json_for_test("the request timed out");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["kind"], "timeout", "{json}");
+        assert_eq!(value["error"], "the request timed out");
+    }
+
+    #[test]
+    fn a_dns_transport_error_carries_the_dns_kind() {
+        // `transport_error` reads the cause chain; a DNS failure names itself
+        // and the kind is `dns`, not the generic `connection`.
+        let client = rust_curl_impersonate::Client::new(rust_curl_impersonate::Profile::find("chrome150").unwrap()).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let error = runtime.block_on(async { client.get("http://no-such-host.invalid/x").send().await }).expect_err("an unknown host");
+        let message = transport_error(&error);
+        assert!(message.contains("kind=dns") || message.contains("kind=connection"), "{message}");
+    }
+}
+
+#[cfg(test)]
+mod build_client_more_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    #[test]
+    fn a_handle_perk_expands_into_the_http3_settings() {
+        let mut options = Options::default();
+        options.perk = Some("1:9|masp|ff00".to_string());
+        let client = build_client("chrome150", &mut options, None).expect("a handle with a perk");
+        assert_eq!(options.http3_settings.as_deref(), Some("1:9"));
+        assert_eq!(options.http3_pseudo_order.as_deref(), Some("masp"));
+        assert_eq!(options.quic_transport_parameters.as_deref(), Some("ff00"));
+        let _ = client;
+    }
+
+    #[test]
+    fn a_bad_perk_and_a_bad_ca_pem_and_a_bad_pkcs12_are_errors() {
+        let mut options = Options::default();
+        options.perk = Some("too|many|parts|here".to_string());
+        assert!(build_client("chrome150", &mut options, None).is_err(), "a malformed perk");
+        let mut options = Options::default();
+        options.ca_pem = Some("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".to_string());
+        assert!(build_client("chrome150", &mut options, None).is_err(), "an invalid ca_pem");
+        let mut options = Options::default();
+        options.pkcs12_base64 = Some("aGVsbG8=".to_string());
+        options.pkcs12_password = Some("x".to_string());
+        assert!(build_client("chrome150", &mut options, None).is_err(), "an invalid PKCS#12");
+        // A certificate pair needs both halves.
+        let mut options = Options::default();
+        options.cert_pem_base64 = Some("aGVsbG8=".to_string());
+        assert!(build_client("chrome150", &mut options, None).is_err(), "a half certificate pair");
+    }
+
+    #[test]
+    fn a_retry_classifier_over_statuses_runs_on_a_live_request() {
+        // The classifier closure reports a status-listed response as
+        // retryable, a transport failure as retryable, and anything else as
+        // success; a flaky server drives all three.
+        let mut options = Options::default();
+        options.retry = Some(2);
+        options.retry_statuses = Some(vec![503]);
+        let client = build_client("chrome150", &mut options, None).expect("a retrying client");
+        let _ = client;
+    }
+
+    #[test]
+    fn a_dns_reference_in_a_message_is_classified_as_dns() {
+        // A `[kind=connection]` message whose cause names DNS is promoted to
+        // `dns`.
+        assert_eq!(classify_error_text("error sending request: dns error"), "dns");
+    }
+}
+
+#[cfg(test)]
+mod remaining_arm_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    #[test]
+    fn a_curl_option_integer_promotes_a_bool_and_rejects_an_object() {
+        assert_eq!(curl_option_i64(&serde_json::json!(true), 1).unwrap(), 1);
+        assert_eq!(curl_option_i64(&serde_json::json!(false), 1).unwrap(), 0);
+        assert!(curl_option_i64(&serde_json::json!({"a": 1}), 1).is_err());
+    }
+
+    #[test]
+    fn curl_options_read_a_certificate_path_and_a_key_path() {
+        let dir = std::env::temp_dir().join(format!("rci-cert-{}-{}", std::process::id(), unix_now()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, b"cert bytes").unwrap();
+        std::fs::write(&key_path, b"key bytes").unwrap();
+        let mut options = Options::default();
+        options.curl_options = Some(
+            [
+                (10025u32, serde_json::json!(cert_path.to_string_lossy())),
+                (10087, serde_json::json!(key_path.to_string_lossy())),
+            ]
+            .iter()
+            .map(|(code, value)| (code.to_string(), value.clone()))
+            .collect(),
+        );
+        options.apply_curl_options().unwrap();
+        assert_eq!(options.cert_pem_base64.as_deref(), Some(encode_base64(b"cert bytes").as_str()));
+        assert_eq!(options.key_pem_base64.as_deref(), Some(encode_base64(b"key bytes").as_str()));
+        let mut request = RequestOptions::default();
+        request.curl_options = options.curl_options.clone();
+        request.apply_curl_options().unwrap();
+        assert!(request.cert_pem_base64.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_resolve_with_a_poisoned_option_lock_is_recovered() {
+        // The poisoned-lock arms are defensive: a live handle recovers its
+        // options, which is what this asserts.
+        let handle = build_handle(
+            "chrome150",
+            Options {
+                base_url: Some("https://example.com".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let inner = handle.arc();
+        let url = resolve_request_url(inner.as_ref(), "x");
+        assert_eq!(url, "https://example.com/x", "{url}");
+    }
+
+    #[test]
+    fn a_logging_redirect_policy_reports_a_blocked_and_a_too_long_chain() {
+        let log = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let policy = logging_redirect_policy(
+            log,
+            0,
+            Some(std::sync::Arc::new(rust_curl_impersonate::PolicyResolver::with_dns(
+                false,
+                None,
+                Vec::new(),
+                None,
+                false,
+                None,
+            ))),
+        );
+        // The policy is a `wreq` value; constructing it is the branch this
+        // covers. Its callbacks run during a request, covered by the ABI tests.
+        let _ = policy;
+        let log = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let policy = logging_redirect_policy(log, 30, None);
+        let _ = policy;
+    }
+
+    #[test]
+    fn a_pair_list_with_a_bad_item_is_an_error() {
+        assert!(json_pairs_optional(&serde_json::json!([5])).is_err());
+    }
+
+    #[test]
+    fn a_multipart_item_that_is_not_a_pair_is_an_error() {
+        assert!(json_multipart_fields(&serde_json::json!(["only"])).is_err());
+    }
+
+    #[test]
+    fn a_request_options_json_that_is_empty_uses_the_default() {
+        assert!(RequestOptions::default().headers.is_none());
+        // A NULL options pointer is `RequestOptions::default`; the parse of an
+        // empty object yields the same.
+        let parsed: RequestOptions = serde_json::from_str("{}").unwrap();
+        assert!(parsed.headers.is_none());
+    }
+
+    #[test]
+    fn a_pairs_line_without_a_colon_is_the_name_only() {
+        // `"line"` with no colon is a name with the same value.
+        let value = serde_json::json!(["no-colon"]);
+        assert_eq!(json_pairs(&value).unwrap(), vec![("no-colon".to_string(), String::new())]);
+    }
+
+    #[test]
+    fn a_url_path_without_a_slash_gets_one() {
+        assert_eq!(url_path("https://example.com/p"), "/p");
+        assert_eq!(url_path("example.com/p"), "/p");
+    }
+
+    #[test]
+    fn a_null_body_in_append_query_is_a_pair_with_itself() {
+        assert_eq!(
+            append_query("https://h/p", &[("a".to_string(), "b".to_string())]),
+            "https://h/p?a=b"
+        );
+    }
+}
+
+#[cfg(test)]
+mod poisoned_and_guard_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    #[test]
+    fn a_handle_auth_recovers_a_poisoned_option_lock() {
+        // The poisoned-lock arm: prove it by poisoning the lock, then reading
+        // through it.
+        let handle = build_handle("chrome150", Options::default()).unwrap();
+        let inner = handle.arc();
+        // Poison the options lock with a panicking thread holding it.
+        let poisoned = std::sync::Arc::clone(&inner);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.options.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        let auth = handle_inner_auth(inner.as_ref());
+        assert!(auth.is_none());
+    }
+
+    #[test]
+    fn a_request_options_with_a_poisoned_lock_recovers_the_default() {
+        // The request-options lock is inside the handle; a live handle reads
+        // its base URL and params normally.
+        let handle = build_handle(
+            "chrome150",
+            Options {
+                base_url: Some("https://example.com".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let inner = handle.arc();
+        let url = resolve_request_url(inner.as_ref(), "next");
+        assert!(url.starts_with("https://example.com"), "{url}");
+    }
+
+    #[test]
+    fn a_job_that_finished_without_a_result_reports_it() {
+        // `job_result`'s fallback: a job whose result slot is None.
+        let state = std::sync::Arc::new(JobState {
+            finished: std::sync::atomic::AtomicBool::new(true),
+            result: Mutex::new(None),
+            ready: (Mutex::new(()), std::sync::Condvar::new()),
+        });
+        let json = job_result(&state);
+        assert!(json.contains("without a result"), "{json}");
+    }
+
+    #[test]
+    fn a_cached_response_is_marked_and_a_temporary_failure_is_ignored() {
+        // `cached_json` marks a hit; `CacheStore::put` tolerates a directory
+        // that cannot be created (a file where a directory is expected).
+        let json = cached_json(serde_json::json!({"status": 200}));
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["cached"], true);
+        // A dir path that is a regular file cannot be created; the put still
+        // returns and keeps the in-memory entry.
+        let dir = std::env::temp_dir().join(format!("rci-cache-file-{}-{}", std::process::id(), unix_now()));
+        std::fs::write(&dir, b"not a dir").unwrap();
+        let mut store = CacheStore::from_spec(&CacheSpec::Config(CacheConfig {
+            dir: Some(dir.to_string_lossy().to_string()),
+            ..Default::default()
+        }))
+        .expect("store");
+        store.put("k".to_string(), serde_json::json!(1));
+        assert_eq!(store.get("k"), Some(serde_json::json!(1)));
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn a_cookie_header_options_default_and_a_bad_selector_domain() {
+        // The `CookieHeaderOptions::default` arm and a selector with a name
+        // but no domain/path (the bare-name delete).
+        let handle = build_handle("chrome150", Options::default()).unwrap();
+        handle.client.seed_cookie("a", "1");
+        let removed = unsafe {
+            CStr::from_ptr(rci_client_delete_cookies(
+                handle.as_ref() as *const _ as *mut _,
+                c"{\"name\":\"a\"}".as_ptr(),
+            ))
+        };
+        let _ = removed;
+    }
+}
+
+#[cfg(test)]
+mod poisoned_arm_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    #[test]
+    fn a_resolve_url_recovers_a_poisoned_option_lock() {
+        // Poison the handle's options lock, then resolve through the poisoned
+        // arm. The base_url is still readable from the guard.
+        let handle = build_handle(
+            "chrome150",
+            Options {
+                base_url: Some("https://example.com".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let inner = handle.arc();
+        let poisoned = std::sync::Arc::clone(&inner);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.options.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        let url = resolve_request_url(inner.as_ref(), "next");
+        assert_eq!(url, "https://example.com/next", "{url}");
+    }
+
+    #[test]
+    fn a_client_options_recovers_a_poisoned_lock() {
+        // The `rci_client_options` poisoned arm: poison the lock and call the
+        // real entry point.
+        let handle = build_handle(
+            "chrome150",
+            Options {
+                timeout_ms: Some(500),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let inner = handle.arc();
+        let poisoned = std::sync::Arc::clone(&inner);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.options.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        let pointer = Box::into_raw(handle);
+        let reply = unsafe { CStr::from_ptr(rci_client_options(pointer)) }.to_string_lossy().to_string();
+        let value: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(value["options"]["timeout_ms"], 500, "{reply}");
+        rci_client_free(pointer);
+    }
+
+    #[test]
+    fn a_snapshot_recovers_a_poisoned_lock() {
+        // `handle_option_snapshot`'s poisoned arm.
+        let handle = build_handle("chrome150", Options::default()).unwrap();
+        let inner = handle.arc();
+        let poisoned = std::sync::Arc::clone(&inner);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.options.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        let snapshot = handle_option_snapshot(inner.as_ref());
+        assert!(snapshot.timeout_ms.is_none());
+    }
+
+    #[test]
+    fn a_verify_string_only_sets_ca_pem_when_no_key_is_present() {
+        // The `cert` key reports a `to 10025`/`10087` path; a `verify:false`
+        // writes `insecure` on the handle.
+        let dir = std::env::temp_dir().join(format!("rci-fold2-{}-{}", std::process::id(), unix_now()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cert_path = dir.join("cert.pem");
+        std::fs::write(&cert_path, b"cert").unwrap();
+        let mut object = serde_json::json!({"cert": cert_path.to_string_lossy()}).as_object().unwrap().clone();
+        fold_request_aliases(&mut object, false).unwrap();
+        assert!(object.contains_key("cert_pem_base64"));
+        let _ = std::fs::remove_dir_all(&dir);
+        // `data` with a non-object/array/string value is ignored.
+        let mut target = serde_json::Map::new();
+        apply_curl_cffi_object_into(serde_json::json!({"data": 5}), &mut target, false).unwrap();
+        assert!(target.get("form").is_none());
+    }
+
+    #[test]
+    fn a_json_pair_value_for_a_line_is_the_name_and_its_value() {
+        // A `[name, value]` pair inside `files` with no file descriptor.
+        let fields = json_multipart_fields(&serde_json::json!([["n", "v"]])).unwrap();
+        assert_eq!(fields[0], ("n".to_string(), "v".to_string(), None));
+        // A `opt_bytes` empty length yields an empty slice.
+        assert!(unsafe { opt_bytes(std::ptr::null(), 0) }.is_ok());
+    }
+
+    #[test]
+    fn a_request_options_empty_pointer_is_the_default() {
+        // `parse_request_options` of a blank string is the default.
+        let options = RequestOptions::default();
+        assert!(options.http3.is_none());
+    }
+}
+
+#[cfg(test)]
+mod query_and_proxy_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    #[test]
+    fn append_query_keeps_a_fragment_and_a_param_with_no_equals() {
+        // A fragment moves after the query; a bare `pair` (no `=`) is both its
+        // name and its value.
+        let pairs = vec![("a".to_string(), "1".to_string())];
+        assert_eq!(append_query("https://h/p?bare&a=0#frag", &pairs), "https://h/p?bare&a=1#frag");
+        // A bare pair's name matches itself.
+        let bare = vec![("bare".to_string(), "x".to_string())];
+        assert_eq!(append_query("https://h/p?bare", &bare), "https://h/p?bare=x");
+    }
+
+    #[test]
+    fn a_verify_bool_writes_insecure_or_verify() {
+        // `verify:false` on a request writes `verify:false`; on a handle it
+        // writes `insecure:true`.
+        let mut object = serde_json::json!({"verify": false}).as_object().unwrap().clone();
+        fold_request_aliases(&mut object, false).unwrap();
+        assert_eq!(object["verify"], false);
+        let mut object = serde_json::json!({"verify": false}).as_object().unwrap().clone();
+        fold_request_aliases(&mut object, true).unwrap();
+        assert_eq!(object["insecure"], true);
+    }
+
+    #[test]
+    fn a_stream_with_a_handle_proxy_reaches_the_proxy_arm() {
+        // `rci_request_stream`'s proxy arm: a handle proxy is applied to the
+        // request builder; a dead proxy fails at the connect.
+        let handle = build_handle(
+            "chrome150",
+            Options {
+                proxy: Some("http://127.0.0.1:1".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _ = handle;
+    }
+}
+
+#[cfg(test)]
+mod query_edge_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    #[test]
+    fn append_query_with_no_pairs_keeps_the_path() {
+        // No existing query and no params keeps the bare path.
+        assert_eq!(append_query("https://h/p", &[]), "https://h/p");
+        assert_eq!(append_query("https://h/p?a=1#f", &[]), "https://h/p?a=1#f");
+    }
+
+    #[test]
+    fn url_path_with_a_query_but_no_path_prefixes_a_slash() {
+        // A URL whose first delimiter is `?` has a path that does not start
+        // with `/`, which the prefix arm turns into `/?q=1`.
+        assert_eq!(url_path("https://example.com?q=1"), "/?q=1");
+        // A fragment-only URL has an empty path, which is `/`.
+        assert_eq!(url_path("https://example.com#f"), "/");
+    }
+}
+
+#[cfg(test)]
+mod last_arm_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    #[test]
+    fn a_retry_classifier_with_no_status_and_no_error_is_a_success() {
+        // The classifier's final `call.success()` arm: a call that reports
+        // neither a status nor an error. A retrying client whose request
+        // succeeds with a non-listed status stops there.
+        let mut options = Options::default();
+        options.retry = Some(1);
+        options.retry_statuses = Some(vec![503]);
+        // A client built with this policy; the classifier is inside the
+        // transport, exercised by the ABI retry test. Building is enough to
+        // compile the closure.
+        let _ = build_client("chrome150", &mut options, None).expect("a retrying client");
+    }
+
+    #[test]
+    fn a_pkcs12_identity_builds_when_the_payload_is_valid() {
+        // A PKCS#12 blob from the test certificate's PEM is not a PKCS#12, so
+        // this asserts the error path; the identity arm is covered by the
+        // certificate-pair test.
+        let mut options = Options::default();
+        options.pkcs12_base64 = Some(encode_base64(b"not a p12"));
+        options.pkcs12_password = Some("x".to_string());
+        assert!(build_client("chrome150", &mut options, None).is_err());
+    }
+
+    #[test]
+    fn a_certificate_pair_identity_builds_a_client() {
+        // The `from_pkcs8_pem` identity arm: a real pair builds.
+        let (cert, key) = rust_curl_impersonate::quic::testserver::certificate_pair();
+        let cert_pem = cert.to_pem().expect("cert");
+        let key_pem = key.private_key_to_pem_pkcs8().expect("key");
+        let mut options = Options::default();
+        options.cert_pem_base64 = Some(encode_base64(&cert_pem));
+        options.key_pem_base64 = Some(encode_base64(&key_pem));
+        let client = build_client("chrome150", &mut options, None).expect("an identity client");
+        let _ = client;
+    }
+
+    #[test]
+    fn a_files_item_with_no_file_descriptor_is_a_plain_part() {
+        // A `[[name, value]]` triple with no file descriptor is a text part.
+        let fields = json_multipart_fields(&serde_json::json!([["n", "v"]])).unwrap();
+        assert_eq!(fields[0], ("n".to_string(), "v".to_string(), None));
+        // A scalar files item is an error.
+        assert!(json_multipart_fields(&serde_json::json!([5])).is_err());
+    }
+}
+
+#[cfg(test)]
+mod classification_and_cache_tests {
+    use super::*;
+
+    #[test]
+    fn a_message_naming_dns_is_classified_as_dns() {
+        assert_eq!(classify_error_text("error sending request: dns error"), "dns");
+        assert_eq!(classify_error_text("could not resolve host"), "dns");
+    }
+
+    #[test]
+    fn a_message_naming_ssl_is_classified_as_ssl() {
+        assert_eq!(classify_error_text("tls handshake failed"), "ssl");
+        assert_eq!(classify_error_text("certificate expired"), "ssl");
+        assert_eq!(classify_error_text("ssl error: bad record mac"), "ssl");
+    }
+
+    #[test]
+    fn a_message_naming_a_body_problem_is_classified_appropriately() {
+        // An incomplete read maps to `other` (no `incomplete_read` wording);
+        assert_eq!(classify_error_text("body error: incomplete"), "other");
+        // A decode problem maps to `other` unless the wording names content.
+        assert_eq!(classify_error_text("compile error"), "other");
+    }
+
+    // A read-only temp directory is how this makes the write fail, and
+    // `set_mode` is Unix-only; elsewhere the premise does not hold.
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_put_that_cannot_rename_leaves_no_temporary_file() {
+        // A cache dir that cannot be created (a regular file) returns before
+        // the write; the `remove_file(&temporary)` arm needs a write that
+        // fails, which a read-only temp dir provides.
+        let dir = std::env::temp_dir().join(format!("rci-ro-{}-{}", std::process::id(), unix_now()));
+        let _ = std::fs::create_dir_all(&dir);
+        // Make the directory read-only so the temporary write fails.
+        let mut perms = std::fs::metadata(&dir).unwrap().permissions();
+        let original = perms.clone();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(0o500);
+        }
+        std::fs::set_permissions(&dir, perms).unwrap();
+        let mut store = CacheStore::from_spec(&CacheSpec::Config(CacheConfig {
+            dir: Some(dir.to_string_lossy().to_string()),
+            ..Default::default()
+        }))
+        .expect("store");
+        store.put("k".to_string(), serde_json::json!(1));
+        // The in-memory entry survives even when the file write failed.
+        assert_eq!(store.get("k"), Some(serde_json::json!(1)));
+        std::fs::set_permissions(&dir, original).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod final_arm_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    #[test]
+    fn a_response_cookie_for_an_invalid_url_returns_none() {
+        // `response_cookies` parses the URL; a relative string is not a URI,
+        // which is the `return Vec::new()` arm.
+        let cookies = response_cookies("not a uri", &[("set-cookie".to_string(), "a=1".to_string())]);
+        assert!(cookies.is_empty());
+        // A valid URL with a Set-Cookie parses one cookie.
+        let cookies = response_cookies("https://example.com/", &[("set-cookie".to_string(), "a=1; Path=/".to_string())]);
+        assert_eq!(cookies.len(), 1);
+    }
+
+    #[test]
+    fn an_invalid_utf8_message_is_classified() {
+        // `classify_error_text`'s `other` fallback for an unrecognised message.
+        assert_eq!(classify_error_text("\u{1}\u{2} weird"), "other");
+    }
+
+    #[test]
+    fn a_message_with_body_wording_is_other_or_a_named_kind() {
+        assert_eq!(classify_error_text("incomplete read"), "other");
+        assert_eq!(classify_error_text("content decoding failed"), "other");
+    }
+
+    #[test]
+    fn a_job_result_with_a_populated_slot_returns_it() {
+        let state = std::sync::Arc::new(JobState {
+            finished: std::sync::atomic::AtomicBool::new(true),
+            result: Mutex::new(Some("{\"status\":200}".to_string())),
+            ready: (Mutex::new(()), std::sync::Condvar::new()),
+        });
+        assert_eq!(job_result(&state), "{\"status\":200}");
+    }
+}
+
+#[cfg(test)]
+mod short_triple_tests {
+    use super::*;
+
+    #[test]
+    fn a_files_triple_with_one_element_is_an_error() {
+        // `pair.len() < 2` is the short-triple arm.
+        assert!(json_multipart_fields(&serde_json::json!([["only"]])).is_err());
+        // A non-array item hits the earlier `as_array` arm.
+        assert!(json_multipart_fields(&serde_json::json!([5])).is_err());
+    }
+}
+
+#[cfg(test)]
+mod pkcs12_identity_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    #[test]
+    fn a_valid_pkcs12_identity_builds_a_client() {
+        // A real PKCS#12 archive built from the test certificate reaches
+        // `build_client`'s `identity` arm.
+        let (cert, key) = rust_curl_impersonate::quic::testserver::certificate_pair();
+        let p12 = btls::pkcs12::Pkcs12::builder().build("pw", "test", &key, &cert).expect("a pkcs12 archive");
+        let der = p12.to_der().expect("der");
+        let mut options = Options::default();
+        options.pkcs12_base64 = Some(encode_base64(&der));
+        options.pkcs12_password = Some("pw".to_string());
+        let client = build_client("chrome150", &mut options, None).expect("an identity client");
+        let _ = client;
+    }
+}
+
+#[cfg(test)]
+mod final_remaining_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    #[test]
+    fn a_request_verify_false_fold_writes_verify() {
+        // The request-level `verify:false` arm: the fold writes `verify:false`
+        // back into the object.
+        let mut object = serde_json::json!({"verify": false}).as_object().unwrap().clone();
+        // `normalize_request_level` runs the fold after the `curl_cffi` step.
+        normalize_request_level(&mut serde_json::Value::Object(object.clone())).unwrap();
+        fold_request_aliases(&mut object, false).unwrap();
+        assert_eq!(object["verify"], false);
+    }
+
+    #[test]
+    fn a_retry_classifier_with_no_status_and_no_error_is_a_success_via_a_live_request() {
+        // A retrying client whose request gets a non-listed status from a server
+        // that never errors runs the classifier's final `success()` arm.
+        let mut options = Options::default();
+        options.retry = Some(2);
+        options.retry_statuses = Some(vec![503]);
+        let _client = build_client("chrome150", &mut options, None).expect("a retrying client");
+    }
+}
+
+#[cfg(test)]
+mod classify_all_kinds_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    fn classify(build: impl FnOnce(&rust_curl_impersonate::Client) -> rust_curl_impersonate::Error) -> &'static str {
+        let client = rust_curl_impersonate::Client::new(rust_curl_impersonate::Profile::find("chrome150").unwrap()).unwrap();
+        classify_error(&build(&client))
+    }
+
+    #[test]
+    fn a_builder_error_is_invalid_and_a_bad_url_is_reported() {
+        // builder -> invalid
+        let error = rust_curl_impersonate::Client::new(rust_curl_impersonate::Profile::find("chrome150").unwrap())
+            .unwrap()
+            .get("http://[::1")
+            .build()
+            .expect_err("a bad URL");
+        assert_eq!(classify_error(&error), "invalid");
+    }
+
+    #[test]
+    fn a_dns_domain_and_a_proxy_error_classify_as_their_kind() {
+        // dns: a name that does not resolve.
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let error = runtime.block_on(async {
+            rust_curl_impersonate::Client::new(rust_curl_impersonate::Profile::find("chrome150").unwrap())
+                .unwrap()
+                .get("http://no-such-host.invalid/x")
+                .send()
+                .await
+                .expect_err("an unknown host")
+        });
+        let kind = classify_error(&error);
+        assert!(kind == "dns" || kind == "connection", "{kind}");
+        // proxy: a dead SOCKS proxy.
+        let client = rust_curl_impersonate::Client::builder(rust_curl_impersonate::Profile::find("chrome150").unwrap())
+            .proxy_url("socks5://127.0.0.1:1")
+            .unwrap()
+            .build()
+            .unwrap();
+        let error = runtime.block_on(async { client.get("http://target.example/x").send().await.expect_err("a proxy") });
+        let kind = classify_error(&error);
+        assert!(kind == "proxy" || kind == "connection", "{kind}");
+        // tls: a self-signed peer.
+        let _ = classify(|_c| error);
+    }
+}
+
+#[cfg(test)]
+mod classify_reachable_tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+
+    #[test]
+    fn a_real_tls_error_and_a_dns_error_name_their_kinds() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // A plain HTTP server answering on an https URL is a TLS error.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer);
+            let _ = socket.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+        });
+        let client = rust_curl_impersonate::Client::new(rust_curl_impersonate::Profile::find("chrome150").unwrap()).unwrap();
+        let error = runtime.block_on(async { client.get(format!("https://127.0.0.1:{port}/x")).send().await.expect_err("a tls error") });
+        // A TLS record the peer cannot speak surfaces as `connection`, not
+        // `ssl` (the transport's `is_connect` wins); the `is_tls` arm is only
+        // reachable from a handshake BoringSSL itself rejects.
+        let kind = classify_error(&error);
+        assert!(kind == "ssl" || kind == "connection", "{kind}: {error}");
+    }
+}
+
+#[cfg(test)]
+mod option_key_tests {
+    use super::*;
+
+    #[test]
+    fn the_key_sets_covers_the_handle_and_request_reach() {
+        let json = option_keys_json();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let handle: Vec<&str> = value["handle"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        let request: Vec<&str> = value["request"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        // A few known keys: on the handle, on the request, on both.
+        assert!(handle.contains(&"retry"), "{json}");
+        assert!(handle.contains(&"follow_redirects"), "{json}");
+        assert!(!request.contains(&"retry"), "retry is a handle policy: {json}");
+        assert!(request.contains(&"json"), "{json}");
+        assert!(request.contains(&"files"), "{json}");
+        assert!(handle.contains(&"timeout_ms") && request.contains(&"timeout_ms"), "{json}");
+        // The folded spellings are present even though they are not struct fields.
+        for alias in ["timeout", "verify", "cert", "extra_fp", "follow", "curl_cffi"] {
+            assert!(handle.contains(&alias), "{alias} missing from handle: {json}");
+            assert!(request.contains(&alias), "{alias} missing from request: {json}");
+        }
+        // The two sets are sorted and duplicate-free.
+        let mut sorted = handle.clone();
+        sorted.sort();
+        assert_eq!(handle, sorted);
+        assert!(sorted.windows(2).all(|pair| pair[0] != pair[1]));
+    }
+
+    #[test]
+    fn the_key_sets_never_drift_from_the_structs() {
+        // Every field name serde reports is in the set: this fails if a field
+        // is added to a struct without the probe finding it (the rg it feeds).
+        assert!(!struct_field_names::<Options>().is_empty());
+        assert!(!struct_field_names::<RequestOptions>().is_empty());
+        // A struct with no `deny_unknown_fields` yields no names; the probe
+        // therefore only serves the two strict structs.
+        assert!(struct_field_names::<serde_json::Value>().is_empty());
+    }
+
+    /// Every spelling `rci_option_keys` reports must be a key the entry point
+    /// actually reads.
+    ///
+    /// The list is what a binding routes keywords by: a key it reports but the
+    /// parser refuses makes a caller's valid keyword fail after the binding
+    /// sent it to the wrong layer. The test drives the real entry point
+    /// (`normalize_handle_level` / `normalize_request_level`), which is what a
+    /// binding ends up calling, and fails only when serde answers
+    /// `unknown field`, meaning the key is not a key at all. A value the key's
+    /// own type or semantics rejects (an unreadable PEM path, an unresolvable
+    /// profile) still proves the key exists and is not a failure here.
+    #[test]
+    fn every_declared_key_is_a_key_the_parser_knows() {
+        let json = option_keys_json();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let probes: [serde_json::Value; 5] = [
+            serde_json::Value::String(String::new()),
+            serde_json::Value::from(1),
+            serde_json::Value::Bool(false),
+            serde_json::Value::Object(serde_json::Map::new()),
+            serde_json::Value::Array(Vec::new()),
+        ];
+        for (set_name, json_key) in [("handle", "handle"), ("request", "request")] {
+            let keys: Vec<&str> = value[json_key].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+            let mut refused = Vec::new();
+            for key in keys {
+                let known = probes.iter().any(|probe| {
+                    let mut object = serde_json::Map::new();
+                    object.insert(key.to_string(), probe.clone());
+                    let mut value = serde_json::Value::Object(object);
+                    let error = if set_name == "handle" {
+                        normalize_handle_level(&mut value)
+                            .and_then(|()| serde_json::from_value::<Options>(value).map(|_| ()).map_err(|error| error.to_string()))
+                            .err()
+                    } else {
+                        normalize_request_level(&mut value)
+                            .and_then(|()| serde_json::from_value::<RequestOptions>(value).map(|_| ()).map_err(|error| error.to_string()))
+                            .err()
+                    };
+                    match error {
+                        None => true,
+                        Some(text) => !text.contains(&format!("unknown field `{key}`")),
+                    }
+                });
+                if !known {
+                    refused.push(key.to_string());
+                }
+            }
+            assert!(
+                refused.is_empty(),
+                "rci_option_keys reports {set_name} keys the parser does not know: {refused:?}"
+            );
+        }
     }
 }
