@@ -2177,3 +2177,49 @@ rust-toolchain@1.88.0` + `cargo check --workspace --all-targets`），让这条�
 - 0-RTT / QUIC 会话恢复（能力矩阵已标 ❌）。
 - 重试不读 `Retry-After`（要改 `vendor/wreq` 的 retry 层）。
 - 跨平台 check 扩到 musl/aarch64（需 Zig，release workflow 已有）。
+
+## 2026-12-24（第十八轮）— HTTP/3 上的真实 ECH：从「文档承诺」到「握手真的发了」
+
+### 缺陷：承诺了、但 QUIC 路径根本没装 ECH 配置
+
+`rci.h`、`docs/native-api.md`、`docs/reference-coverage.md` 与两份 README 都写着
+「句柄的 `ech_config` 生效；HTTP/3 请求上传逐请求 `ech_config` 会明确报错，请把
+ECH 设在句柄上」。实际上句柄的 `ech_config` 只落到 wreq 的 `TlsOptions`
+（TCP 路径）：`QuicTls` 没有 ECH 字段，`apply_quic_tls` 不读 `overrides.ech_config`，
+`apply_connection_settings` 只开 grease。于是「在句柄上设 ECH、用 `http3` 发请求」
+既不生效也不报错——被静默丢掉，这正是文档明令禁止的 no-op。
+
+### 修复
+
+- `src/quic/spec.rs`：`QuicTls` 新增 `ech_config_list: Option<Vec<u8>>`（预设为 `None`）。
+- `src/prepare/quic_tls.rs`：`apply_quic_tls` 把 `Overrides.ech_config`（`apply_tls`
+  已解码校验的同一份字节）写进 QUIC 的 TLS 输入。
+- `src/quic/crypto.rs`：`apply_connection_settings` 用 `SSL_set1_ech_config_list` 装
+  ECH（错误映射成 `ech config: ...`）；并在 `BoringClientConfig::with_options`
+  **绑定端点时**用临时 `SSL` 预先校验列表——否则坏列表会在连接时才失败，被 quinn
+  压成 `invalid server name: <host>` 这种误导性报错。
+- `bindings/ffi/src/lib.rs`：删掉 HTTP/3 路径对逐请求 `ech_config` 的拒绝；HTTP/3
+  没有逐请求的 emulation，所以 `derived_client` 在 `http3` + `ech_config` 时派生一个
+  带该配置的客户端（`base.ech_config`），与 `perk` 的处理方式一致。
+- 文档：`rci.h`、两份 README、`docs/reference-coverage.md` 里「QUIC 不应用 ECH 配置 /
+  `http3` 传 `ech_config` 报错」的句子改为如实描述（HTTP/3 也发真实 ECH，坏列表在
+  绑定端点时报错）；`tools/render_api_reference.py --render` 重新生成两份
+  `native-api.md`，`sync_agent_mirror.py` 同步站点镜像。
+
+### 验证（含反向对照）
+
+- 新单测 `quic::crypto::...::an_ech_config_list_reaches_the_quic_ssl_object`：真实
+  `ECHConfigList` 装得上，`[0xff; 8]` 被 BoringSSL 拒绝。
+- 新端到端 `quic::endpoint::ech_live_tests::an_ech_config_exchange_completes_over_quic`：
+  服务端装了 BoringSSL 的 `echkey`，客户端 `.ech_config(echconfiglist)` 走完真实
+  HTTP/3 交换，服务端 `ech_accepted()` 回 `true`。**反向对照**：临时把
+  `set_ech_config_list` 那行去掉，同一测试立刻失败（`Some(false)`），证明它测的是
+  握手而不是字段搬运。
+- FFI：`an_http3_request_carries_its_own_ech_config`（坏列表在绑定时报 `ech config`，
+  不再是过去那句「set it on the handle」）；新增单测证明逐请求列表确实进了派生客户端的
+  `QuicTls`，而不带 `http3` 时不派生。
+- `cargo test --workspace --all-targets` 全绿；`cargo clippy --workspace --all-targets -- -D warnings`
+  通过；CI 同款 `rustfmt --check` 无 diff；`bash scripts/coverage.sh` 仍为
+  `lines covered: 138/138`；`check_structure/check_abi/check_extensions/gen_signatures/
+  check_regression_baseline/check_escape_hatches/render_api_reference/check_agent_entry`
+  全 OK，站点镜像 30 个文件一致。

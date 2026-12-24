@@ -1052,7 +1052,8 @@ multipart form (curl_cffi's files=);
 an "@path" value streams the file
 "ciphers":"...", "curves":"...", "extension_order":"...",  TLS lists
 "ech_config":"<base64 ECHConfigList>",  real Encrypted ClientHello for
-this request's next handshake
+this request's next handshake,
+HTTP/3 and HTTP/1.1-or-2 alike
 "ja3":"771,...",                    a JA3 string for this request
 "impersonate":"chrome150",          send this request as another profile,
 sharing the handle's cookies and
@@ -1087,9 +1088,10 @@ path. Unset/false is the strict form
 (CURL_HTTP_VERSION_V3ONLY, `v3only`).
 HTTP/3 carries the request's method, field set, cookies and body: `headers`
 (a null value removes an emulated header), `body`/`body_hex`, `json`,
-`form`, `cookies`, `auth`, `accept_encoding` and `referer` all apply. A
-multipart `files` list and a per-request `ech_config` are rejected: send the
-encoded body through `body`, and set ECH on the handle.
+`form`, `cookies`, `auth`, `accept_encoding`, `referer` and the TLS lists
+(`ciphers`, `curves`, `sigalgs`, `ech_config`, ...) all apply. A multipart
+`files` list is rejected: wreq builds it and never hands the QUIC path
+bytes, so send the encoded body through `body` or `body_hex`.
 HTTP/3 redirects: `"follow_redirects":true` follows a 3xx `Location` with a
 new QUIC exchange (at most the handle's redirect limit); a 303 drops the
 body and becomes GET. `"redirect_on_3xx":true` also follows a `Location` on

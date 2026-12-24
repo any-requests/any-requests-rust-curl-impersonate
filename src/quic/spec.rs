@@ -36,6 +36,10 @@ pub struct QuicTls {
     pub cert_compression: Vec<String>,
     pub key_shares: Vec<KeyShare>,
     pub ech_grease: bool,
+    /// Serialized `ECHConfigList` (an HTTPS DNS record's `ech=`). `None` leaves
+    /// the handshake with ECH grease only; `Some` offers real Encrypted
+    /// ClientHello, as the TCP path's `ech_config_list` does.
+    pub ech_config_list: Option<Vec<u8>>,
     pub alps: bool,
     pub new_alps: bool,
     /// `None` leaves the extension unset. `Some` empty advertises it.
@@ -66,6 +70,9 @@ impl QuicTls {
             cert_compression: profile.cert_compression.iter().map(|name| (*name).to_string()).collect(),
             key_shares: profile.key_shares.to_vec(),
             ech_grease: profile.ech_grease,
+            // A preset never carries a config list; only a caller can supply
+            // one, through the override.
+            ech_config_list: None,
             alps: profile.new_alps,
             new_alps: profile.new_alps,
             trust_anchors: profile.trust_anchors.map(<[u8]>::to_vec),

@@ -567,6 +567,7 @@ mod config_tests {
             cert_compression: Vec::new(),
             key_shares: Vec::new(),
             ech_grease: false,
+            ech_config_list: None,
             alps: false,
             new_alps: false,
             trust_anchors: None,
@@ -649,6 +650,26 @@ mod config_tests {
 
     fn wareq_key_share() -> wreq::tls::KeyShare {
         wreq::tls::KeyShare::X25519
+    }
+
+    #[test]
+    fn an_ech_config_list_reaches_the_quic_ssl_object() {
+        // The handle's `ech_config` now reaches the QUIC handshake. BoringSSL
+        // parses the list when it is installed, so a byte sequence that is not
+        // an `ECHConfigList` fails here — proof the bytes are actually read,
+        // not just stored.
+        const CONFIG_LIST: &[u8] = include_bytes!("../../vendor/btls/test/echconfiglist");
+        let context = btls::ssl::SslContextBuilder::new(btls::ssl::SslMethod::tls()).unwrap().build();
+        let mut ssl = Ssl::new(&context).unwrap();
+        let mut tls = base_tls();
+        tls.ech_config_list = Some(CONFIG_LIST.to_vec());
+        apply_connection_settings(&mut ssl, &tls).unwrap();
+
+        // Garbage is rejected rather than silently ignored.
+        let mut tls = base_tls();
+        tls.ech_config_list = Some(vec![0xff; 8]);
+        let error = apply_connection_settings(&mut ssl, &tls).unwrap_err();
+        assert!(error.contains("ech config"), "{error}");
     }
 
     #[test]
@@ -1000,6 +1021,7 @@ mod rejection_tests {
             cert_compression: Vec::new(),
             key_shares: Vec::new(),
             ech_grease: false,
+            ech_config_list: None,
             alps: false,
             new_alps: false,
             trust_anchors: None,

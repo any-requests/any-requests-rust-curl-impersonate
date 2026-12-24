@@ -6600,7 +6600,10 @@ fn an_http3_request_with_a_preset_without_http3_is_an_error() {
 }
 
 #[test]
-fn an_http3_request_rejects_an_ech_config_and_a_hostless_url() {
+fn an_http3_request_carries_its_own_ech_config() {
+    // A per-request `ech_config` used to be refused on this path; now it
+    // reaches the QUIC handshake, and the proof is that BoringSSL rejects a
+    // list that is not an `ECHConfigList` when it installs it.
     let handle = rci_client_new(c"chrome150".as_ptr());
     let options = cstr(r#"{"http3":{"addr":"127.0.0.1:1"},"ech_config":"aGVsbG8="}"#);
     let reply = unsafe {
@@ -6611,7 +6614,7 @@ fn an_http3_request_rejects_an_ech_config_and_a_hostless_url() {
             options.as_ptr(),
         ))
     };
-    assert!(reply["error"].as_str().unwrap_or_default().contains("ech_config"), "{reply}");
+    assert!(reply["error"].as_str().unwrap_or_default().contains("ech config"), "{reply}");
     // A per-request HTTP/3 object with a hostless URL is an error.
     let options = cstr(r#"{"http3":{"addr":"127.0.0.1:1"}}"#);
     let reply = unsafe {

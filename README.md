@@ -525,10 +525,16 @@ of the record claiming `exact`. The evidence is
   rejects those names). Every other signature algorithm is kept.
 - **X448, ffdhe4096+ and brainpool** groups are not in BoringSSL's group table,
   so Python, Go and some OpenSSL-lineage records are `close` or `partial`.
-- **Real ECH** is out of reach: with no ECHConfig the library sends a
-  random-length GREASE placeholder; a genuinely encrypted ClientHello needs the
-  server's ECH public key first, and the library does not fetch it for the
-  caller.
+- **Real ECH needs the caller's ECHConfig.** `ech_config()` and the
+  `ech_config` option take a serialized `ECHConfigList` (the `ech=` value of an
+  HTTPS DNS record, base64-decoded) and offer a genuinely encrypted
+  ClientHello; without it the library sends a random-length GREASE placeholder.
+  It does not fetch the `ech=` value itself — the caller (or a DoH layer) looks
+  it up and passes it in. The HTTP/3 path offers the same real ECH: the
+  handle's `ech_config` and a per-request one both reach the QUIC handshake
+  (BoringSSL installs the list on the QUIC `SSL`), so the outer SNI becomes the
+  config's public name there too; a list that is not an `ECHConfigList` is
+  rejected when the endpoint is bound.
 - **`pre_shared_key`** goes out only on a resumed connection, when a cached
   ticket exists.
 - **`signature_algorithms_cert`, `status_request_v2`, `encrypt_then_mac`** and
@@ -654,8 +660,9 @@ The reference project [lexiforest/curl-impersonate](https://github.com/lexifores
 2.3.0's 47 browser targets are all covered (this repository's `TARGETS` has 48,
 one more: `okhttp4_android`), its 10 HTTP/3-only fingerprints map one to one,
 and every controllable TLS/HTTP2/HTTP3 field has a matching method. The real
-gaps are only true ECH (this repository can send ECH grease only) and curl's
-non-HTTP protocol families — though ABI 6's raw TLS calls let a fingerprint
+gaps are only curl's non-HTTP protocol families (real ECH is configurable
+through `ech_config()`, with the matching `ech=` lookup left to the caller) —
+though ABI 6's raw TLS calls let a fingerprint
 carry an FTP or SMTP STARTTLS connection too, so what is missing is curl's
 protocol *implementations*, not the fingerprint. The reference project's curl command line, libcurl
 C ABI, prebuilt binaries and official Python/Node bindings are delivery forms

@@ -61,9 +61,10 @@ utls_chrome58/62/70 的记录上实测发出，JA4 与抓包一致。
 `SSL_set1_ech_config_list`，ClientHello 的 outer SNI 变成配置里的 public name，
 inner ClientHello 加密发送；服务端接受与否可以用 BoringSSL 的 `ech_accepted()`
 观察。未提供配置时行为不变，仍按预设发 ECH grease。本仓库不自动查询 HTTPS
-记录里的 ECHConfig，调用方（或绑定的 DoH 层）拿到 `ech=` 后传入即可；HTTP/3
-路径不应用 ECH 配置（QUIC 上的 ECH 未标准化），给 `http3` 请求传 `ech_config`
-会明确报错。
+记录里的 ECHConfig，调用方（或绑定的 DoH 层）拿到 `ech=` 后传入即可。HTTP/3
+路径同样发真实 ECH：句柄与逐请求的 `ech_config` 都装到 QUIC 的 `SSL` 上，
+outer SNI 是配置里的 public name，服务端接受与否可用 `ech_accepted()` 观察；
+不是 `ECHConfigList` 的列表在绑定端点时报错，而不是静默退回 grease。
 
 ## 3. HTTP 客户端能力
 

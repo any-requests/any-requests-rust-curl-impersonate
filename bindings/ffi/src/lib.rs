@@ -3044,6 +3044,10 @@ fn derived_client(handle: &HandleInner, options: &RequestOptions) -> Result<Opti
     // A request-level `impersonate` needs its own client; `http3_get` reads
     // its emulation from the client, so a perk on that path does too.
     let h3_perk = options.http3.is_some() && options.perk.is_some();
+    // The HTTP/3 path takes its TLS inputs from the client, not from the
+    // request builder's per-request emulation, so a per-request `ech_config`
+    // needs a client that was built with it.
+    let h3_ech = options.http3.is_some() && options.ech_config.is_some();
     if options.dns.is_none()
         && options.doh_url.is_none()
         && !has_cert
@@ -3053,6 +3057,7 @@ fn derived_client(handle: &HandleInner, options: &RequestOptions) -> Result<Opti
         && options.ca_pem.is_none()
         && options.discard_cookies.is_none()
         && !h3_perk
+        && !h3_ech
     {
         return Ok(None);
     }
@@ -3083,6 +3088,11 @@ fn derived_client(handle: &HandleInner, options: &RequestOptions) -> Result<Opti
     }
     if let Some(discard) = options.discard_cookies {
         base.discard_cookies = Some(discard);
+    }
+    // Only the HTTP/3 path routes ECH through here; the normal path carries
+    // it as a request override. Setting it either way is the same handshake.
+    if let Some(encoded) = &options.ech_config {
+        base.ech_config = Some(encoded.clone());
     }
     if let Some(perk) = options.perk.as_deref() {
         let (settings, order, parameters) = expand_perk(perk)?;
@@ -6612,17 +6622,15 @@ fn request_with_options_inner(
                             return Ok(cached_json(value));
                         }
                     }
-                    // Multipart forms are built by wreq and never reach the
-                    // QUIC path as bytes; a per-request `ech_config` is a TLS
-                    // setting the endpoint takes from the client. Both are
-                    // reported rather than silently dropped.
+                    // A multipart form is built by wreq and never reaches the
+                    // QUIC path as bytes, so it is reported rather than
+                    // silently dropped. A per-request `ech_config` is a TLS
+                    // setting the endpoint takes from the client, and
+                    // `derived_client` above built one carrying it.
                     if options.files.as_ref().is_some_and(|files| !files.is_empty()) {
                         return Err(
                             "HTTP/3 does not take multipart files: send the encoded body with \"body\" or \"body_hex\"".to_string(),
                         );
-                    }
-                    if options.ech_config.is_some() {
-                        return Err("HTTP/3 does not take a per-request ech_config: set it on the handle".to_string());
                     }
                     if proxy_auth.is_some() && (proxy.is_some() || handle_has_proxy) {
                         return Err("HTTP/3 over SOCKS5 does not support proxy_auth: the UDP ASSOCIATE greeting is no-auth".to_string());
@@ -8126,6 +8134,24 @@ mod internal_tests {
         let derived = derived_client(&handle, &options).unwrap().expect("a derived client");
         assert_eq!(derived.profile().target(), "chrome150");
         assert!(derived.cookie_jar().iter().any(|cookie| cookie.name == "session"));
+    }
+
+    #[test]
+    fn an_http3_request_with_its_own_ech_config_derives_a_client_carrying_it() {
+        // The HTTP/3 path has no request-level emulation, so the per-request
+        // list has to ride on a derived client. Without that, setting it here
+        // would be accepted and then silently dropped.
+        let handle = build_handle("chrome150", Options::default()).unwrap();
+        let options: RequestOptions = serde_json::from_str(r#"{"http3":{"addr":"127.0.0.1:1"},"ech_config":"aGVsbG8="}"#).unwrap();
+        let derived = derived_client(&handle, &options).unwrap().expect("a derived client");
+        assert_eq!(
+            derived.prepared().quic_tls().expect("an HTTP/3 preset").ech_config_list.as_deref(),
+            Some(&b"hello"[..])
+        );
+        // Without `http3` the same option rides the request's emulation instead,
+        // so no client is derived.
+        let options: RequestOptions = serde_json::from_str(r#"{"ech_config":"aGVsbG8="}"#).unwrap();
+        assert!(derived_client(&handle, &options).unwrap().is_none());
     }
 }
 

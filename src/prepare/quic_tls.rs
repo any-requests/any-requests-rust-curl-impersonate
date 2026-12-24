@@ -39,6 +39,12 @@ pub(super) fn apply_quic_tls(tls: &mut QuicTls, overrides: &Overrides) -> Result
     if let Some(spec) = overrides.cert_compression.as_deref() {
         tls.cert_compression = policy::cert_compression_names(spec)?;
     }
+    if let Some(list) = overrides.ech_config.as_ref() {
+        // The other-host branch of `QuicTls`: `apply_tls` already decoded and
+        // validated this list for the TCP handshake, so the QUIC ClientHello
+        // offers the same real ECH instead of falling back to grease.
+        tls.ech_config_list = Some(list.clone());
+    }
     if let Some(enabled) = overrides.session_ticket {
         tls.session_ticket = enabled;
     }

@@ -95,6 +95,10 @@ struct Shared {
     suite: Option<Suite>,
     write: [Vec<u8>; 4],
     alert: Option<u8>,
+    /// Set once the server's own SSL object reports that it decrypted an inner
+    /// ClientHello, so a test can read the ECH result without reaching into the
+    /// session.
+    ech_accepted: Option<std::sync::mpsc::Sender<bool>>,
 }
 
 impl Shared {
@@ -104,6 +108,7 @@ impl Shared {
             suite: None,
             write: Default::default(),
             alert: None,
+            ech_accepted: None,
         }
     }
 }
@@ -196,6 +201,8 @@ fn with_shared(ssl: *mut btls_sys::SSL, body: impl FnOnce(&mut Shared)) -> std::
 pub struct BoringServerConfig {
     context: Arc<SslContext>,
     transport_params: Vec<u8>,
+    /// When set, each finished handshake sends the server's ECH result here.
+    ech_accepted: Option<std::sync::mpsc::Sender<bool>>,
 }
 
 impl BoringServerConfig {
@@ -239,6 +246,7 @@ impl BoringServerConfig {
             Self {
                 context: Arc::new(context),
                 transport_params: Vec::new(),
+                ech_accepted: None,
             },
             cert,
         ))
@@ -484,6 +492,9 @@ impl crypto::ServerConfig for BoringServerConfig {
             btls_sys::SSL_set_quic_transport_params(ssl.as_ptr(), params_bytes.as_ptr(), params_bytes.len());
         }
         let shared = Arc::new(std::sync::Mutex::new(Shared::new()));
+        // Hand the server's own ECH verdict channel to the session, so a test
+        // can read what BoringSSL decided.
+        shared.lock().unwrap().ech_accepted = self.ech_accepted.clone();
         let raw = Box::into_raw(Box::new(Arc::clone(&shared)));
         unsafe { btls_sys::SSL_set_ex_data(ssl.as_ptr(), ex_index(), raw.cast()) };
         Box::new(ServerSession {
@@ -502,6 +513,14 @@ impl ServerSession {
             let _rc = unsafe { btls_sys::SSL_do_handshake(self.ssl.as_ptr()) };
             unsafe { btls_sys::SSL_do_handshake(self.ssl.as_ptr()) };
             self.handshaking = unsafe { btls_sys::SSL_is_init_finished(self.ssl.as_ptr()) } == 0;
+        }
+        // Record the ECH result once the handshake is finished, so a test can
+        // tell whether the inner ClientHello was decrypted.
+        if !self.handshaking {
+            let accepted = self.ssl.ech_accepted();
+            if let Some(tx) = self.shared.lock().unwrap().ech_accepted.take() {
+                let _ = tx.send(accepted);
+            }
         }
         let alert = self.shared.lock().unwrap().alert.take();
         assert!(alert.is_none(), "server TLS alert {alert:?}");
@@ -712,7 +731,14 @@ pub async fn serve_once(body: &'static str) -> Result<(std::net::SocketAddr, Run
         // Keep the connection open until the client closes it.
         let _ = connection.closed().await;
     });
-    Ok((address, Running { endpoint, task }))
+    Ok((
+        address,
+        Running {
+            endpoint,
+            task,
+            ech_accepted: None,
+        },
+    ))
 }
 
 /// [`serve_once`] for a peer whose leaf is **not** in the process-wide
@@ -750,7 +776,15 @@ pub async fn serve_once_private(body: &'static str) -> Result<(std::net::SocketA
         let _ = answer(&connection, body).await;
         let _ = connection.closed().await;
     });
-    Ok((address, Running { endpoint, task }, leaf))
+    Ok((
+        address,
+        Running {
+            endpoint,
+            task,
+            ech_accepted: None,
+        },
+        leaf,
+    ))
 }
 
 /// Run a server endpoint that answers one HTTP/3 request with `body` and then
@@ -786,7 +820,92 @@ pub async fn serve_with_trailers(
         let _ = answer_with_trailers(&connection, body, &trailers).await;
         let _ = connection.closed().await;
     });
-    Ok((address, Running { endpoint, task }, leaf))
+    Ok((
+        address,
+        Running {
+            endpoint,
+            task,
+            ech_accepted: None,
+        },
+        leaf,
+    ))
+}
+
+/// Run a server endpoint that accepts real ECH: it installs BoringSSL's own
+/// ECH test fixture (the key that decrypts `vendor/btls/test/echconfiglist`),
+/// so a client that offers that list completes the handshake with the inner
+/// ClientHello decrypted. Without the config a client would send the real SNI
+/// `localhost` and the server would accept it, so a test proves the exchange
+/// works and then reads `ech_accepted` off the server's own SSL.
+pub async fn serve_once_with_ech(body: &'static str) -> Result<(std::net::SocketAddr, Running), String> {
+    const ECH_CONFIG: &[u8] = include_bytes!("../../vendor/btls/test/echconfig");
+    const ECH_KEY: &[u8] = include_bytes!("../../vendor/btls/test/echkey");
+
+    let (cert, key) = certificate_pair();
+    let hpke = btls::hpke::HpkeKey::dhkem_p256_sha256(ECH_KEY).map_err(|error| error.to_string())?;
+    let mut keys = btls::ssl::ech::SslEchKeys::builder().map_err(|error| error.to_string())?;
+    keys.add_key(true, ECH_CONFIG, hpke).map_err(|error| error.to_string())?;
+    let keys = keys.build();
+
+    let mut builder = SslContextBuilder::new(SslMethod::tls()).map_err(|error| error.to_string())?;
+    builder.set_verify(SslVerifyMode::NONE);
+    builder.set_min_proto_version(Some(SslVersion::TLS1_3)).map_err(|error| error.to_string())?;
+    builder.set_max_proto_version(Some(SslVersion::TLS1_3)).map_err(|error| error.to_string())?;
+    builder.set_certificate(&cert).map_err(|error| error.to_string())?;
+    builder.set_private_key(&key).map_err(|error| error.to_string())?;
+    builder.set_ech_keys(&keys).map_err(|error| error.to_string())?;
+    builder.set_alpn_select_callback(|_ssl: &mut btls::ssl::SslRef, offered: &[u8]| {
+        let mut index = 0;
+        while index + 1 < offered.len() {
+            let len = offered[index] as usize;
+            let start = index + 1;
+            let end = start + len;
+            if end <= offered.len() && &offered[start..end] == b"h3" {
+                return Ok(&offered[start..end]);
+            }
+            index = end;
+        }
+        Err(AlpnError::NOACK)
+    });
+    let rc = unsafe { btls_sys::SSL_CTX_set_quic_method(builder.as_ptr(), &QUIC_METHOD) };
+    assert_eq!(rc, 1, "quic method accepted");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let config = BoringServerConfig {
+        context: Arc::new(builder.build()),
+        transport_params: Vec::new(),
+        ech_accepted: Some(tx),
+    };
+    let der = cert.to_der().map_err(|error| error.to_string())?;
+    super::crypto::TEST_ROOTS.lock().unwrap().push(der.clone());
+    let mut server = quinn::ServerConfig::new(Arc::new(config), Arc::new(TokenKey { key: [7u8; 32] }));
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(std::time::Duration::from_secs(5).try_into().unwrap()));
+    server.transport_config(Arc::new(transport));
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+    let address = socket.local_addr().map_err(|error| error.to_string())?;
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::new(Arc::new(ResetKey { key: [9u8; 32] })),
+        Some(server),
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|error| error.to_string())?;
+    let endpoint_clone = endpoint.clone();
+    let task = tokio::spawn(async move {
+        let Some(incoming) = endpoint_clone.accept().await else { return };
+        let Ok(connection) = incoming.await else { return };
+        let _ = answer(&connection, body).await;
+        let _ = connection.closed().await;
+    });
+    Ok((
+        address,
+        Running {
+            endpoint,
+            task,
+            ech_accepted: Some(rx),
+        },
+    ))
 }
 
 async fn answer_with_trailers(connection: &quinn::Connection, body: &'static str, trailers: &[(String, String)]) -> Result<(), String> {
@@ -843,7 +962,15 @@ pub async fn serve_dynamic_qpack(body: &'static str) -> Result<(std::net::Socket
         let _ = answer_dynamic_qpack(&connection, body).await;
         let _ = connection.closed().await;
     });
-    Ok((address, Running { endpoint, task }, leaf))
+    Ok((
+        address,
+        Running {
+            endpoint,
+            task,
+            ech_accepted: None,
+        },
+        leaf,
+    ))
 }
 
 async fn answer_dynamic_qpack(connection: &quinn::Connection, body: &'static str) -> Result<(), String> {
@@ -970,7 +1097,14 @@ async fn serve_status_many_inner(
         std::future::pending::<()>().await;
         drop(held);
     });
-    Ok((address, Running { endpoint, task }))
+    Ok((
+        address,
+        Running {
+            endpoint,
+            task,
+            ech_accepted: None,
+        },
+    ))
 }
 
 /// Like [`serve_once`], but the answer carries a DATA frame and no HEADERS
@@ -1003,7 +1137,14 @@ pub async fn serve_without_headers() -> Result<(std::net::SocketAddr, Running), 
         let _ = answer(&connection).await;
         let _ = connection.closed().await;
     });
-    Ok((address, Running { endpoint, task }))
+    Ok((
+        address,
+        Running {
+            endpoint,
+            task,
+            ech_accepted: None,
+        },
+    ))
 }
 
 /// One request as the recording server saw it.
@@ -1041,13 +1182,23 @@ pub async fn serve_recording() -> Result<(std::net::SocketAddr, Running, Arc<Mut
             let _ = connection.closed().await;
         }
     });
-    Ok((address, Running { endpoint, task }, recorded))
+    Ok((
+        address,
+        Running {
+            endpoint,
+            task,
+            ech_accepted: None,
+        },
+        recorded,
+    ))
 }
 
 /// The server endpoint, kept alive by the caller.
 pub struct Running {
     endpoint: quinn::Endpoint,
     task: tokio::task::JoinHandle<()>,
+    /// The server's ECH verdict, when [`serve_once_with_ech`] asked for one.
+    pub ech_accepted: Option<std::sync::mpsc::Receiver<bool>>,
 }
 
 impl Running {}
@@ -1198,7 +1349,15 @@ pub async fn serve_bad_encoder(body: &'static str) -> Result<(std::net::SocketAd
         let _ = answer_bad_encoder(&connection, body).await;
         let _ = connection.closed().await;
     });
-    Ok((address, Running { endpoint, task }, leaf))
+    Ok((
+        address,
+        Running {
+            endpoint,
+            task,
+            ech_accepted: None,
+        },
+        leaf,
+    ))
 }
 
 async fn answer_bad_encoder(connection: &quinn::Connection, body: &'static str) -> Result<(), String> {

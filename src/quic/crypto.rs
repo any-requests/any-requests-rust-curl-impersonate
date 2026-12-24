@@ -825,8 +825,18 @@ impl BoringClientConfig {
         let rc = unsafe { btls_sys::SSL_CTX_set_quic_method(builder.as_ptr(), &QUIC_METHOD) };
         // A TLS context always accepts the QUIC method; a rejection is fatal.
         assert_eq!(rc, 1, "SSL_CTX_set_quic_method");
+        let context = builder.build();
+        // BoringSSL installs an ECHConfigList per `SSL`, only once the
+        // connection exists. Validate the caller's list here, at bind time, so
+        // a malformed one is reported as what it is instead of surfacing later
+        // as quinn's `invalid server name` (the per-connection install's
+        // failure has to be squeezed into quinn's own error enum).
+        if let Some(list) = tls.ech_config_list.as_deref() {
+            let mut probe = Ssl::new(&context).map_err(|error| error.to_string())?;
+            probe.set_ech_config_list(list).map_err(|error| format!("ech config: {error}"))?;
+        }
         Ok(Self {
-            context: builder.build(),
+            context,
             transport_params,
             tls,
             insecure,
@@ -958,6 +968,13 @@ fn apply_connection_settings(ssl: &mut Ssl, tls: &QuicTls) -> Result<(), String>
         ssl.set_client_key_shares(&tls.key_shares).expect("key shares");
     }
     ssl.set_enable_ech_grease(tls.ech_grease);
+    // A caller-supplied config list selects real ECH: the outer SNI becomes the
+    // config's public name and the inner ClientHello is encrypted, exactly as
+    // the TCP path offers it. Grease stays on underneath for a peer that
+    // cannot decrypt.
+    if let Some(list) = tls.ech_config_list.as_deref() {
+        ssl.set_ech_config_list(list).map_err(|error| format!("ech config: {error}"))?;
+    }
     if tls.alps {
         // The ALPS payload for "h3" is empty; the extension's presence and its
         // codepoint are what the fingerprint records.

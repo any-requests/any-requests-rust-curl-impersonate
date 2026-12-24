@@ -469,8 +469,13 @@ btls-sys 会读取，本 crate 的 `build.rs` 再从生成的 bindings 里探测
   开头，BoringSSL 拒绝这三个名字）。其余签名算法全部保留。
 - **X448、ffdhe4096+ 与 brainpool** 组不在 BoringSSL 的组表里，所以部分 Python、
   Go 与 OpenSSL 系记录是 `close` 或 `partial`。
-- **真实 ECH** 做不到：没有 ECHConfig 时发的是随机长度的 GREASE 占位；真正
-  加密的 ClientHello 需要先拿到服务端的 ECH 公钥，本库不替调用方去取。
+- **真实 ECH 需要调用方提供 ECHConfig**：`ech_config()` 与 `ech_config` 选项接收
+  序列化的 `ECHConfigList`（HTTPS DNS 记录里 `ech=` 的值，base64 解码后），发出
+  真正加密的 ClientHello；不给时仍发随机长度的 GREASE 占位。本库不替调用方去查
+  这条 `ech=`，由调用方（或它的 DoH 层）查到后传入。HTTP/3 路径同样发真实 ECH：
+  句柄的 `ech_config` 与逐请求的 `ech_config` 都会到达 QUIC 握手（BoringSSL 把
+  列表装到 QUIC 的 `SSL` 上），outer SNI 同样是配置里的 public name；不是
+  `ECHConfigList` 的列表在绑定端点时就会报错。
 - **`pre_shared_key`** 只在续连、有缓存 ticket 时发送。
 - **`signature_algorithms_cert`、`status_request_v2`、`encrypt_then_mac`** 以及
   OpenSSL 系的 RC4/DHE-DSS/CCM 套件都不发送。
@@ -581,8 +586,9 @@ claude plugin install rust-curl-impersonate-native@any-requests-rust-curl-impers
 参考项目 [lexiforest/curl-impersonate](https://github.com/lexiforest/curl-impersonate)
 2.3.0 的 47 个浏览器 target 全部覆盖（本仓库的 `TARGETS` 有 48 个，多一个
 `okhttp4_android`），10 个 HTTP/3 专用指纹一一对应，TLS/HTTP2/HTTP3 的可控字段
-均有对应方法。实质缺口只有真实 ECH（本仓库只能发 ECH grease）和 curl 的非
-HTTP 协议族。参考项目的 curl 命令行、libcurl C ABI、预编译二进制与官方
+均有对应方法。实质缺口只剩 curl 的非 HTTP 协议族（真实 ECH 已可通过
+`ech_config()` 配置，`ech=` 的查询交给调用方）。参考项目的 curl 命令行、
+libcurl C ABI、预编译二进制与官方
 Python/Node 绑定属于交付形态，不在本仓库内置——这里的 C ABI 共享库承担了
 对应的角色。逐项矩阵见 [docs/reference-coverage.md](docs/reference-coverage.md)。
 

@@ -1243,3 +1243,49 @@ mod bad_encoder_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod ech_live_tests {
+    use crate::profile::Profile;
+
+    /// BoringSSL's own ECH test fixture: one ECHConfig whose public name is
+    /// `ech.com`, and the server key that decrypts it.
+    const CONFIG_LIST: &[u8] = include_bytes!("../../vendor/btls/test/echconfiglist");
+
+    /// A client that was handed the config list sends a real encrypted
+    /// ClientHello over QUIC, and the server that holds the matching key
+    /// reports it decrypted the inner one. Before this test the QUIC path had
+    /// no ECH field at all, so setting `ech_config` silently fell back to
+    /// grease — a promise the reference made and the transport dropped.
+    #[test]
+    fn an_ech_config_exchange_completes_over_quic() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let _serial = crate::quic::testserver::serial().await;
+            crate::quic::testserver::clear_test_roots();
+            let (address, running) = crate::quic::testserver::serve_once_with_ech("real ech").await.unwrap();
+            let client =
+                crate::Client::builder(Profile::find("chrome150").unwrap()).insecure(true).ech_config(CONFIG_LIST).build().unwrap();
+            let endpoint = client.http3_endpoint().unwrap();
+            let response = endpoint.get(address, "localhost", "/").await.expect("an ECH handshake completes");
+            assert_eq!(response.body, b"real ech");
+            // `drive` records the server's verdict once the handshake is done;
+            // poll rather than block, because a blocking recv would stop the
+            // single-threaded runtime that drives the server task.
+            let receiver = running.ech_accepted.as_ref().expect("serve_once_with_ech asked for a verdict");
+            let mut verdict = None;
+            for _ in 0..200 {
+                match receiver.try_recv() {
+                    Ok(value) => {
+                        verdict = Some(value);
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                }
+            }
+            assert_eq!(verdict, Some(true), "the server decrypted the inner ClientHello");
+            drop(running);
+        });
+    }
+}
