@@ -2134,3 +2134,46 @@ rust-toolchain@1.88.0` + `cargo check --workspace --all-targets`），让这条�
   链且 `cargo check` 也触发，本机无 `aarch64-linux-musl-gcc` 即失败；简单加
   rustup target 做不成，需 Zig（release workflow 已有）。Windows 目标已由
   `windows` 作业覆盖。
+
+## 2026-12-24（第十七轮）— `interface` 的平台限制写进公开文档；修一处测试临时路径竞态
+
+这一轮的「承诺没做到」不在实现，而在**描述**：`bindings/ffi/rci.h` 的 `interface`
+选项注释和它渲染出的 `docs/native-api.md` 只说「绑定出站 socket 到该网卡（含 HTTP/3
+的 UDP socket）」，读起来像全平台可用。实际 `rci.h` 背后 `build.rs` 的
+`set_interface!` 宏只在 `SO_BINDTODEVICE`/`IP_BOUND_IF` 存在的平台（Linux、Android、
+*BSD/Solaris、macOS/iOS/watchOS/tvOS/visionOS、Fuchsia）编译进 `builder.interface`，
+在 Windows 等平台直接返回显式错误。承诺「绑网卡」而 Windows 用户只会收到报错，
+必须在头文件里先讲清楚。
+
+### 改动
+
+- `bindings/ffi/rci.h`：`interface` 选项补一句平台白名单——"Only platforms with
+  SO_BINDTODEVICE/IP_BOUND_IF ... honour it; elsewhere the option is an explicit
+  error, never a silent no-op."
+- 用 `tools/render_api_reference.py --render` 重新生成 `docs/native-api.md` 与
+  `website/public/docs/native-api.md`；`sync_agent_mirror.py` 同步 `website/public/rci.h`。
+
+### 顺带修复：C ABI 测试的临时路径竞态（真缺陷）
+
+`bindings/ffi/src/lib.rs` 里六个测试用 `$TMPDIR/rci-<tag>-<pid>-<秒>` 当临时目录，
+其中 `a_cached_response_is_marked_and_a_temporary_failure_is_ignored` 会先在该路径
+**写一个普通文件**（用它冒充「路径被普通文件占用」的故障场景），最后只删文件。
+同一进程在同一秒内跑第二轮时路径复用：`std::fs::write` 撞上上一次残留（这一轮
+`cargo test --workspace --all-targets` 就真撞上了 `Os { code: 21, IsADirectory }`）。
+改为统一走新加的 `test_support::temp_path`（`pid + 纳秒`），并保证六个测试都各自
+清理；`temp_path` 放在文件末尾的 `#[cfg(test)]` 模块里，避免被覆盖率脚本的「首个
+`#[cfg(test)]` 即产品代码终点」规则截断。
+
+### 验证
+
+- `cargo test --workspace --all-targets`：全绿（此前那次 `IsADirectory` 失败已复现并修掉）。
+- `cargo clippy --workspace --all-targets -- -D warnings`：通过。
+- `bash scripts/coverage.sh`：`lines covered: 138/138`、`OK: every reachable line is covered`（无新增豁免）。
+- 门禁：`check_structure.py`、`check_abi.py`、`render_api_reference.py`（无 `--render` 时校验为最新）、
+  `check_extensions.py`、`check_regression_baseline.py`、`check_escape_hatches.py`、`check_agent_entry.py` 全 OK。
+
+### 仍未做（沿用上一轮的边界）
+
+- 0-RTT / QUIC 会话恢复（能力矩阵已标 ❌）。
+- 重试不读 `Retry-After`（要改 `vendor/wreq` 的 retry 层）。
+- 跨平台 check 扩到 musl/aarch64（需 Zig，release workflow 已有）。

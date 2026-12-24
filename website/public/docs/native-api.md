@@ -353,7 +353,11 @@ request instead; "3" is refused too.
 (the QUIC handshake included),
 "connect_timeout_ms": 5000,  bound connection establishment alone,
 "interface": "eth0",         bind outbound sockets to this interface
-(the HTTP/3 UDP socket included),
+(the HTTP/3 UDP socket included). Only
+platforms with SO_BINDTODEVICE/IP_BOUND_IF
+(Linux, Android, *BSD/Solaris, macOS/iOS)
+honour it; elsewhere the option is an
+explicit error, never a silent no-op.
 "dns": "1.1.1.1,8.8.8.8",    DNS servers for lookups (string or array;
 "ip:port" accepted, port 53 otherwise).
 It also carries the HTTP/3 `addr`: a name

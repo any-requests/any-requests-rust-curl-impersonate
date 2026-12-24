@@ -8912,12 +8912,13 @@ mod alias_tests {
 #[cfg(test)]
 mod cache_and_body_tests {
     #![allow(clippy::field_reassign_with_default)]
+    use super::test_support::temp_path;
     use super::*;
 
     use rust_curl_impersonate::Method;
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("rci-cache-{tag}-{}-{}", std::process::id(), unix_now()));
+        let dir = temp_path(&format!("cache-{tag}"));
         let _ = std::fs::create_dir_all(&dir);
         dir
     }
@@ -9193,6 +9194,7 @@ mod build_client_tests {
 #[cfg(test)]
 mod fold_and_pairs_tests {
     #![allow(clippy::field_reassign_with_default)]
+    use super::test_support::temp_path;
     use super::*;
 
     fn fold(value: serde_json::Value, handle: bool) -> Result<serde_json::Value, String> {
@@ -9203,7 +9205,7 @@ mod fold_and_pairs_tests {
 
     #[test]
     fn fold_verify_string_reads_a_ca_file_and_cert_aliases_name_a_pair() {
-        let dir = std::env::temp_dir().join(format!("rci-fold-{}-{}", std::process::id(), unix_now()));
+        let dir = temp_path("fold");
         let _ = std::fs::create_dir_all(&dir);
         let ca_path = dir.join("ca.pem");
         std::fs::write(&ca_path, "PEM").unwrap();
@@ -9380,6 +9382,7 @@ mod build_client_more_tests {
 #[cfg(test)]
 mod remaining_arm_tests {
     #![allow(clippy::field_reassign_with_default)]
+    use super::test_support::temp_path;
     use super::*;
 
     #[test]
@@ -9391,7 +9394,7 @@ mod remaining_arm_tests {
 
     #[test]
     fn curl_options_read_a_certificate_path_and_a_key_path() {
-        let dir = std::env::temp_dir().join(format!("rci-cert-{}-{}", std::process::id(), unix_now()));
+        let dir = temp_path("cert");
         let _ = std::fs::create_dir_all(&dir);
         let cert_path = dir.join("cert.pem");
         let key_path = dir.join("key.pem");
@@ -9501,6 +9504,7 @@ mod remaining_arm_tests {
 #[cfg(test)]
 mod poisoned_and_guard_tests {
     #![allow(clippy::field_reassign_with_default)]
+    use super::test_support::temp_path;
     use super::*;
 
     #[test]
@@ -9558,7 +9562,7 @@ mod poisoned_and_guard_tests {
         assert_eq!(value["cached"], true);
         // A dir path that is a regular file cannot be created; the put still
         // returns and keeps the in-memory entry.
-        let dir = std::env::temp_dir().join(format!("rci-cache-file-{}-{}", std::process::id(), unix_now()));
+        let dir = temp_path("cache-file");
         std::fs::write(&dir, b"not a dir").unwrap();
         let mut store = CacheStore::from_spec(&CacheSpec::Config(CacheConfig {
             dir: Some(dir.to_string_lossy().to_string()),
@@ -9589,6 +9593,7 @@ mod poisoned_and_guard_tests {
 #[cfg(test)]
 mod poisoned_arm_tests {
     #![allow(clippy::field_reassign_with_default)]
+    use super::test_support::temp_path;
     use super::*;
 
     #[test]
@@ -9659,7 +9664,7 @@ mod poisoned_arm_tests {
     fn a_verify_string_only_sets_ca_pem_when_no_key_is_present() {
         // The `cert` key reports a `to 10025`/`10087` path; a `verify:false`
         // writes `insecure` on the handle.
-        let dir = std::env::temp_dir().join(format!("rci-fold2-{}-{}", std::process::id(), unix_now()));
+        let dir = temp_path("fold2");
         let _ = std::fs::create_dir_all(&dir);
         let cert_path = dir.join("cert.pem");
         std::fs::write(&cert_path, b"cert").unwrap();
@@ -9811,6 +9816,7 @@ mod last_arm_tests {
 
 #[cfg(test)]
 mod classification_and_cache_tests {
+    use super::test_support::temp_path;
     use super::*;
 
     #[test]
@@ -9842,7 +9848,7 @@ mod classification_and_cache_tests {
         // A cache dir that cannot be created (a regular file) returns before
         // the write; the `remove_file(&temporary)` arm needs a write that
         // fails, which a read-only temp dir provides.
-        let dir = std::env::temp_dir().join(format!("rci-ro-{}-{}", std::process::id(), unix_now()));
+        let dir = temp_path("ro");
         let _ = std::fs::create_dir_all(&dir);
         // Make the directory read-only so the temporary write fails.
         let mut perms = std::fs::metadata(&dir).unwrap().permissions();
@@ -10135,5 +10141,20 @@ mod option_key_tests {
                 "rci_option_keys reports {set_name} keys the parser does not know: {refused:?}"
             );
         }
+    }
+}
+
+/// A fresh path such as `$TMPDIR/rci-<tag>-<pid>-<nanos>`.
+///
+/// Tests clear and reconstitute this path, so it must name a place no earlier
+/// run can have left in a different shape (a file where this run wants a
+/// directory). A pid plus a whole second is not enough — two runs of the same
+/// binary inside one second share it, which is how a leftover file turns
+/// `create_dir_all` into `IsADirectory`.
+#[cfg(test)]
+mod test_support {
+    pub(super) fn temp_path(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.subsec_nanos()).unwrap_or(0);
+        std::env::temp_dir().join(format!("rci-{tag}-{}-{nanos}", std::process::id()))
     }
 }
