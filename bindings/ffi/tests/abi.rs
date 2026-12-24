@@ -7177,6 +7177,83 @@ fn http3_stream_carries_headers_a_body_and_handle_auth() {
     });
 }
 
+#[test]
+fn an_http3_response_honours_the_request_max_recv_speed() {
+    // `max_recv_speed` is an average over the transfer on the HTTP/1.1-or-2
+    // path; the QUIC path builds its response itself and used to ignore it.
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let (status, took) = runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running) = testserver::serve_once("rate").await.unwrap();
+        let addr_text = address.to_string();
+        let outcome = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new(c"chrome150".as_ptr());
+            // 40 bytes per second over a 4-byte body owes ~100 ms.
+            let options = serde_json::json!({"http3": {"addr": addr_text}, "max_recv_speed": 40u64}).to_string();
+            let began = std::time::Instant::now();
+            let reply = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://localhost/rate".as_ptr(),
+                cstr(&options).as_ptr(),
+            ));
+            let took = began.elapsed();
+            rci_client_free(handle);
+            (reply, took)
+        })
+        .await
+        .unwrap();
+        drop(running);
+        (outcome.0["status"].as_u64(), outcome.1)
+    });
+    assert_eq!(status, Some(200), "the exchange completes");
+    assert!(took >= std::time::Duration::from_millis(90), "the cap paced the read: {took:?}");
+}
+
+#[test]
+fn an_http3_response_decodes_with_the_request_default_encoding() {
+    // The QUIC path builds its response object itself, so it used to hand
+    // `decode_body_text` a hard-coded `None` and ignore `default_encoding`.
+    // With Content-Type naming no charset, a Latin-1 default has to be what
+    // decodes the body.
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let reply = runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running) = testserver::serve_once("caf\u{e9}").await.unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle = rci_client_new(c"chrome150".as_ptr());
+            let options = serde_json::json!({
+                "http3": {"addr": addr_text},
+                "default_encoding": "iso-8859-1"
+            })
+            .to_string();
+            let reply = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://localhost/encoding".as_ptr(),
+                cstr(&options).as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        reply
+    });
+    assert_eq!(reply["status"], 200, "{reply}");
+    assert_eq!(reply["encoding"], "iso-8859-1", "{reply}");
+    // UTF-8 `café` read as Latin-1 is `cafÃ©`, which is exactly what proves the
+    // default was applied rather than the UTF-8 fallback. Bindings read
+    // `decoded_text`, the always-present final text.
+    assert_eq!(reply["decoded_text"], "caf\u{c3}\u{a9}", "{reply}");
+}
+
 // ---------------------------------------------------------------------------
 // HTTP/3 redirect following and the remaining response arms.
 // ---------------------------------------------------------------------------

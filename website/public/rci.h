@@ -720,9 +720,9 @@ char *rci_websocket_close(RciClient *handle);
  * including `infos` (the requested CURLINFO_* codes), `debug`, `trailers` and
  * `cookies`; a response `Set-Cookie` reaches the handle's jar. The handle's
  * `timeout_ms`, `max_filesize`, `insecure`/`verify`, `ca_pem` and `interface`
- * all apply to the QUIC exchange too, as do the request's `timeout_ms` and
- * `max_filesize`, so a QUIC peer that never answers is `kind=timeout` within
- * the bound. Failure: {"error":"..."}. */
+ * all apply to the QUIC exchange too, as do the request's `timeout_ms`,
+ * `max_filesize` and `max_recv_speed`, so a QUIC peer that never answers is
+ * `kind=timeout` within the bound. Failure: {"error":"..."}. */
 /* @since ABI 4 (2026-12-03) */
 char *rci_request_with_options(RciClient *handle,
                                const char *method,

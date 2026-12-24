@@ -2223,3 +2223,33 @@ ECH 设在句柄上」。实际上句柄的 `ech_config` 只落到 wreq 的 `Tls
   `lines covered: 138/138`；`check_structure/check_abi/check_extensions/gen_signatures/
   check_regression_baseline/check_escape_hatches/render_api_reference/check_agent_entry`
   全 OK，站点镜像 30 个文件一致。
+
+### 补：HTTP/3 路径上「接受但丢掉」的一整批请求级选项
+
+修 ECH 时发现同一个根因还有别的受害者：HTTP/3 请求走的是客户端自己的
+`QuicTls`，没有逐请求 emulation，所以凡是没有写进派生客户端的请求级开关都会被
+**接受、然后静默丢弃**——正是 `rci.h` 说「Unsupported codes are an error, never a
+silent no-op」禁止的行为。
+
+- `bindings/ffi/src/lib.rs` 的 `derived_client`：`http3` 请求只要带了任何 TLS/QUIC
+  开关（`ciphers`/`curves`/`sigalgs`/`extension_order`/`grease`/`permute_extensions`/
+  `alps`/`new_alps_codepoint`/`cert_compression`/`session_ticket`/`pre_shared_key`/
+  `trust_anchors`/`delegated_credentials`/`key_shares_limit`/`signed_cert_timestamps`/
+  `status_request`/`record_size_limit`/`tls_min_version`/`http3_curves`/`http3_sigalgs`/
+  `http3_extension_order`/`quic_cid`/`initial_packet_number`/
+  `quic_transport_parameters`/`ja3`/`ech_config`），就派生一个携带这些值的客户端。
+- `src/prepare/quic_tls.rs`：`ciphers`/`curves` 也像 `sigalgs` 一样落到 `QuicTls`
+  （此前只有 `http3_curves` 生效，Rust 侧 `.cipher_list()`/`.curves()` 同样被静默忽略）。
+- `max_recv_speed`：HTTP/3 缓冲路径按与 HTTP/1.1-or-2 相同的「平均速率」语义补上；
+  `rci.h` 的说明一并写上。
+- `default_encoding`：HTTP/3 响应此前把 `decode_body_text` 的默认编码写死成 `None`，
+  请求给的 `default_encoding` 不生效。
+
+**验证**：`an_http3_request_routes_its_other_tls_knobs_to_the_derived_client`、
+`prepare::tests::the_tcp_tls_lists_also_land_on_the_quic_tls`、
+`an_http3_response_honours_the_request_max_recv_speed`、
+`an_http3_response_decodes_with_the_request_default_encoding`。后两者各做过一次反向
+对照（把补上的那几行删掉后测试立刻失败），确认测的是行为而不是字段。
+全量：`cargo test --workspace --all-targets` 全绿、clippy `-D warnings` 通过、
+`rustfmt --check` 无 diff、覆盖率 `lines covered: 139/139`（新增一行产品代码、无豁免）、
+所有门禁与站点镜像一致。

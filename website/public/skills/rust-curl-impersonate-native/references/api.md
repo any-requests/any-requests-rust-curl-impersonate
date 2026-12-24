@@ -254,8 +254,11 @@ handle's `proxies` selection and the request's `proxy`/`proxies` all apply. An
 `http(s)://` proxy is an explicit error, and `proxy_auth` (or userinfo in a
 SOCKS URL) is refused because the UDP ASSOCIATE greeting is no-auth.
 
-HTTP/3 takes a GET: `headers`, `body`, `json`, `form`, `cookies` and
-`ech_config` are rejected with it.
+HTTP/3 carries the request's method, field set, cookies and body: `headers`,
+`body`/`body_hex`, `json`, `form`, `cookies`, `auth`, `accept_encoding`,
+`referer` and the TLS lists (`ciphers`, `curves`, `sigalgs`, `ech_config`, ...)
+all apply. Only a multipart `files` list is rejected (wreq builds it and never
+hands the QUIC path bytes); send the encoded body through `body` instead.
 
 ## `rci_profile_info` object
 

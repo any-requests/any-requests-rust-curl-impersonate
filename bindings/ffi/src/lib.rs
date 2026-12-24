@@ -3045,9 +3045,36 @@ fn derived_client(handle: &HandleInner, options: &RequestOptions) -> Result<Opti
     // its emulation from the client, so a perk on that path does too.
     let h3_perk = options.http3.is_some() && options.perk.is_some();
     // The HTTP/3 path takes its TLS inputs from the client, not from the
-    // request builder's per-request emulation, so a per-request `ech_config`
-    // needs a client that was built with it.
-    let h3_ech = options.http3.is_some() && options.ech_config.is_some();
+    // request builder's per-request emulation, so any TLS knob this request
+    // names has to reach a derived client or it would be accepted and then
+    // silently dropped.
+    let h3_tls = options.http3.is_some()
+        && (options.ech_config.is_some()
+            || options.grease.is_some()
+            || options.sigalgs.is_some()
+            || options.ciphers.is_some()
+            || options.curves.is_some()
+            || options.extension_order.is_some()
+            || options.permute_extensions.is_some()
+            || options.alps.is_some()
+            || options.new_alps_codepoint.is_some()
+            || options.cert_compression.is_some()
+            || options.session_ticket.is_some()
+            || options.pre_shared_key.is_some()
+            || options.trust_anchors.is_some()
+            || options.delegated_credentials.is_some()
+            || options.key_shares_limit.is_some()
+            || options.signed_cert_timestamps.is_some()
+            || options.status_request.is_some()
+            || options.record_size_limit.is_some()
+            || options.tls_min_version.is_some()
+            || options.http3_curves.is_some()
+            || options.http3_sigalgs.is_some()
+            || options.http3_extension_order.is_some()
+            || options.quic_cid.is_some()
+            || options.initial_packet_number.is_some()
+            || options.quic_transport_parameters.is_some()
+            || options.ja3.is_some());
     if options.dns.is_none()
         && options.doh_url.is_none()
         && !has_cert
@@ -3057,7 +3084,7 @@ fn derived_client(handle: &HandleInner, options: &RequestOptions) -> Result<Opti
         && options.ca_pem.is_none()
         && options.discard_cookies.is_none()
         && !h3_perk
-        && !h3_ech
+        && !h3_tls
     {
         return Ok(None);
     }
@@ -3089,10 +3116,37 @@ fn derived_client(handle: &HandleInner, options: &RequestOptions) -> Result<Opti
     if let Some(discard) = options.discard_cookies {
         base.discard_cookies = Some(discard);
     }
-    // Only the HTTP/3 path routes ECH through here; the normal path carries
-    // it as a request override. Setting it either way is the same handshake.
-    if let Some(encoded) = &options.ech_config {
-        base.ech_config = Some(encoded.clone());
+    // The HTTP/3 path has no request-level emulation: it sends the client's
+    // own `QuicTls`, so every TLS knob this request names has to reach the
+    // derived client or it would be accepted and then silently dropped. On the
+    // normal path these are request overrides, so they are applied here only
+    // when the request also asks for `http3`.
+    if options.http3.is_some() {
+        base.ech_config = options.ech_config.clone().or(base.ech_config);
+        base.grease = options.grease.or(base.grease);
+        base.sigalgs = options.sigalgs.clone().or(base.sigalgs);
+        base.ciphers = options.ciphers.clone().or(base.ciphers);
+        base.curves = options.curves.clone().or(base.curves);
+        base.extension_order = options.extension_order.clone().or(base.extension_order);
+        base.permute_extensions = options.permute_extensions.or(base.permute_extensions);
+        base.alps = options.alps.or(base.alps);
+        base.new_alps_codepoint = options.new_alps_codepoint.or(base.new_alps_codepoint);
+        base.cert_compression = options.cert_compression.clone().or(base.cert_compression);
+        base.session_ticket = options.session_ticket.or(base.session_ticket);
+        base.pre_shared_key = options.pre_shared_key.or(base.pre_shared_key);
+        base.trust_anchors = options.trust_anchors.clone().or(base.trust_anchors);
+        base.delegated_credentials = options.delegated_credentials.clone().or(base.delegated_credentials);
+        base.key_shares_limit = options.key_shares_limit.or(base.key_shares_limit);
+        base.signed_cert_timestamps = options.signed_cert_timestamps.or(base.signed_cert_timestamps);
+        base.status_request = options.status_request.or(base.status_request);
+        base.record_size_limit = options.record_size_limit.or(base.record_size_limit);
+        base.tls_min_version = options.tls_min_version.clone().or(base.tls_min_version);
+        base.http3_curves = options.http3_curves.clone().or(base.http3_curves);
+        base.http3_sigalgs = options.http3_sigalgs.clone().or(base.http3_sigalgs);
+        base.http3_extension_order = options.http3_extension_order.clone().or(base.http3_extension_order);
+        base.quic_cid = options.quic_cid.clone().or(base.quic_cid);
+        base.initial_packet_number = options.initial_packet_number.or(base.initial_packet_number);
+        base.quic_transport_parameters = options.quic_transport_parameters.clone().or(base.quic_transport_parameters);
     }
     if let Some(perk) = options.perk.as_deref() {
         let (settings, order, parameters) = expand_perk(perk)?;
@@ -6748,6 +6802,16 @@ fn request_with_options_inner(
                                 ));
                             }
                         }
+                        // curl's `MAX_RECV_SPEED` is the same average the
+                        // HTTP/1.1-or-2 buffered path waits out, so a capped
+                        // download is capped whichever transport carried it.
+                        if let Some(limit) = options.max_recv_speed.filter(|limit| *limit > 0) {
+                            let took = started.elapsed();
+                            let owed = std::time::Duration::from_millis(response.body.len() as u64 * 1000 / limit);
+                            if owed > took {
+                                tokio::time::sleep(owed - took).await;
+                            }
+                        }
                         let mut status = 0u16;
                         let mut pairs: Vec<(String, String)> = Vec::new();
                         for (name, value) in &response.headers {
@@ -6775,8 +6839,9 @@ fn request_with_options_inner(
                         *handle.last_headers.lock().expect("last headers") = pairs.clone();
                         let header_size = pairs.iter().map(|(name, value)| name.len() + value.len() + 4).sum::<usize>();
                         // ABI 9: the same charset decode the HTTP/1.1-or-2 path
-                        // applies (`Response.text`), so a binding reads one key.
-                        let (decoded_text, encoding, _) = decode_body_text(&response.body, &pairs, None);
+                        // applies (`Response.text`), including this request's
+                        // `default_encoding`, so a binding reads one key.
+                        let (decoded_text, encoding, _) = decode_body_text(&response.body, &pairs, default_encoding.as_deref());
                         let mut object = serde_json::json!({
                             "status": status,
                             "version": "HTTP/3.0",
@@ -8152,6 +8217,28 @@ mod internal_tests {
         // so no client is derived.
         let options: RequestOptions = serde_json::from_str(r#"{"ech_config":"aGVsbG8="}"#).unwrap();
         assert!(derived_client(&handle, &options).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_http3_request_routes_its_other_tls_knobs_to_the_derived_client() {
+        // The QUIC path has no request-level emulation at all, so a per-request
+        // `ciphers`/`sigalgs`/`tls_min_version` used to be accepted and then
+        // dropped. Each one has to land in the client's `QuicTls`.
+        let handle = build_handle("chrome150", Options::default()).unwrap();
+        let options: RequestOptions = serde_json::from_str(
+            r#"{"http3":{"addr":"127.0.0.1:1"},"ciphers":"TLS_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+                "sigalgs":"ecdsa_secp256r1_sha256","tls_min_version":"1.3",
+                "quic_cid":"webkit","initial_packet_number":7}"#,
+        )
+        .unwrap();
+        let derived = derived_client(&handle, &options).unwrap().expect("a derived client");
+        let tls = derived.prepared().quic_tls().expect("an HTTP/3 preset");
+        assert_eq!(tls.ciphers, "TLS_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256");
+        assert!(tls.sigalgs.contains("sha256"), "{:?}", tls.sigalgs);
+        // QUIC only ever negotiates TLS 1.3, so `tls_min_version` is satisfied
+        // rather than dropped: the request still builds without an error.
+        assert_eq!(derived.prepared().cid_profile_override(), Some("webkit"));
+        assert_eq!(derived.prepared().initial_packet_number(), Some(7));
     }
 }
 

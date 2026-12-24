@@ -78,6 +78,16 @@ pub(super) fn apply_quic_tls(tls: &mut QuicTls, overrides: &Overrides) -> Result
     if let Some(limit) = overrides.key_shares_limit {
         tls.limit_key_shares(limit);
     }
+    // The TCP lists reach the QUIC ClientHello too: a caller who names
+    // `ciphers`/`curves` means both handshakes, exactly as `sigalgs` above
+    // already does. Without these two the override was accepted and then
+    // dropped on the HTTP/3 path.
+    if let Some(list) = overrides.cipher_list.as_deref() {
+        tls.ciphers = list.to_string();
+    }
+    if let Some(list) = overrides.curves.as_deref() {
+        tls.curves = list.to_string();
+    }
     // HTTP/3-only inputs replace the TCP values on this path.
     if let Some(curves) = overrides.http3_curves.as_deref() {
         tls.curves = curves.to_string();

@@ -1122,6 +1122,25 @@ mod tests {
         assert_eq!(prepared.http3_settings(), None, "no settings override leaves the profile list");
         assert_eq!(prepared.http3_pseudo_order(), Some("msap"));
     }
+
+    #[test]
+    fn the_tcp_tls_lists_also_land_on_the_quic_tls() {
+        // `ciphers` and `curves` mean both handshakes, like `sigalgs` already
+        // did. The QUIC ClientHello used to keep the preset's values, so a
+        // caller naming them got them on HTTP/2 and silently not on HTTP/3.
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.cipher_list = Some("TLS_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".to_string());
+        overrides.curves = Some("X25519".to_string());
+        let prepared = Prepared::prepare(profile, &overrides).unwrap();
+        let quic = prepared.quic_tls().expect("chrome150 has an HTTP/3 preset");
+        assert_eq!(quic.ciphers, "TLS_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256");
+        assert_eq!(quic.curves, "X25519");
+        // The HTTP/3-specific lists still win over them.
+        overrides.http3_curves = Some("P-256".to_string());
+        let prepared = Prepared::prepare(profile, &overrides).unwrap();
+        assert_eq!(prepared.quic_tls().unwrap().curves, "P-256");
+    }
 }
 
 #[cfg(test)]
