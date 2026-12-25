@@ -10376,4 +10376,243 @@ fn option_keys_reports_the_handle_and_request_sets_through_the_abi() {
         "follow_redirects' request spelling is a handle key: {value}"
     );
     assert!(request.contains(&"allow_redirects"), "a request takes allow_redirects too: {value}");
+    // The bound-read and source-address keys are options on both levels, so
+    // the reflected sets must name them; a binding that only knows the old
+    // keys would drop them.
+    for key in ["read_timeout_ms", "local_address", "local_addresses"] {
+        assert!(handle.contains(&key), "the handle key set lost `{key}`: {value}");
+        assert!(request.contains(&key), "the request key set lost `{key}`: {value}");
+    }
+}
+
+/// A handle's `read_timeout_ms` and the source-address keys are recorded like
+/// every other option, so a binding can read back what it set. An invalid
+/// source address fails at construction, not on the first send.
+#[test]
+fn read_timeout_and_source_address_are_recorded_and_validated() {
+    let handle = rci_client_new_with_options(
+        c"chrome150".as_ptr(),
+        c"{\"read_timeout_ms\":1500,\"local_address\":\"127.0.0.2\"}".as_ptr(),
+    );
+    assert!(
+        !handle.is_null(),
+        "{}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    let recorded = unsafe { take(rci_client_options(handle)) };
+    assert_eq!(recorded["options"]["read_timeout_ms"], 1500, "{recorded}");
+    assert_eq!(recorded["options"]["local_address"], "127.0.0.2", "{recorded}");
+    rci_client_free(handle);
+
+    // The per-family list round-trips too, including a null family.
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"local_addresses\":[\"127.0.0.2\",null]}".as_ptr());
+    assert!(!handle.is_null());
+    let recorded = unsafe { take(rci_client_options(handle)) };
+    assert_eq!(recorded["options"]["local_addresses"][0], "127.0.0.2", "{recorded}");
+    assert!(recorded["options"]["local_addresses"][1].is_null(), "{recorded}");
+    rci_client_free(handle);
+
+    // A name is not an address; a handle refuses it rather than binding
+    // 0.0.0.0 and pretending.
+    for bad in [
+        r#"{"local_address":"localhost"}"#,
+        r#"{"local_addresses":["127.0.0.2","127.0.0.3"]}"#,
+        r#"{"local_addresses":["::1","::1"]}"#,
+    ] {
+        let handle = rci_client_new_with_options(c"chrome150".as_ptr(), cstr(bad).as_ptr());
+        assert!(handle.is_null(), "{bad} must be refused");
+        let error = unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy().to_string();
+        assert!(error.contains("local_address"), "{bad}: {error}");
+    }
+}
+
+/// A request-level `read_timeout_ms` is bound to that one request's body
+/// reads: a peer that sends headers and then stalls is a `kind=timeout`
+/// error, while the default (no bound) waits for the body.
+#[test]
+fn a_request_read_timeout_trips_on_a_stalled_body() {
+    use rust_curl_impersonate_ffi::rci_request_with_options;
+    let port = slow_body_server();
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    assert!(!handle.is_null());
+    let url = format!("http://127.0.0.1:{port}/");
+    let started = std::time::Instant::now();
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&url).as_ptr(),
+            c"{\"read_timeout_ms\":300,\"timeout_ms\":20000}".as_ptr(),
+        ))
+    };
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "read_timeout did not bite: {reply}"
+    );
+    assert_eq!(reply["kind"], "timeout", "{reply}");
+    rci_client_free(handle);
+
+    // `0` cannot mean "unbounded" at the request level: the handle's value is
+    // what a request falls back to, so a request-level 0 is a typo.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"http://127.0.0.1:1/".as_ptr(),
+            c"{\"read_timeout_ms\":0}".as_ptr(),
+        ))
+    };
+    assert!(
+        reply["error"].as_str().is_some_and(|text| text.contains("read_timeout_ms")),
+        "{reply}"
+    );
+    rci_client_free(handle);
+}
+
+/// A `local_address` on the handle really binds the TCP socket it opens: a
+/// `127.0.0.1` peer reports the connection's source as `127.0.0.2`, and the
+/// same request without the bind reports `127.0.0.1`.
+#[test]
+fn a_handle_local_address_binds_the_tcp_socket() {
+    let port = local_server();
+    let url = format!("http://127.0.0.1:{port}/");
+    let bound = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"local_address\":\"127.0.0.2\"}".as_ptr());
+    assert!(!bound.is_null());
+    // The `local_ip`/`local_port` keys only appear on the detailed response,
+    // so this asks through the `*_with_options` entry even with no options.
+    let reply = unsafe {
+        take(rci_request_with_options(
+            bound,
+            c"GET".as_ptr(),
+            cstr(&url).as_ptr(),
+            c"{}".as_ptr(),
+        ))
+    };
+    assert_eq!(reply["status"], 200, "{reply}");
+    assert_eq!(
+        reply["local_ip"], "127.0.0.2",
+        "the socket must leave from the named address: {reply}"
+    );
+    rci_client_free(bound);
+
+    let plain = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe {
+        take(rci_request_with_options(
+            plain,
+            c"GET".as_ptr(),
+            cstr(&url).as_ptr(),
+            c"{}".as_ptr(),
+        ))
+    };
+    assert_ne!(
+        reply["local_ip"], "127.0.0.2",
+        "without the bind the source is the route's: {reply}"
+    );
+    rci_client_free(plain);
+}
+
+/// A request-level `local_address` builds a derived client for that request
+/// alone: it binds its own socket and the handle's next request is back on the
+/// route's source address.
+#[test]
+fn a_request_local_address_binds_only_that_request() {
+    use rust_curl_impersonate_ffi::rci_request_with_options;
+    let port = local_server();
+    let url = format!("http://127.0.0.1:{port}/");
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    assert!(!handle.is_null());
+    let bound = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&url).as_ptr(),
+            c"{\"local_address\":\"127.0.0.3\"}".as_ptr(),
+        ))
+    };
+    assert_eq!(bound["status"], 200, "{bound}");
+    assert_eq!(bound["local_ip"], "127.0.0.3", "{bound}");
+    let plain = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            cstr(&url).as_ptr(),
+            c"{}".as_ptr(),
+        ))
+    };
+    assert_ne!(plain["local_ip"], "127.0.0.3", "the handle was not rebound: {plain}");
+    rci_client_free(handle);
+}
+
+/// The HTTP/3 UDP socket honours a handle `local_address` too, and a request
+/// `read_timeout_ms` bounds its body reads: the stalled QUIC peer reports
+/// `kind=timeout` on the derived endpoint.
+#[test]
+fn http3_honours_local_address_and_read_timeout() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let reply = runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running, _peer) = testserver::serve_stalled_body("late", std::time::Duration::from_millis(2500)).await.unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle_options = serde_json::json!({ "local_address": "127.0.0.4", "insecure": true }).to_string();
+            let handle = rci_client_new_with_options(c"chrome150".as_ptr(), cstr(&handle_options).as_ptr());
+            assert!(!handle.is_null(), "{}", CStr::from_ptr(rci_last_error()).to_string_lossy());
+            let request_options = serde_json::json!({ "http3": {"addr": addr_text}, "read_timeout_ms": 300 }).to_string();
+            let reply = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://localhost/stalled".as_ptr(),
+                cstr(&request_options).as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        drop(running);
+        reply
+    });
+    assert_eq!(reply["kind"], "timeout", "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("read_timeout"), "{reply}");
+}
+
+#[test]
+fn http3_binds_the_udp_socket_to_the_handle_local_address() {
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let (reply, peer) = runtime.block_on(async {
+        let _serial = testserver::serial().await;
+        testserver::clear_test_roots();
+        let (address, running, peer) = testserver::serve_stalled_body("late", std::time::Duration::from_millis(20)).await.unwrap();
+        let addr_text = address.to_string();
+        let reply = tokio::task::spawn_blocking(move || unsafe {
+            let handle_options = serde_json::json!({ "local_address": "127.0.0.4", "insecure": true }).to_string();
+            let handle = rci_client_new_with_options(c"chrome150".as_ptr(), cstr(&handle_options).as_ptr());
+            assert!(!handle.is_null(), "{}", CStr::from_ptr(rci_last_error()).to_string_lossy());
+            let request_options = serde_json::json!({ "http3": {"addr": addr_text} }).to_string();
+            let reply = take(rci_request_with_options(
+                handle,
+                c"GET".as_ptr(),
+                c"https://localhost/stalled".as_ptr(),
+                cstr(&request_options).as_ptr(),
+            ));
+            rci_client_free(handle);
+            reply
+        })
+        .await
+        .unwrap();
+        let peer = *peer.lock().unwrap();
+        drop(running);
+        (reply, peer)
+    });
+    assert_eq!(reply["status"], 200, "{reply}");
+    let peer = peer.expect("the handshake should have recorded the QUIC peer address");
+    assert_eq!(
+        peer.ip(),
+        std::net::IpAddr::from([127, 0, 0, 4]),
+        "the HTTP/3 UDP socket left from {peer}, not the handle's local_address"
+    );
 }

@@ -119,7 +119,10 @@ OPTIONS = [
     ("http_version", "string", "unset", "curl_cffi's `http_version`: `1.1`, `2.0` (h2c prior knowledge over cleartext), `2tls` (https only) or `2_prior_knowledge`. Overrides `http1_only`; `1.0` and `3` are refused."),
     ("insecure", "boolean", "false", "skip TLS certificate and hostname checks (curl `-k`); the ClientHello is unchanged."),
     ("connect_timeout_ms", "number", "unset", "bound connection establishment (DNS + TCP + TLS) alone, in milliseconds."),
+    ("read_timeout_ms", "number", "unset", "bound the gap between each read of a response body, in milliseconds (`0` is unbounded). The whole exchange also has `timeout_ms`; HTTP/3 honours the same bound."),
     ("interface", "string", "none", "bind outbound sockets to this interface (`eth0`, `lo`)."),
+    ("local_address", "string", "none", "bind outbound sockets to this source address (`192.168.1.83`, `::1`); a config error if it is not an IP address. The HTTP/3 UDP socket binds too."),
+    ("local_addresses", "array of [v4, v6]", "none", "per-family source addresses, `[\"192.168.1.83\", \"::1\"]`; either may be null, each is validated, and it overrides `local_address`."),
     ("dns", "string or array of string", "system resolver", "DNS servers for every lookup the client makes (curl_cffi `dns=`, curl "
      "`CURLOPT_DNS_SERVERS`). Entries are IP addresses; an `ip:port` entry uses that port, a bare IP uses 53."),
     ("doh_url", "string", "none", "resolve names through this DNS-over-HTTPS endpoint (RFC 8484 POST, curl_cffi `doh_url=`); "
@@ -484,6 +487,9 @@ def _param_role(returns, type_text, name, function=""):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--render", action="store_true")
+    # Comparing is the default; `--check` spells it out so a CI step can say
+    # what it means instead of relying on the absence of a flag.
+    parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     text, missing = render()
     if missing:

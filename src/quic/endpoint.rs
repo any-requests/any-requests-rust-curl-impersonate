@@ -54,6 +54,15 @@ pub struct H3Bind {
     /// Bind the UDP socket to this interface (`interface` in the ABI). Only
     /// platforms with `SO_BINDTODEVICE`/`IP_BOUND_IF` honour it.
     pub interface: Option<String>,
+    /// Bind the UDP socket to this source address (`local_address`/
+    /// `local_addresses` in the ABI), so HTTP/3 leaves from the same address
+    /// the TCP connector does. It wins over the `H3_BIND` environment fallback.
+    pub local_address: Option<std::net::IpAddr>,
+    /// Bound each gap while reading the response body (curl_cffi's
+    /// `timeout=(connect, read)` read half). `None` waits as long as the
+    /// whole-exchange `timeout` allows. HTTP/3 does not go through the wreq
+    /// layer that applies this to TCP, so the endpoint carries it.
+    pub read_timeout: Option<std::time::Duration>,
 }
 
 /// A QUIC endpoint configured for one browser preset.
@@ -83,6 +92,8 @@ pub struct H3Endpoint {
     client_transport: Arc<TransportConfig>,
     /// Skip chain and hostname checks for this endpoint's handshake.
     insecure: bool,
+    /// Bound each response-body read gap (see [`H3Bind::read_timeout`]).
+    read_timeout: Option<std::time::Duration>,
 }
 
 impl H3Endpoint {
@@ -106,6 +117,8 @@ impl H3Endpoint {
             insecure: false,
             ca_der: None,
             interface: None,
+            local_address: None,
+            read_timeout: None,
         };
         Self::bind_with(profile, initial_packet_number, bind)
     }
@@ -149,7 +162,12 @@ impl H3Endpoint {
         // Bind to the address the caller asks for. `0.0.0.0` is wrong on a host
         // whose policy routing diverts unbound sockets onto a tunnel, so the
         // default is the interface that carries the default route.
-        let bind_addr = std::env::var("H3_BIND").unwrap_or_else(|_| "0.0.0.0:0".to_string());
+        let bind_addr = match bind.local_address {
+            // A caller-named source address is the whole point of the option;
+            // the environment fallback only applies when none is given.
+            Some(address) => std::net::SocketAddr::new(address, 0).to_string(),
+            None => std::env::var("H3_BIND").unwrap_or_else(|_| "0.0.0.0:0".to_string()),
+        };
         let socket = UdpSocket::bind(&bind_addr).map_err(|error| error.to_string())?;
         bind_interface(&socket, bind.interface.as_deref())?;
         let mut endpoint_config = EndpointConfig::new(Arc::new(BoringHmacKey::random()));
@@ -179,6 +197,7 @@ impl H3Endpoint {
             transport_parameters,
             client_transport: transport,
             insecure: bind.insecure,
+            read_timeout: bind.read_timeout,
         })
     }
 
@@ -206,6 +225,14 @@ impl H3Endpoint {
     /// HTTP/3 SETTINGS the preface writes.
     pub fn settings_for_send(&self) -> &[H3Setting] {
         self.settings.as_deref().unwrap_or(self.profile.settings)
+    }
+
+    /// Set the bound on each response-body read gap (see
+    /// [`H3Bind::read_timeout`]). The endpoint a client build already carries
+    /// gets it from `H3Bind`; this setter is for an endpoint rebuilt per request.
+    pub fn with_read_timeout(mut self, read_timeout: Option<std::time::Duration>) -> Self {
+        self.read_timeout = read_timeout;
+        self
     }
 
     /// Bind the endpoint's handshake verification mode: `insecure` skips chain
@@ -346,7 +373,19 @@ impl H3Endpoint {
     ) -> Result<H3Response, String> {
         let exchange = async {
             let (connection, _, qpack) = self.open(addr, host, timeout).await?;
-            request(self, &connection, qpack.as_deref(), method, host, path, headers, cookies, body).await
+            request(
+                self,
+                &connection,
+                qpack.as_deref(),
+                method,
+                host,
+                path,
+                headers,
+                cookies,
+                body,
+                self.read_timeout,
+            )
+            .await
         };
         match timeout {
             Some(bound) => tokio::time::timeout(bound, exchange).await.map_err(|_| timeout_message(bound))?,
@@ -390,6 +429,7 @@ impl H3Endpoint {
         mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
         timeout: Option<std::time::Duration>,
     ) -> Result<(), String> {
+        let read_timeout = self.read_timeout;
         let exchange = async {
             let (connection, _, qpack) = self.open(addr, host, timeout).await?;
             let (mut send, mut recv) = connection.open_bi().await.map_err(|error| format!("open bi: {error:?}"))?;
@@ -404,7 +444,10 @@ impl H3Endpoint {
             let mut heads = false;
             let mut chunk = [0u8; 4096];
             loop {
-                let read = recv.read(&mut chunk).await.map_err(|error| format!("read response: {error:?}"))?;
+                let read = match read_timeout {
+                    Some(bound) => bounded(tokio::time::timeout(bound, recv.read(&mut chunk)).await, bound)?,
+                    None => recv.read(&mut chunk).await.map_err(|error| format!("read response: {error:?}"))?,
+                };
                 match read {
                     Some(n) => buf.extend_from_slice(&chunk[..n]),
                     None => break,
@@ -444,6 +487,22 @@ pub struct H3Response {
     /// Fields from HTTP/3 trailers (a HEADERS frame after the body ends), which
     /// the client already advertises with `TE: trailers` on several presets.
     pub trailers: Vec<(String, String)>,
+}
+
+/// Turn a bounded read's elapsed timeout into the same wording
+/// [`timeout_message`] uses, so a stalled body is `kind=timeout` to the ABI.
+fn bounded<E: std::fmt::Debug>(
+    read: Result<Result<Option<usize>, E>, tokio::time::error::Elapsed>,
+    bound: std::time::Duration,
+) -> Result<Option<usize>, String> {
+    match read {
+        Ok(Ok(read)) => Ok(read),
+        Ok(Err(error)) => Err(format!("read response: {error:?}")),
+        Err(_) => Err(format!(
+            "the HTTP/3 response read timed out after {} ms (read_timeout)",
+            bound.as_millis()
+        )),
+    }
 }
 
 /// The message a bounded QUIC exchange reports when the clock runs out. The
@@ -623,6 +682,7 @@ async fn request(
     extra_headers: &[(String, Option<String>)],
     cookies: &[String],
     body: &[u8],
+    read_timeout: Option<std::time::Duration>,
 ) -> Result<H3Response, String> {
     let (mut send, mut recv) = connection.open_bi().await.map_err(|error| format!("open bi: {error:?}"))?;
     let owned = request_headers(endpoint, method, host, path, extra_headers, cookies);
@@ -642,7 +702,13 @@ async fn request(
     let mut trailers = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        let read = recv.read(&mut chunk).await.map_err(|error| format!("read response: {error:?}"))?;
+        // `read_timeout` bounds each gap between reads, as the TCP path's
+        // wreq layer does for a response body; the total `timeout` still
+        // bounds the whole exchange around this call.
+        let read = match read_timeout {
+            Some(bound) => bounded(tokio::time::timeout(bound, recv.read(&mut chunk)).await, bound)?,
+            None => recv.read(&mut chunk).await.map_err(|error| format!("read response: {error:?}"))?,
+        };
         match read {
             Some(n) => buf.extend_from_slice(&chunk[..n]),
             None => break,
@@ -909,6 +975,8 @@ mod branch_tests {
                     insecure: false,
                     ca_der: None,
                     interface: None,
+                    local_address: None,
+                    read_timeout: None,
                 },
             )
             .unwrap()

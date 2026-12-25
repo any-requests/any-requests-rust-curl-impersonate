@@ -29,6 +29,7 @@ mod http3;
 mod jar;
 mod lookup;
 mod pem;
+mod socket_bind;
 
 /// A client bound to one [`Profile`].
 pub struct Client {
@@ -50,6 +51,13 @@ pub struct Client {
     /// The interface the TCP connector was bound to, passed on to the QUIC
     /// endpoint so `interface` covers HTTP/3 too.
     pub(crate) interface_name: Option<String>,
+    /// The source address outbound sockets bind to (`local_address`/
+    /// `local_addresses`), passed on to the QUIC endpoint's UDP socket.
+    pub(crate) local_address: Option<std::net::IpAddr>,
+    /// Bound each gap while reading a response body (`read_timeout_ms`),
+    /// passed on to the QUIC endpoint: HTTP/3 does not go through the wreq
+    /// layer that applies it to TCP.
+    pub(crate) read_timeout: Option<Duration>,
     pub(crate) cookies: Arc<ChangeLog>,
     pub(crate) redirects: Arc<Mutex<Vec<String>>>,
 }
@@ -96,6 +104,8 @@ impl Client {
             insecure: false,
             no_system_proxy: false,
             interface: None,
+            read_timeout: None,
+            local_addresses: (None, None),
             identity: None,
             extra_roots: Vec::new(),
             retry_policy: None,
@@ -269,6 +279,10 @@ pub struct ClientBuilder {
     /// `true` ignores the process's proxy environment variables.
     no_system_proxy: bool,
     interface: Option<String>,
+    /// Bound each response read gap (wreq's `read_timeout`).
+    pub(crate) read_timeout: Option<Duration>,
+    /// Source address per family (`local_address`/`local_addresses` span).
+    pub(crate) local_addresses: (Option<std::net::Ipv4Addr>, Option<std::net::Ipv6Addr>),
     identity: Option<wreq::tls::trust::Identity>,
     /// A retry policy for transient protocol errors, if the caller set one.
     retry_policy: Option<wreq::retry::Policy>,
@@ -716,6 +730,8 @@ impl ClientBuilder {
         let interface_name = self.interface.clone();
         let extra_roots = (!self.extra_roots.is_empty()).then(|| self.extra_roots.clone());
         let timeout = self.timeout;
+        let read_timeout = self.read_timeout;
+        let local_address = self.local_addresses.0.map(std::net::IpAddr::V4).or(self.local_addresses.1.map(std::net::IpAddr::V6));
         if self.doh_url.as_deref().is_some_and(|url| !url.starts_with("https://")) {
             return Err(arg_error("doh_url must be an https:// URL"));
         }
@@ -765,6 +781,12 @@ impl ClientBuilder {
         }
         if let Some(connect_timeout) = self.connect_timeout {
             builder = builder.connect_timeout(connect_timeout);
+        }
+        if let Some(read_timeout) = self.read_timeout {
+            builder = builder.read_timeout(read_timeout);
+        }
+        if self.local_addresses.0.is_some() || self.local_addresses.1.is_some() {
+            builder = builder.local_addresses(self.local_addresses.0, self.local_addresses.1);
         }
         if let Some(interface) = self.interface.as_deref() {
             // The transport only implements the bind on platforms with
@@ -863,6 +885,8 @@ impl ClientBuilder {
             timeout,
             ca_der: extra_roots,
             interface_name,
+            local_address,
+            read_timeout,
             cookies,
             redirects,
         })

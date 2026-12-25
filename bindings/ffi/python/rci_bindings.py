@@ -2540,7 +2540,8 @@ def post(url: str, *, body: Any = None, impersonate: Optional[str] = None,
 # The option keys `rci_client_new_with_options` (a handle) accepts, so a
 # module-level call can split them from the per-request ones.
 _HANDLE_OPTION_KEYS = frozenset({
-    "timeout_ms", "connect_timeout_ms", "proxy", "proxies", "proxy_auth", "follow_redirects",
+    "timeout_ms", "connect_timeout_ms", "read_timeout_ms", "local_address", "local_addresses",
+    "proxy", "proxies", "proxy_auth", "follow_redirects",
     "follow_safe", "max_redirects", "pool_max_idle_per_host", "headers", "split_cookies",
     "http1_only", "http_version", "insecure", "interface", "dns", "doh_url", "pkcs12_base64",
     "pkcs12_password", "cert_pem_base64", "key_pem_base64", "base_headers", "default_headers",

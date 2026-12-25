@@ -21,7 +21,9 @@ impl Client {
     /// was built with. The QUIC handshake used to verify unconditionally and
     /// never saw `insecure`/`ca_pem`, so a handle built with `verify=False`
     /// still failed on a self-signed QUIC peer. `insecure` here is the handle's
-    /// own switch, and `ca_der` its extra roots.
+    /// own switch, and `ca_der` its extra roots. The client's `local_address`
+    /// and `read_timeout` ride in `H3Bind`, so every endpoint built here
+    /// carries them.
     pub fn http3_endpoint_with(&self, insecure: bool, ca_der: Option<Vec<Vec<u8>>>) -> Result<H3Endpoint, String> {
         let profile = self.prepared.http3().copied().ok_or_else(|| "HTTP/3 is unavailable".to_string())?;
         let tls = self.prepared.quic_tls().cloned().ok_or_else(|| "HTTP/3 is unavailable".to_string())?;
@@ -41,6 +43,8 @@ impl Client {
                 insecure,
                 ca_der,
                 interface: self.interface_name.clone(),
+                local_address: self.local_address,
+                read_timeout: self.read_timeout,
             },
         )
     }

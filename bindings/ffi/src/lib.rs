@@ -706,9 +706,23 @@ struct Options {
     /// Bound the connection-establishment phase alone, in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     connect_timeout_ms: Option<u64>,
+    /// Bound the gap between each read of a response body, in milliseconds
+    /// (curl_cffi's `timeout=(connect, read)` read half). `0` is unbounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read_timeout_ms: Option<u64>,
     /// Bind outbound sockets to this interface (`eth0`, `lo`, ...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     interface: Option<String>,
+    /// Bind outbound sockets to this source address (`192.168.1.83`,
+    /// `::1`), curl's `CURLOPT_INTERFACE` when it names an address. The
+    /// HTTP/3 UDP socket binds to it too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_address: Option<String>,
+    /// Per-family source addresses, `["192.168.1.83", "::1"]` (either may
+    /// be null). Each family binds its own; both are validated at build
+    /// time. Overrides `local_address` when given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_addresses: Option<Vec<Option<String>>>,
     /// DNS servers for this handle's lookups (curl_cffi's `dns=`): a
     /// comma-separated string or an array of them. An `ip:port` entry uses
     /// that port; a bare IP uses 53.
@@ -1145,6 +1159,14 @@ fn build_client(
     if let Some(connect_timeout) = options.connect_timeout_ms {
         builder = builder.connect_timeout(Duration::from_millis(connect_timeout));
     }
+    // `0` keeps the default (no read bound), so a binding can pass 0 to clear.
+    if let Some(read_timeout) = options.read_timeout_ms.filter(|ms| *ms > 0) {
+        builder = builder.read_timeout(Duration::from_millis(read_timeout));
+    }
+    let local = parse_local_bind(options.local_address.as_deref(), options.local_addresses.as_deref())?;
+    if local.0.is_some() || local.1.is_some() {
+        builder = builder.local_addresses(local.0, local.1);
+    }
     if let Some(interface) = options.interface.as_deref() {
         set_interface!(builder, interface);
     }
@@ -1487,6 +1509,47 @@ fn curl_option_headers(value: &serde_json::Value, code: u32) -> Result<Vec<(Stri
     Ok(headers)
 }
 
+/// Parse one `local_address` string (`192.168.1.83`, `::1`) into an IP.
+fn parse_local_address(entry: &str) -> Result<IpAddr, String> {
+    let bare = entry.trim().strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).unwrap_or_else(|| entry.trim());
+    bare.parse::<IpAddr>().map_err(|_| format!("local_address {entry:?} is not an IP address"))
+}
+
+/// Read `local_address`/`local_addresses` into the builder's per-family pair.
+/// A string names one address; a `[v4, v6]` list names each family (an entry
+/// may be null, and both are validated so a typo is an error). The list wins
+/// when both key spellings are given, and a listed address must match the
+/// family it sits in.
+fn parse_local_bind(
+    address: Option<&str>,
+    addresses: Option<&[Option<String>]>,
+) -> Result<(Option<std::net::Ipv4Addr>, Option<std::net::Ipv6Addr>), String> {
+    let Some(entries) = addresses else {
+        let Some(text) = address else { return Ok((None, None)) };
+        return Ok(match parse_local_address(text)? {
+            IpAddr::V4(v4) => (Some(v4), None),
+            IpAddr::V6(v6) => (None, Some(v6)),
+        });
+    };
+    let mut pair = (None, None);
+    if let Some(entry) = entries.first().and_then(Option::as_deref) {
+        match parse_local_address(entry)? {
+            IpAddr::V4(v4) => pair.0 = Some(v4),
+            IpAddr::V6(v6) => return Err(format!("local_addresses[0] must be an IPv4 address, got {entry:?} ({v6})")),
+        }
+    }
+    if let Some(entry) = entries.get(1).and_then(Option::as_deref) {
+        match parse_local_address(entry)? {
+            IpAddr::V4(v4) => return Err(format!("local_addresses[1] must be an IPv6 address, got {entry:?} ({v4})")),
+            IpAddr::V6(v6) => pair.1 = Some(v6),
+        }
+    }
+    if let Some(entry) = entries.get(2).and_then(Option::as_deref) {
+        return Err(format!("local_addresses has 2 entries ([v4, v6]); {entry:?} is extra"));
+    }
+    Ok(pair)
+}
+
 /// Read a `CURLOPT_SSLCERT`/`SSLKEY` path and hand it to the PEM path as
 /// base64, so the same `Identity` code builds the certificate.
 fn read_certificate_file(path: &str, code: u32) -> Result<String, String> {
@@ -1542,6 +1605,7 @@ impl Options {
                 155 => self.timeout_ms = Some(curl_option_i64(&value, code)?.max(0) as u64),
                 78 => self.connect_timeout_ms = Some(curl_option_i64(&value, code)?.max(0) as u64 * 1000),
                 156 => self.connect_timeout_ms = Some(curl_option_i64(&value, code)?.max(0) as u64),
+                159 => self.read_timeout_ms = Some(curl_option_i64(&value, code)?.max(0) as u64),
                 52 => self.follow_redirects = Some(AllowRedirects::Bool(curl_option_bool(&value, code)?)),
                 68 => self.max_redirects = Some(curl_option_i64(&value, code)?.max(0) as usize),
                 64 => {
@@ -1571,6 +1635,7 @@ impl Options {
                     }
                 }
                 10062 => self.interface = Some(curl_option_str(&value, code)?),
+                10065 => self.local_address = Some(curl_option_str(&value, code)?),
                 10211 => self.dns = Some(DnsServers::One(curl_option_str(&value, code)?)),
                 10279 => self.doh_url = Some(curl_option_str(&value, code)?),
                 10083 => self.ciphers = Some(curl_option_str(&value, code)?),
@@ -1610,6 +1675,9 @@ impl RequestOptions {
                 155 => self.timeout_ms = Some(curl_option_i64(&value, code)?.max(0) as u64),
                 52 => self.allow_redirects = Some(AllowRedirects::Bool(curl_option_bool(&value, code)?)),
                 68 => self.max_redirects = Some(curl_option_i64(&value, code)?.max(0) as usize),
+                78 => self.connect_timeout_ms = Some(curl_option_i64(&value, code)?.max(0) as u64 * 1000),
+                156 => self.connect_timeout_ms = Some(curl_option_i64(&value, code)?.max(0) as u64),
+                159 => self.read_timeout_ms = Some(curl_option_i64(&value, code)?.max(0) as u64),
                 84 => self.http1_only = Some(curl_option_http1_only(&value, code)?),
                 10004 => self.proxy = Some(curl_option_str(&value, code)?),
                 10006 => self.proxy_auth = Some(split_user_password(&curl_option_str(&value, code)?)),
@@ -1627,6 +1695,7 @@ impl RequestOptions {
                     }
                 }
                 10062 => self.interface = Some(curl_option_str(&value, code)?),
+                10065 => self.local_address = Some(curl_option_str(&value, code)?),
                 10211 => self.dns = Some(DnsServers::One(curl_option_str(&value, code)?)),
                 10279 => self.doh_url = Some(curl_option_str(&value, code)?),
                 10083 => self.ciphers = Some(curl_option_str(&value, code)?),
@@ -3083,6 +3152,9 @@ fn derived_client(handle: &HandleInner, options: &RequestOptions) -> Result<Opti
         && options.verify.is_none()
         && options.ca_pem.is_none()
         && options.discard_cookies.is_none()
+        && options.read_timeout_ms.is_none()
+        && options.local_address.is_none()
+        && options.local_addresses.is_none()
         && !h3_perk
         && !h3_tls
     {
@@ -3115,6 +3187,18 @@ fn derived_client(handle: &HandleInner, options: &RequestOptions) -> Result<Opti
     }
     if let Some(discard) = options.discard_cookies {
         base.discard_cookies = Some(discard);
+    }
+    // The read bound and the source address are client-wide in the transport
+    // (the bounds and the connector's bind options), so a request that names
+    // them gets a derived client; the normal path's request builder has no
+    // way to carry them. `base.local_address` is dropped as a spelling so the
+    // pair below is the only one the derived build reads.
+    if let Some(read) = options.read_timeout_ms {
+        base.read_timeout_ms = Some(read);
+    }
+    if options.local_address.is_some() || options.local_addresses.is_some() {
+        base.local_address = options.local_address.clone();
+        base.local_addresses = options.local_addresses.clone();
     }
     // The HTTP/3 path has no request-level emulation: it sends the client's
     // own `QuicTls`, so every TLS knob this request names has to reach the
@@ -4275,6 +4359,13 @@ struct RequestOptions {
     /// on the client.
     #[serde(default)]
     connect_timeout_ms: Option<u64>,
+    /// Bound the gap between each read of this request's response body, in
+    /// milliseconds (the read half of curl_cffi's `timeout=(connect, read)`).
+    /// It builds a derived client, because the transport keeps the read bound
+    /// with the handle's other timeout options; only this request's body sees
+    /// it.
+    #[serde(default)]
+    read_timeout_ms: Option<u64>,
     /// Redirects: unset keeps the handle's policy, `true`/`false` override it
     /// for this one request, and `"safe"` follows only for GET and HEAD. A
     /// libcurl `CurlFollow` number is accepted too (ABI 11).
@@ -4497,6 +4588,15 @@ struct RequestOptions {
     doh_url: Option<String>,
     #[serde(default)]
     interface: Option<String>,
+    /// Bind this request's sockets to a source address (`CURLOPT_INTERFACE`
+    /// with an address). Family mismatches fall back to the handle's bind for
+    /// the other family. It builds a derived client.
+    #[serde(default)]
+    local_address: Option<String>,
+    /// Per-family source addresses for this request (`[v4, v6]`, either may
+    /// be null); it builds a derived client.
+    #[serde(default)]
+    local_addresses: Option<Vec<Option<String>>>,
     #[serde(default)]
     cert_pem_base64: Option<String>,
     #[serde(default)]
@@ -4541,6 +4641,12 @@ fn parse_request_options(text: &str) -> Result<RequestOptions, String> {
     normalize_request_level(&mut value)?;
     let mut options: RequestOptions = serde_json::from_value(value).map_err(|error| format!("invalid request options: {error}"))?;
     options.apply_curl_options()?;
+    // The handle accepts `0` as "no read bound" (a binding can pass it to
+    // clear); a request-level bound has no handle value to fall back to, so
+    // `0` there is a typo, not a switch.
+    if options.read_timeout_ms == Some(0) {
+        return Err("read_timeout_ms must be a positive number of milliseconds".to_string());
+    }
     Ok(options)
 }
 
@@ -4623,6 +4729,19 @@ fn fold_request_aliases(object: &mut serde_json::Map<String, serde_json::Value>,
             "timeout" => {
                 if !object.contains_key("timeout_ms") {
                     object.insert("timeout_ms".to_string(), serde_json::Value::from(curl_cffi_timeout_ms(value)));
+                }
+                // The pair's read half is the gap between body reads, which
+                // `read_timeout_ms` names; a number keeps the total only, so
+                // the default (unbounded) read bound is unchanged.
+                if let serde_json::Value::Array(pair) = value {
+                    if !object.contains_key("read_timeout_ms") {
+                        if let Some(read) = pair.get(1).and_then(serde_json::Value::as_f64) {
+                            object.insert(
+                                "read_timeout_ms".to_string(),
+                                serde_json::Value::from((read.max(0.0) * 1000.0) as u64),
+                            );
+                        }
+                    }
                 }
                 if handle && !object.contains_key("connect_timeout_ms") {
                     if let serde_json::Value::Array(pair) = value {
@@ -4969,6 +5088,8 @@ fn apply_curl_cffi_object_into(
             | "curl_infos"
             | "debug"
             | "interface"
+            | "local_address"
+            | "local_addresses"
             | "dns"
             | "doh_url"
             | "base_url"
@@ -8698,6 +8819,7 @@ mod curl_option_tests {
             (155, serde_json::json!(3000)),
             (78, serde_json::json!(3)),
             (156, serde_json::json!(5000)),
+            (159, serde_json::json!(900)),
             (52, serde_json::json!(true)),
             (68, serde_json::json!(7)),
             (64, serde_json::json!(false)),
@@ -8709,6 +8831,7 @@ mod curl_option_tests {
             (10176, serde_json::json!("only-user")),
             (32, serde_json::json!(5)),
             (10062, serde_json::json!("lo")),
+            (10065, serde_json::json!("127.0.0.5")),
             (10211, serde_json::json!("1.2.3.4:53")),
             (10279, serde_json::json!("https://doh/dns-query")),
             (10083, serde_json::json!("TLS_AES_128_GCM_SHA256")),
@@ -8730,6 +8853,8 @@ mod curl_option_tests {
         // after "155", so the seconds form wins (`13` = 2 s = 2000 ms).
         assert_eq!(options.timeout_ms, Some(3000), "13 (2 s*1000) writes after 155 (3000 ms)");
         assert_eq!(options.connect_timeout_ms, Some(3000), "78 (3 s*1000) writes after 156 (5000 ms)");
+        assert_eq!(options.read_timeout_ms, Some(900), "CURLOPT_LOW_SPEED_TIME-style read bound");
+        assert_eq!(options.local_address.as_deref(), Some("127.0.0.5"), "CURLOPT_LOCALPORT's address half");
         assert_eq!(options.max_redirects, Some(7));
         assert_eq!(options.insecure, Some(true), "CURLOPT_SSL_VERIFYPEER false");
         assert_eq!(options.http1_only, Some(true));

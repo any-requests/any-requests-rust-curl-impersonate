@@ -711,6 +711,65 @@ fn bound_server() -> Result<(std::net::SocketAddr, quinn::Endpoint), String> {
     Ok((address, endpoint))
 }
 
+/// The QUIC peer address recorded by [`serve_stalled_body`], for tests that
+/// check the client's `local_address` reached the UDP socket.
+pub type StalledPeer = std::sync::Arc<std::sync::Mutex<Option<std::net::SocketAddr>>>;
+
+/// Like [`serve_once`], but the response's DATA frame is withheld for
+/// `gap` after the HEADERS frame, so a client's `read_timeout` has a stalled
+/// read to trip on. The leaf is a process-wide test root. The third element
+/// is filled with the peer address once the handshake completes.
+pub async fn serve_stalled_body(
+    body: &'static str,
+    gap: std::time::Duration,
+) -> Result<(std::net::SocketAddr, Running, StalledPeer), String> {
+    async fn answer(connection: &quinn::Connection, body: &'static str, gap: std::time::Duration) -> Result<(), String> {
+        exchange_prefaces(connection).await?;
+        let (mut send, mut recv) = connection.accept_bi().await.map_err(|e| format!("{e:?}"))?;
+        let mut request = bytes::BytesMut::new();
+        let mut chunk = [0u8; 4096];
+        while let Some(n) = recv.read(&mut chunk).await.map_err(|e| format!("{e:?}"))? {
+            request.extend_from_slice(&chunk[..n]);
+            while let Some(frame) = crate::quic::h3::decode_frame(&mut request) {
+                if let crate::quic::h3::Frame::Headers(_) = frame {
+                    let headers = [(":status", "200"), ("content-type", "text/plain")];
+                    let _ = send.write_all(&crate::quic::h3::headers_frame(&headers)).await;
+                    // The body arrives late: a client with a read bound gives
+                    // up here, one without it waits for the DATA frame.
+                    tokio::time::sleep(gap).await;
+                    let _ = send.write_all(&crate::quic::h3::data_frame(body.as_bytes())).await;
+                    let _ = send.finish();
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+    let (address, endpoint) = bound_server()?;
+    let peer = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let endpoint_clone = endpoint.clone();
+    let recorded_peer = std::sync::Arc::clone(&peer);
+    let task = tokio::spawn(async move {
+        let Some(incoming) = endpoint_clone.accept().await else { return };
+        let Ok(connection) = incoming.await else { return };
+        // The QUIC peer's address is the source address the client's UDP
+        // socket bound to, so a test can see `local_address` on HTTP/3.
+        *recorded_peer.lock().unwrap() = Some(connection.remote_address());
+        let _ = answer(&connection, body, gap).await;
+        let _ = connection.closed().await;
+    });
+    Ok((
+        address,
+        Running {
+            endpoint,
+            task,
+            ech_accepted: None,
+        },
+        peer,
+    ))
+}
+
 /// Run a server endpoint on `127.0.0.1:0` and return its address.
 ///
 /// The endpoint accepts one connection and answers one HTTP/3 request with

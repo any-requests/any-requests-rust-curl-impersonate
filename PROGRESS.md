@@ -2253,3 +2253,31 @@ silent no-op」禁止的行为。
 全量：`cargo test --workspace --all-targets` 全绿、clippy `-D warnings` 通过、
 `rustfmt --check` 无 diff、覆盖率 `lines covered: 139/139`（新增一行产品代码、无豁免）、
 所有门禁与站点镜像一致。
+
+## ABI 12 之外的三个新键：`read_timeout_ms`、`local_address`、`local_addresses`
+
+`rci.h` 里 curl_cffi 的 `timeout=(connect, read)` 只兑现了 connect 一半，`proxy=`
+之后 v4/v6 双栈源地址也没有任何入口。这一轮把两边补齐，全部是 append-only 新键：
+
+- handle `options_json` 与请求 `options_json` 都认 `read_timeout_ms`（毫秒，"读响应体
+  每次读的间隔上限"），handle 0 = 无界，请求级 0 是错误（没有 handle 值可回落）。
+- `local_address`（单地址）与 `local_addresses`（`[v4, v6]`，可 null）两级可设，
+  非 IP 字符串、族位放错、第三项都直接报错。HTTP/3 的 UDP socket 也绑这个地址，
+  不再只吃 `H3_BIND` 环境变量。
+- `curl_options` 补 `159`（read timeout）与 `10065`（local address），handle 与请求
+  两级都认；`timeout=[connect, read]` 的 read 半段落进 `read_timeout_ms`。
+- 请求级两键走派生客户端（transport 是 client-wide），因此只影响该请求；`local_address`
+  在请求级是替换 handle 的绑定而不是合并（文档里已写明）。
+- HTTP/3 没有 wreq 那层 read 超时，`H3Endpoint` 上存 `read_timeout`，两个读循环各包
+  一层 `tokio::time::timeout`，超时文本带 `read_timeout` 关键词以便归为 `kind=timeout`。
+
+**验证**：`read_timeout_and_source_address_are_recorded_and_validated`、
+`a_request_read_timeout_trips_on_a_stalled_body`（`slow_body_server` 发头后停顿，
+300 ms 内判 timeout）、`a_handle_local_address_binds_the_tcp_socket`（detail 里
+`local_ip=127.0.0.2`）、`a_request_local_address_binds_only_that_request`（同一回环
+服务上 127.0.0.3，随后不带绑定的请求不再是它）、
+`http3_binds_the_udp_socket_to_the_handle_local_address`（QUIC 对端看到 127.0.0.4）、
+`http3_honours_local_address_and_read_timeout`（stalled QUIC 体在 2500 ms 停顿下
+300 ms 判 timeout）。`option_keys_*` 断言三个键同时在 handle 与 request 键集里。
+全量 `cargo test --workspace --all-targets` 515+128+315 全绿、clippy `-D warnings` 通过、
+`rustfmt --check` 无 diff、`scripts/check_structure.py` 仍 50 模块 <900 产品行。
