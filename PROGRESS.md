@@ -2306,13 +2306,18 @@ Rust 层 `ClientBuilder::ws_header`/`http3_header` 与 `Overrides::websocket_hea
   给默认空列表的连接级 `headers`。
 - `src/lib.rs` 导出 `merge_headers`/`order_headers`，派生客户端用它合并请求级
   `http3_header` 与 handle 的列表（此前 `or` 在请求只写一对时把 handle 的列表整个丢掉）。
+- 自审时发现 `open_websocket` 在 `websocket_with_headers` 之后仍按
+  `options.headers.iter().chain(headers.iter())` 再 append 一遍：同名列会线上出现两次
+  （wreq 的 `header()` 是 append）。删掉该循环并加反向对照测试
+  `a_name_named_by_both_ws_header_spellings_is_sent_once`。
 
 **验证**：`a_handle_ws_header_reaches_the_handshake_and_keeps_the_preset_headers`、
 `a_connections_own_ws_header_lays_over_the_handles_set`、
 `an_illegal_handle_ws_header_fails_the_build`、
 `http3_header_overrides_reach_the_quic_field_set`（QUIC 录制服务看到 `x-handle: one`、
 `x-request: two`、`accept-language` 被删、`user-agent` 仍在）、
-`a_request_level_http3_header_is_a_request_error_when_it_is_not_a_header`；
+`a_request_level_http3_header_is_a_request_error_when_it_is_not_a_header`、
+`a_name_named_by_both_ws_header_spellings_is_sent_once`；
 Rust 侧 `a_websocket_header_override_merges_over_the_preset_list` 等。全量
 `cargo test -p rust-curl-impersonate --lib` 516、`-p rust-curl-impersonate-ffi --lib` 128、
 `--test abi` 320 全绿；`render_api_reference.py --check` 与 `check_abi.py` 均通过。
