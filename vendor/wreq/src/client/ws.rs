@@ -169,6 +169,21 @@ impl WebSocketRequestBuilder {
         self
     }
 
+    /// Remove a `Header` from this upgrade.
+    ///
+    /// The removal also hides a header the client would otherwise add as a
+    /// default, so an upgrade can drop one emulated handshake header without
+    /// swapping the whole set for a list of its own.
+    #[inline]
+    pub fn remove_header<K>(mut self, key: K) -> Self
+    where
+        HeaderName: TryFrom<K>,
+        <HeaderName as TryFrom<K>>::Error: Into<http::Error>,
+    {
+        self.inner = self.inner.remove_header(key);
+        self
+    }
+
     /// Add a set of Headers to the existing ones on this Request.
     ///
     /// The headers will be merged in to any already set.

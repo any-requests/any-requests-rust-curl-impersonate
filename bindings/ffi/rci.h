@@ -231,9 +231,17 @@ RciClient *rci_client_new(const char *profile);
  *     "header_order": "x-a,x-b",
  *     "http3_settings": "...", "http3_curves": "...", "http3_sigalgs": "...",
  *     "http3_pseudo_order": "masp", "http3_header_order": "x-a,x-b",
+ *     "http3_header": ["X-Handle: one", ["X-Extra","v"]],
+ *                                  HTTP/3 field overrides: replaced, removed
+ *                                  (empty value) or appended over the preset's
+ *                                  HTTP/3 set, for every QUIC request on this
+ *                                  handle (ABI 12),
  *     "http3_extension_order": "0-5-10-...",
  *     "quic_cid": "webkit"|"firefox", "initial_packet_number": 1,
  *     "quic_transport_parameters": "...",
+ *     "ws_header": ["X-Ws: hello", ["Sec-WebSocket-Protocol","chat"]],
+ *                                  WebSocket handshake field overrides over
+ *                                  the preset's handshake set (ABI 12),
  *     "ws_header_order": "...", "ws_disable_ticket": true,
  *     "ws_cert_compression": "...",
  *     "proxy_credential_no_reuse": true,
@@ -706,6 +714,12 @@ char *rci_websocket_close(RciClient *handle);
  *    "http3_settings":"1:9", "http3_curves":"...", "http3_sigalgs":"...",
  *    "http3_extension_order":"...", "http3_pseudo_order":"masp",
  *    "http3_header_order":"...",         HTTP/3 overrides for this request
+ *    "http3_header": [["x-request","two"], ["accept-language",""]],
+ *                                        further HTTP/3 fields for this QUIC
+ *                                        exchange only; a pair merges over
+ *                                        the handle's field set, an empty
+ *                                        value removes a field. Only an
+ *                                        `http3` request reads it (ABI 12).
  *    "quic_cid":"8", "initial_packet_number":7,
  *    "quic_transport_parameters":"ff00...",
  *    "http3":{"addr":"ip:port","host":null,"path":null,"fallback":false,

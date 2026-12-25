@@ -2281,3 +2281,38 @@ silent no-op」禁止的行为。
 300 ms 判 timeout）。`option_keys_*` 断言三个键同时在 handle 与 request 键集里。
 全量 `cargo test --workspace --all-targets` 515+128+315 全绿、clippy `-D warnings` 通过、
 `rustfmt --check` 无 diff、`scripts/check_structure.py` 仍 50 模块 <900 产品行。
+
+## 逐头覆盖入口：`ws_header` 与 `http3_header`（ABI 12）
+
+Rust 层 `ClientBuilder::ws_header`/`http3_header` 与 `Overrides::websocket_headers`/
+`http3_headers` 一直存在，但 FFI 从未填充，任何绑定都无法只改一个握手/HTTP/3 字段。
+这一轮把两级入口补全，并把语义统一成「合并」而不是「整表替换」：
+
+- handle `options_json` 新增 `ws_header` 与 `http3_header`，接受 `[["Name","v"]]`、
+  JSON 对象或 `"Name: v"` 行列表，落到 `ClientBuilder` 对应 setter；非法名/值、
+  行缺冒号都是建 handle 的 error（`validate_header_pairs`）。
+- 请求级 `RequestOptions.http3_header` 进入 `http3_headers()` 的 `extra`（排在
+  请求自己的 `headers` 之前，后者仍可覆盖），并烘进 `derived_client` 的
+  `base.http3_header`；`derived_client` 的提前返回条件加 `h3_fields`，`http3`
+  请求不再把该键静默丢掉。
+- 请求级 WebSocket 头走连接级入口：`rci_websocket_open_with_options` 的
+  `WebSocketOptions.headers`（+`header_order`），与 `headers_json` 合成一份后交给
+  `Client::websocket_with_headers`，后者对不在合并列表里的预设头调
+  `remove_header`（`vendor/wreq` 新增 `WebSocketRequestBuilder::remove_header`），
+  再逐条 `header()`，避免 wreq 客户端默认头把同名值再加一遍。
+- `Prepared::http3_fields`/`websocket_header_list(_over)` 与端点 `request_headers`
+  统一走 `policy::merge_headers`/`order_headers`；`json_pairs`/`json_pairs_optional`
+  的行形式缺冒号改为报错（与 CURLOPT 10023 一致），新增 `deserialize_pair_vec`
+  给默认空列表的连接级 `headers`。
+- `src/lib.rs` 导出 `merge_headers`/`order_headers`，派生客户端用它合并请求级
+  `http3_header` 与 handle 的列表（此前 `or` 在请求只写一对时把 handle 的列表整个丢掉）。
+
+**验证**：`a_handle_ws_header_reaches_the_handshake_and_keeps_the_preset_headers`、
+`a_connections_own_ws_header_lays_over_the_handles_set`、
+`an_illegal_handle_ws_header_fails_the_build`、
+`http3_header_overrides_reach_the_quic_field_set`（QUIC 录制服务看到 `x-handle: one`、
+`x-request: two`、`accept-language` 被删、`user-agent` 仍在）、
+`a_request_level_http3_header_is_a_request_error_when_it_is_not_a_header`；
+Rust 侧 `a_websocket_header_override_merges_over_the_preset_list` 等。全量
+`cargo test -p rust-curl-impersonate --lib` 516、`-p rust-curl-impersonate-ffi --lib` 128、
+`--test abi` 320 全绿；`render_api_reference.py --check` 与 `check_abi.py` 均通过。

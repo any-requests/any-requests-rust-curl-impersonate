@@ -36,7 +36,7 @@ impl Client {
                 cid_profile: self.prepared.cid_profile_override().map(str::to_string),
                 settings: self.prepared.http3_settings().map(|settings| settings.to_vec()),
                 pseudo_order: self.prepared.http3_pseudo_order().map(str::to_string),
-                http3_header_override: self.prepared.http3_header_override().map(|pairs| pairs.to_vec()),
+                http3_header_override: self.prepared.http3_headers().map(|pairs| pairs.to_vec()),
                 regular_headers: self.prepared.regular_headers().to_vec(),
                 header_order: self.prepared.http3_header_order().map(str::to_string),
                 split_cookies: self.prepared.splits_cookies(),

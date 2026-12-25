@@ -156,7 +156,7 @@ pub use bytes::Bytes;
 pub use client::{Client, ClientBuilder};
 pub use dns::PolicyResolver;
 pub use form::FormBoundary;
-pub use policy::CookieProtocol;
+pub use policy::{merge_headers, order_headers, CookieProtocol};
 pub use prepare::{apply_overrides, apply_tls_lists, Overrides, Prepared};
 pub use profile::{Profile, ProfileSpec};
 pub use redirects::{redirect_target_blocked, redirect_target_blocked_for, ClientShares};

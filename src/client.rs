@@ -262,8 +262,41 @@ impl Client {
         }
     }
 
+    /// The upgrade builder with a per-connection header list laid over the
+    /// build-time one, for `rci_websocket_open_with_options`'s own `ws_header`
+    /// key.
+    ///
+    /// The wreq client merges its default headers into a request without
+    /// replacing a name the request set, and its `header()` appends, so a
+    /// caller that renames one of the preset's headers has to delete it from
+    /// the request map first — otherwise the handshake ships two values. The
+    /// names the merged list no longer has are recorded as removals, which is
+    /// the same switch `RequestBuilder::remove_header` gives a regular request.
+    pub fn websocket_with_headers<U: IntoUri>(
+        &self,
+        url: U,
+        headers: &[(String, String)],
+        order: Option<&str>,
+    ) -> Result<wreq::ws::WebSocketRequestBuilder, String> {
+        crate::prepare::Prepared::check_websocket_header_pairs(headers)?;
+        let base = self.prepared.websocket_header_list();
+        let listed = self.prepared.websocket_header_list_over(headers, order);
+        let mut builder = self.ws_builder(url);
+        for (name, _) in &base {
+            if !listed.iter().any(|(kept, _)| kept.eq_ignore_ascii_case(name)) {
+                builder = builder.remove_header(name.as_str());
+            }
+        }
+        for (name, value) in &listed {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        Ok(builder)
+    }
+
     fn ws_header_list(&self) -> Vec<(String, String)> {
-        self.prepared.websocket_headers().map(|headers| headers.to_vec()).unwrap_or_else(|| self.prepared.regular_headers().to_vec())
+        // The override merges over the preset's list (`websocket_header_list`),
+        // so a handshake that adds one header keeps the emulated ones.
+        self.prepared.websocket_header_list()
     }
 }
 
@@ -950,7 +983,11 @@ mod more_tests {
         let _ = loose.websocket("wss://example.com");
         let overridden = Client::builder(Profile::find("chrome150").unwrap()).ws_header("x-ws", "1").build().unwrap();
         let upgrade = overridden.websocket_deflate("wss://example.com");
-        assert_eq!(upgrade.headers(), &[("x-ws".to_string(), "1".to_string())]);
+        // The override merges over the preset's handshake list, so the extra
+        // header is there and the emulated ones were not dropped.
+        let headers = upgrade.headers();
+        assert!(headers.iter().any(|(name, value)| name == "x-ws" && value == "1"), "{headers:?}");
+        assert!(headers.iter().any(|(name, _)| name == "user-agent"), "{headers:?}");
         let _ = overridden.websocket("wss://example.com");
     }
 

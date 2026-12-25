@@ -842,6 +842,13 @@ struct Options {
     /// extension permutation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     http3_extension_order: Option<String>,
+    /// HTTP/3-only fields, the same shapes [`Self::ws_header`] takes (ABI 12).
+    /// They replace the preset's HTTP/3 header set for every request on this
+    /// handle that negotiates QUIC; a name the list repeats replaces that
+    /// field, an empty value removes it, and `http3_header_order` then orders
+    /// the result.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_pair_list")]
+    http3_header: Option<Vec<(String, String)>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quic_cid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -849,6 +856,14 @@ struct Options {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quic_transport_parameters: Option<String>,
     /// WebSocket handshake overrides.
+    ///
+    /// The header set the upgrade sends in place of the preset's. Pairs, a
+    /// JSON object, or `"Name: value"` lines (ABI 12); a name a pair does not
+    /// repeat replaces the preset's header of that name, and an empty value
+    /// removes it. A name or value that is not a legal header is a build
+    /// error, and a line with no `:` is one too.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_pair_list")]
+    ws_header: Option<Vec<(String, String)>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ws_header_order: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1333,6 +1348,11 @@ fn build_client(
     if let Some(order) = options.http3_pseudo_order.as_deref() {
         builder = builder.http3_pseudo_order(order);
     }
+    for (name, value) in options.http3_header.iter().flatten() {
+        // The build validates the name and value (`Prepared::prepare`), so a
+        // illegal header is a handle-construction error, not a dropped pair.
+        builder = builder.http3_header(name, value);
+    }
     if let Some(order) = options.http3_header_order.as_deref() {
         builder = builder.http3_header_order(order);
     }
@@ -1350,6 +1370,9 @@ fn build_client(
     }
     if let Some(order) = options.ws_header_order.as_deref() {
         builder = builder.ws_header_order(order);
+    }
+    for (name, value) in options.ws_header.iter().flatten() {
+        builder = builder.ws_header(name, value);
     }
     if let Some(disabled) = options.ws_disable_ticket {
         builder = builder.ws_disable_ticket(disabled);
@@ -2396,7 +2419,7 @@ fn json_pairs_optional(value: &serde_json::Value) -> Result<Vec<(String, Option<
                     pair.get("value").map(optional_text).unwrap_or_default(),
                 )),
                 serde_json::Value::String(line) => {
-                    let (name, value) = line.split_once(':').unwrap_or((line.as_str(), ""));
+                    let (name, value) = line.split_once(':').ok_or_else(|| format!("{line:?} has no ':'"))?;
                     Ok((name.trim().to_string(), Some(value.trim().to_string())))
                 }
                 _ => Err("expected a [name, value] pair or a \"Name: value\" line".to_string()),
@@ -2423,6 +2446,15 @@ where
     let value = <Option<serde_json::Value> as serde::Deserialize>::deserialize(deserializer)?;
     let Some(value) = value else { return Ok(None) };
     Ok(Some(json_pairs(&value).map_err(serde::de::Error::custom)?))
+}
+
+/// [`deserialize_pair_list`] for a key whose default is the empty list rather
+/// than `None` (a connection-level option object's `headers`).
+fn deserialize_pair_vec<'de, D>(deserializer: D) -> Result<Vec<(String, String)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(deserialize_pair_list(deserializer)?.unwrap_or_default())
 }
 
 /// curl's `CURL_HTTP_VERSION_*` number or curl_cffi's `"v1"`-style name -> the
@@ -3144,6 +3176,17 @@ fn derived_client(handle: &HandleInner, options: &RequestOptions) -> Result<Opti
             || options.initial_packet_number.is_some()
             || options.quic_transport_parameters.is_some()
             || options.ja3.is_some());
+    let wants_http3 = options.http3.is_some()
+        || matches!(
+            options.http_version.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+            Some("3" | "http/3" | "h3" | "v3" | "3only" | "v3only")
+        );
+    // The HTTP/3 field set the QUIC exchange sends is read from the client's
+    // `Prepared`, so a request-level `http3_header` must reach a derived
+    // client as well as `http3_headers`; otherwise a request that derives a
+    // client for any other reason (a cert, a read bound) would send its
+    // `http3_header` nowhere.
+    let h3_fields = wants_http3 && (options.http3_header.is_some() || options.http3_header_order.is_some());
     if options.dns.is_none()
         && options.doh_url.is_none()
         && !has_cert
@@ -3157,6 +3200,7 @@ fn derived_client(handle: &HandleInner, options: &RequestOptions) -> Result<Opti
         && options.local_addresses.is_none()
         && !h3_perk
         && !h3_tls
+        && !h3_fields
     {
         return Ok(None);
     }
@@ -3239,6 +3283,29 @@ fn derived_client(handle: &HandleInner, options: &RequestOptions) -> Result<Opti
         base.http3_settings = settings.or(base.http3_settings);
         base.http3_pseudo_order = order.or(base.http3_pseudo_order);
         base.quic_transport_parameters = parameters.or(base.quic_transport_parameters);
+    }
+    // The HTTP/3 send path reads its field set from the client's `Prepared`,
+    // so a request-level `http3_header`/`http3_header_order` has to reach this
+    // derived client, exactly as the TLS knobs above do. The switch itself is
+    // `http3` (an explicit object) or `http_version: v3`/`v3only`.
+    let wants_http3 = options.http3.is_some()
+        || matches!(
+            options.http_version.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+            Some("3" | "http/3" | "h3" | "v3" | "3only" | "v3only")
+        );
+    if wants_http3 {
+        // Merged, not replaced: the handle's own `http3_header` is already in
+        // the snapshot, and a request that names one pair has to keep the
+        // handle's other pairs (an empty request value removes one). A plain
+        // `or` here dropped the handle's list the moment the request named a
+        // single field.
+        if let Some(pairs) = options.http3_header.as_deref() {
+            base.http3_header = Some(rust_curl_impersonate::merge_headers(
+                base.http3_header.as_deref().unwrap_or_default(),
+                pairs,
+            ));
+        }
+        base.http3_header_order = options.http3_header_order.clone().or(base.http3_header_order);
     }
     // `impersonate="name:no"` means "this preset's bytes, but none of its own
     // headers" (curl's `--impersonate name:no`). The preset rides on the
@@ -3726,8 +3793,14 @@ pub type RciCloseCallback = extern "C" fn(userdata: *mut std::ffi::c_void, code:
 #[derive(serde::Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct WebSocketOptions {
-    #[serde(default)]
+    /// Handshake fields merged over the handle's set for this connection only
+    /// (ABI 12): pairs, a JSON object, or `"Name: value"` lines. A matching
+    /// name replaces, an empty value removes, any other name is appended.
+    #[serde(default, deserialize_with = "deserialize_pair_vec")]
     headers: Vec<(String, String)>,
+    /// Reorder the handshake's merged list (`ws_header_order`, ABI 12).
+    #[serde(default)]
+    header_order: Option<String>,
     #[serde(default)]
     cookies: Vec<(String, String)>,
     #[serde(default)]
@@ -3787,7 +3860,17 @@ pub extern "C" fn rci_websocket_open(handle: *mut RciClient, url: *const c_char,
 ///
 /// ABI 5, added 2026-12-04.
 /// `options_json` may be NULL or `{}`. Keys, all optional:
-///   "headers":[["name","value"],...]    extra handshake headers
+///   "headers":[["name","value"],...]    handshake fields laid over the
+///                                       handle's set for this connection only:
+///                                       a matching name replaces it, an empty
+///                                       value removes it, any other name is
+///                                       appended. A JSON object or a
+///                                       `"Name: value"` line list works too
+///                                       (ABI 12); `headers_json` merges into
+///                                       the same overlay and, for a name
+///                                       both carry, its value wins.
+///   "header_order":"x-a,x-b"            reorder the merged handshake list
+///                                       (ABI 12).
 ///   "cookies":[["name","value"],...]    request cookies laid over the jar
 ///   "auth":["user","pass"], "bearer":"token"
 ///   "params":[["k","v"],...]            appended to the URL query
@@ -3966,6 +4049,10 @@ fn open_websocket(
         let handle = unsafe { &*handle };
         let url = resolve_request_url(handle, unsafe { opt_str(url) }?);
         ensure_websocket_scheme(&url)?;
+        // `headers_json` is a JSON list of pairs; a `"Name: value"` line list or
+        // an object (ABI 12) is accepted through the same reader the options
+        // keys use, so both spellings of "add a handshake header" agree on
+        // what a missing colon means.
         let headers: Vec<(String, String)> = match headers_json {
             pointer if pointer.is_null() => Vec::new(),
             pointer => {
@@ -3973,7 +4060,8 @@ fn open_websocket(
                 if text.trim().is_empty() {
                     Vec::new()
                 } else {
-                    serde_json::from_str(text).map_err(|error| format!("invalid headers_json: {error}"))?
+                    let value: serde_json::Value = serde_json::from_str(text).map_err(|error| format!("invalid headers_json: {error}"))?;
+                    json_pairs(&value).map_err(|error| format!("invalid headers_json: {error}"))?
                 }
             }
         };
@@ -3988,6 +4076,25 @@ fn open_websocket(
                 }
             }
         };
+        validate_header_pairs(headers.iter().map(|(name, value)| (name.as_str(), value.as_str())), "headers_json")?;
+        validate_owned_header_pairs(&options.headers, "websocket options headers")?;
+        // `headers_json` and the connection's own `headers` are one set: a
+        // name either one repeats replaces the other's value, and an empty
+        // value removes it, so the pair list handed to the client is already
+        // this connection's overlay on the handle's handshake set.
+        let mut caller = options.headers.clone();
+        for (name, value) in &headers {
+            match caller.iter().position(|(existing, _)| existing.eq_ignore_ascii_case(name)) {
+                Some(index) => {
+                    if value.is_empty() {
+                        caller.remove(index);
+                    } else {
+                        caller[index].1 = value.clone();
+                    }
+                }
+                None => caller.push((name.clone(), value.clone())),
+            }
+        }
         // A handshake with a query is a different URL; `params` applies first.
         let url = if options.params.is_empty() {
             url
@@ -4005,7 +4112,14 @@ fn open_websocket(
         let client = &handle.client;
         off_runtime(|| {
             handle.runtime.block_on(async {
-                let mut builder = client.websocket(url.clone());
+                let mut builder = if caller.is_empty() {
+                    client.websocket(url.clone())
+                } else {
+                    // A per-connection `ws_header` lays a merged list over the
+                    // handle's own handshake set; the client records the names
+                    // it has to delete so a rename cannot ship two values.
+                    client.websocket_with_headers(url.clone(), &caller, options.header_order.as_deref())?
+                };
                 // The handshake's own cookies go on the header: WebSocketRequestBuilder
                 // has no cookie provider of its own. The handle's jar is applied
                 // by the client, so these are the request's extras.
@@ -4046,9 +4160,11 @@ fn open_websocket(
                 if let Some(accept) = options.accept_unmasked_frames {
                     builder = builder.accept_unmasked_frames(accept);
                 }
-                for (name, value) in options.headers.iter().chain(headers.iter()) {
-                    builder = builder.header(name, value);
-                }
+                // `caller` is the overlay built above (`options.headers` with
+                // `headers_json` laid into it), and a non-empty one reached the
+                // builder through `websocket_with_headers` already. Appending
+                // the two source lists here again would ship every repeated
+                // name twice (wreq's `header()` appends).
                 // The handshake itself is bounded by the timeout, as
                 // curl_cffi's `timeout` parameter is.
                 let handshake = builder.send();
@@ -4486,6 +4602,14 @@ struct RequestOptions {
     http3_extension_order: Option<String>,
     #[serde(default)]
     http3_pseudo_order: Option<String>,
+    /// HTTP/3 field overrides for this request alone: pairs, a JSON object, or
+    /// `"Name: value"` lines (ABI 12). A matching name replaces the emulated
+    /// HTTP/3 field, an empty value removes it, and any other name is added.
+    /// They reach the QUIC exchange directly, so on this path a request-level
+    /// `http3_header` is not silently dropped; a name or value that is not a
+    /// legal header, or a line with no `:`, is a request error.
+    #[serde(default, deserialize_with = "deserialize_pair_list")]
+    http3_header: Option<Vec<(String, String)>>,
     #[serde(default)]
     http3_header_order: Option<String>,
     /// QUIC connection id length/profile (curl_cffi's `extra_fp.quic_cid`).
@@ -4641,6 +4765,12 @@ fn parse_request_options(text: &str) -> Result<RequestOptions, String> {
     normalize_request_level(&mut value)?;
     let mut options: RequestOptions = serde_json::from_value(value).map_err(|error| format!("invalid request options: {error}"))?;
     options.apply_curl_options()?;
+    // The HTTP/3 field override merges over the emulated set, so every pair
+    // has to be a legal header: a bad one would otherwise be accepted here and
+    // rejected (or silently dropped) deep in the QUIC exchange.
+    if let Some(pairs) = options.http3_header.as_deref() {
+        validate_owned_header_pairs(pairs, "http3_header")?;
+    }
     // The handle accepts `0` as "no read bound" (a binding can pass it to
     // clear); a request-level bound has no handle value to fall back to, so
     // `0` there is a typo, not a switch.
@@ -5145,7 +5275,12 @@ fn json_pairs(value: &serde_json::Value) -> Result<Vec<(String, String)>, String
                     pair.get("value").map(value_text).unwrap_or_default(),
                 )),
                 serde_json::Value::String(line) => {
-                    let (name, value) = line.split_once(':').unwrap_or((line.as_str(), ""));
+                    // A line without a colon would otherwise travel as an
+                    // empty-valued name, which a header set that replaces a
+                    // base header of the same name would silently send as
+                    // nothing. It is a caller error, the same one CURLOPT
+                    // 10023 reports.
+                    let (name, value) = line.split_once(':').ok_or_else(|| format!("{line:?} has no ':'"))?;
                     Ok((name.trim().to_string(), value.trim().to_string()))
                 }
                 _ => Err("expected a [name, value] pair or a \"Name: value\" line".to_string()),
@@ -5160,6 +5295,27 @@ fn value_text(value: &serde_json::Value) -> String {
         serde_json::Value::String(text) => text.clone(),
         other => other.to_string(),
     }
+}
+
+/// Check every name and value in a header pair list against the header
+/// grammar, so an illegal name or value is a caller-visible error instead of
+/// a pair the transport silently refuses at send time.
+///
+/// `field` names the ABI key (or the `headers_json` argument) in the message,
+/// so a binding can point at what the caller wrote.
+fn validate_header_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>, field: &str) -> Result<(), String> {
+    for (name, value) in pairs {
+        rust_curl_impersonate::header::HeaderName::try_from(name).map_err(|error| format!("{field}: header name {name:?}: {error}"))?;
+        rust_curl_impersonate::header::HeaderValue::try_from(value)
+            .map_err(|error| format!("{field}: header value for {name:?}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// [`validate_header_pairs`] over owned pairs, the shape the per-request keys
+/// hold.
+fn validate_owned_header_pairs(pairs: &[(String, String)], field: &str) -> Result<(), String> {
+    validate_header_pairs(pairs.iter().map(|(name, value)| (name.as_str(), value.as_str())), field)
 }
 
 /// A multipart form from `files`: a `null` third element is a text field, a
@@ -6335,6 +6491,16 @@ fn http3_headers(
     auth: Option<&(String, String)>,
 ) -> Vec<(String, Option<String>)> {
     let mut headers: Vec<(String, Option<String>)> = Vec::new();
+    // The HTTP/3 field override (ABI 12) goes first so the request's own
+    // `headers` list can still overrule one of its names; a `null` value in a
+    // request `headers` entry keeps its removal meaning.
+    for (name, value) in options.http3_header.iter().flatten() {
+        if value.is_empty() {
+            headers.push((name.clone(), None));
+        } else {
+            headers.push((name.clone(), Some(value.clone())));
+        }
+    }
     let mut removed_content_type = false;
     for (name, value) in options.headers.iter().flatten() {
         if name.eq_ignore_ascii_case("content-type") {
@@ -8854,7 +9020,11 @@ mod curl_option_tests {
         assert_eq!(options.timeout_ms, Some(3000), "13 (2 s*1000) writes after 155 (3000 ms)");
         assert_eq!(options.connect_timeout_ms, Some(3000), "78 (3 s*1000) writes after 156 (5000 ms)");
         assert_eq!(options.read_timeout_ms, Some(900), "CURLOPT_LOW_SPEED_TIME-style read bound");
-        assert_eq!(options.local_address.as_deref(), Some("127.0.0.5"), "CURLOPT_LOCALPORT's address half");
+        assert_eq!(
+            options.local_address.as_deref(),
+            Some("127.0.0.5"),
+            "CURLOPT_LOCALPORT's address half"
+        );
         assert_eq!(options.max_redirects, Some(7));
         assert_eq!(options.insecure, Some(true), "CURLOPT_SSL_VERIFYPEER false");
         assert_eq!(options.http1_only, Some(true));
@@ -9718,10 +9888,17 @@ mod remaining_arm_tests {
     }
 
     #[test]
-    fn a_pairs_line_without_a_colon_is_the_name_only() {
-        // `"line"` with no colon is a name with the same value.
+    fn a_pairs_line_without_a_colon_is_an_error() {
+        // A line with no `:` would travel as an empty-valued name and silently
+        // replace (or blank) a preset header, so it is the caller error
+        // CURLOPT 10023 reports.
         let value = serde_json::json!(["no-colon"]);
-        assert_eq!(json_pairs(&value).unwrap(), vec![("no-colon".to_string(), String::new())]);
+        assert!(json_pairs(&value).is_err());
+        // The optional-variant reader (request `headers`, where `null` is a
+        // removal) rejects the same line: a name with no value there is still
+        // a name the caller probably misspelled, and `null` is the explicit
+        // spelling for a removal.
+        assert!(json_pairs_optional(&value).is_err());
     }
 
     #[test]

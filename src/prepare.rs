@@ -52,6 +52,11 @@ pub struct Prepared {
     transport_parameters: Option<String>,
     cid_profile: Option<String>,
     websocket_headers: Option<Vec<(String, String)>>,
+    /// The upgrade's header set: the caller's `ws_header` merged over the
+    /// regular list, ordered when the caller named an order. Computed once here
+    /// so the handshake and `websocket_emulation` cannot disagree about what
+    /// the override means.
+    websocket_header_list: Vec<(String, String)>,
     websocket_emulation: Option<Emulation>,
     proxy_credential_no_reuse: bool,
     follow_safe: Option<bool>,
@@ -190,6 +195,7 @@ impl Prepared {
         };
 
         let websocket_emulation = websocket_emulation(&emulation, overrides)?;
+        let websocket_header_list = websocket_header_list(&regular_headers, overrides)?;
 
         Ok(Self {
             name: overrides.name.clone().unwrap_or_else(|| profile.name().to_string()),
@@ -218,6 +224,7 @@ impl Prepared {
             transport_parameters: overrides.quic_transport_parameters.clone(),
             cid_profile,
             websocket_headers: overrides.websocket_headers.clone(),
+            websocket_header_list,
             websocket_emulation,
             proxy_credential_no_reuse: overrides.proxy_credential_no_reuse,
             follow_safe: overrides.follow_safe,
@@ -294,7 +301,7 @@ impl Prepared {
     /// the regular defaults.
     pub fn headers_for(&self, http3: bool) -> Vec<(String, String)> {
         if http3 {
-            http3_fields(self)
+            self.http3_fields()
         } else {
             self.regular_headers.clone()
         }
@@ -365,6 +372,45 @@ impl Prepared {
         self.websocket_headers.as_deref()
     }
 
+    /// The WebSocket handshake's header set: the override laid over the regular
+    /// headers, or the regular list untouched when no override is set.
+    ///
+    /// The override is the same merge a request's own header the caller names
+    /// gets (`policy::merge_headers`): a matching name replaces the regular
+    /// header, an empty value removes it, and any other name is appended. A
+    /// set of pairs that carries only an extra header therefore still sends
+    /// the preset's `User-Agent`, `Accept` and `Accept-Encoding` — before this
+    /// existed the upgrade's list was whichever of the two was set, so an
+    /// `ws_header` that added `X-Auth` also dropped every emulated header.
+    pub fn websocket_header_list(&self) -> Vec<(String, String)> {
+        self.websocket_header_list.clone()
+    }
+
+    /// The same list with a caller's further pairs laid over it, for a
+    /// per-connection (request-level) `ws_header`. `None` when the caller
+    /// named nothing, so a plain upgrade keeps the build-time list.
+    ///
+    /// This is where `rci_websocket_open_with_options`'s own `ws_header` key
+    /// lands: it merges over both the preset's base headers and the handle's
+    /// overlay, exactly as each of those merges over the one before it.
+    pub fn websocket_header_list_over(&self, caller: &[(String, String)], order: Option<&str>) -> Vec<(String, String)> {
+        let merged = policy::merge_headers(&self.websocket_header_list, caller);
+        match order {
+            Some(order) => policy::order_headers(&merged, order),
+            None => merged,
+        }
+    }
+
+    /// Validate a caller's `ws_header` pairs the way every other header entry
+    /// does, so an illegal name or value is the caller-visible error.
+    pub fn check_websocket_header_pairs(caller: &[(String, String)]) -> Result<(), String> {
+        for (name, value) in caller {
+            wreq::header::HeaderName::try_from(name.as_str()).map_err(|error| format!("ws_header {name:?}: {error}"))?;
+            wreq::header::HeaderValue::try_from(value.as_str()).map_err(|error| format!("ws_header {name:?} value: {error}"))?;
+        }
+        Ok(())
+    }
+
     /// TLS emulation used only for `wss` when a WebSocket TLS override is set.
     ///
     /// This is the emulation the WebSocket client is built from.
@@ -428,7 +474,36 @@ impl Prepared {
         self.deviation
     }
 
-    pub(crate) fn http3_header_override(&self) -> Option<&[(String, String)]> {
+    /// The HTTP/3 field set before per-request fields are laid over it: the
+    /// profile's own HTTP/3 headers (or the regular list when it has none)
+    /// with the caller's `http3_header` override merged in and the resolved
+    /// order applied.
+    pub(crate) fn http3_fields(&self) -> Vec<(String, String)> {
+        let profile_headers = self.http3.map(|profile| profile.headers);
+        // The override is laid over the set it replaces: a list that names one
+        // header leaves the other HTTP/3 fields alone instead of dropping
+        // them. A name an entry repeats replaces that field, an empty value
+        // removes it, and any other name is appended — the same
+        // `merge_headers` the regular path's caller headers get.
+        let base = policy::negotiated_headers(true, None, profile_headers, &self.regular_headers);
+        let mut headers = match self.http3_header_override.as_deref() {
+            Some(override_pairs) => policy::merge_headers(&base, override_pairs),
+            None => base,
+        };
+        headers = match self.http3_header_order() {
+            Some(order) => policy::order_headers(&headers, order),
+            None => headers,
+        };
+        headers
+    }
+
+    /// The caller's `http3_header` pairs, unmerged, validated as headers.
+    ///
+    /// The QUIC endpoint lays them over the field set itself, so it needs the
+    /// caller's pairs rather than the merged list; the names and values
+    /// `http3_fields` writes are checked when they are deserialised, so an
+    /// illegal one is a request error instead of a message the peer rejects.
+    pub(crate) fn http3_headers(&self) -> Option<&[(String, String)]> {
         self.http3_header_override.as_deref()
     }
 
@@ -437,21 +512,6 @@ impl Prepared {
         // the same way http3_pseudo_order falls back to the profile.
         self.http3_header_order.as_deref().or_else(|| self.http3.and_then(|profile| profile.header_order))
     }
-}
-
-fn http3_fields(prepared: &Prepared) -> Vec<(String, String)> {
-    let profile_headers = prepared.http3.map(|profile| profile.headers);
-    let mut headers = policy::negotiated_headers(
-        true,
-        prepared.http3_header_override.as_deref(),
-        profile_headers,
-        &prepared.regular_headers,
-    );
-    headers = match prepared.http3_header_order() {
-        Some(order) => policy::order_headers(&headers, order),
-        None => headers,
-    };
-    headers
 }
 
 fn apply_http2(emulation: &mut Emulation, overrides: &Overrides) -> Result<(), String> {
@@ -810,14 +870,14 @@ fn websocket_emulation(base: &Emulation, overrides: &Overrides) -> Result<Option
         return Ok(None);
     }
     let mut emulation = base.clone();
-    if let Some(headers) = overrides.websocket_headers.as_deref() {
-        let ordered = match overrides.websocket_header_order.as_deref() {
-            Some(order) => policy::order_headers(headers, order),
-            None => headers.to_vec(),
-        };
-        write_headers(&mut emulation.headers, &mut emulation.orig_headers, &ordered)?;
-    } else if let Some(order) = overrides.websocket_header_order.as_deref() {
-        let pairs = policy::order_headers(&header_pairs(&emulation.headers), order);
+    if headers_set || overrides.websocket_header_order.is_some() {
+        // The override is laid over the preset's own list, not swapped for it:
+        // a caller that names one header still sends the rest of the
+        // fingerprint, and the caller's order applies to the result. The merge
+        // is the regular path's (`policy::merge_headers` in `apply_headers`),
+        // so the two spellings of "add a header" cannot disagree about whether
+        // an empty value removes a name.
+        let pairs = websocket_header_list(&header_pairs(&emulation.headers), overrides)?;
         write_headers(&mut emulation.headers, &mut emulation.orig_headers, &pairs)?;
     }
     if let Some(tls) = emulation.tls_options.as_mut() {
@@ -829,6 +889,40 @@ fn websocket_emulation(base: &Emulation, overrides: &Overrides) -> Result<Option
         }
     }
     Ok(Some(emulation))
+}
+
+/// The header set a WebSocket upgrade sends: `regular` plus any of `regular`'s
+/// own overrides, with the caller's `ws_header` merged in (`policy::
+/// merge_headers`: a matching name replaces, an empty value removes, any other
+/// name is appended) and `ws_header_order` applied last.
+///
+/// `regular` is the preset's post-override list while a client is being built,
+/// and the caller's whole header set when `Prepared` is assembled. The caller's
+/// pairs are validated the same way the emulation write validates them, so an
+/// illegal name or value is a build error rather than a handshake that sends
+/// nothing.
+fn websocket_header_list(regular: &[(String, String)], overrides: &Overrides) -> Result<Vec<(String, String)>, String> {
+    let base = match overrides.websocket_headers.as_deref() {
+        Some(caller) => policy::merge_headers(regular, caller),
+        // An order without headers still reorders the inherited list.
+        None => regular.to_vec(),
+    };
+    if overrides.websocket_headers.is_none() && overrides.websocket_header_order.is_none() {
+        return Ok(base);
+    }
+    let ordered = match overrides.websocket_header_order.as_deref() {
+        Some(order) => policy::order_headers(&base, order),
+        None => base,
+    };
+    // A caller header that did not replace one of the preset's is not yet
+    // written into an emulation's `HeaderMap`, so the merge alone would ship
+    // an illegal pair to the handshake. Checking every name and value here
+    // makes the error the client-build one.
+    for (name, value) in &ordered {
+        wreq::header::HeaderName::try_from(name.as_str()).map_err(|error| format!("ws_header {name:?}: {error}"))?;
+        wreq::header::HeaderValue::try_from(value.as_str()).map_err(|error| format!("ws_header {name:?} value: {error}"))?;
+    }
+    Ok(ordered)
 }
 
 #[cfg(test)]
@@ -896,9 +990,39 @@ mod tests {
         let prepared = Prepared::prepare(profile, &overrides).unwrap();
         let emulation = prepared.websocket_emulation().unwrap();
         let names: Vec<_> = emulation.headers.keys().map(|name| name.as_str()).collect();
-        assert_eq!(names, ["x-ws"]);
+        // The override merges over the preset's handshake set: only the
+        // caller's name moves, every emulated header is still sent.
+        assert_eq!(
+            names,
+            prepared.websocket_header_list().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>()
+        );
+        assert_eq!(names[0], "x-ws");
         assert_eq!(prepared.websocket_headers(), Some(&[("x-ws".to_string(), "1".to_string())][..]));
         assert_eq!(prepared.websocket_extension(), WEBSOCKET_EXTENSION);
+    }
+
+    #[test]
+    fn a_websocket_header_override_merges_over_the_preset_list() {
+        let profile = Profile::find("chrome150").unwrap();
+        let mut overrides = Overrides::default();
+        overrides.websocket_headers = Some(vec![
+            ("x-ws".to_string(), "1".to_string()),
+            ("user-agent".to_string(), String::new()),
+        ]);
+        let prepared = Prepared::prepare(profile, &overrides).unwrap();
+        let list = prepared.websocket_header_list();
+        assert!(list.iter().any(|(name, value)| name == "x-ws" && value == "1"), "{list:?}");
+        assert!(
+            !list.iter().any(|(name, _)| name == "user-agent"),
+            "an empty value removes the preset's header: {list:?}"
+        );
+        // The regular list is untouched.
+        assert!(prepared.regular_headers().iter().any(|(name, _)| name == "user-agent"));
+        // A caller's later pairs merge over the build-time list.
+        let extra = prepared.websocket_header_list_over(&[("x-ws".to_string(), "2".to_string())], Some("x-ws"));
+        assert_eq!(extra[0], ("x-ws".to_string(), "2".to_string()), "{extra:?}");
+        assert_eq!(extra.len(), list.len());
+        assert!(Prepared::check_websocket_header_pairs(&[("bad name".to_string(), "v".to_string())]).is_err());
     }
 
     #[test]

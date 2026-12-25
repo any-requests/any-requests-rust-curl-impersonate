@@ -149,11 +149,13 @@ Pass NULL, `{}`, empty or blank text for all defaults.
 | `http3_curves` | string | preset's | HTTP/3-only groups. |
 | `http3_sigalgs` | string | preset's | HTTP/3-only signature algorithms. |
 | `http3_pseudo_order` | string | preset's | HTTP/3 pseudo-header order. |
+| `http3_header` | array of [name, value] | object | list of strings | preset's | HTTP/3 field overrides laid over the preset's HTTP/3 set: a matching name replaces it, an empty value removes it, any other name is appended (the same merge `headers` gets; it used to swap the whole set). Handle-level pairs apply to every QUIC request; a request-level `http3_header` further overrides them for one exchange. A name or value that is not a legal header, or a `"Name: value"` line with no `:`, is an error (ABI 12). |
 | `http3_header_order` | string | preset's | HTTP/3 header order. |
 | `http3_extension_order` | string | preset's | HTTP/3-only TLS extension permutation. |
 | `quic_cid` | string | preset's | `webkit` or `firefox` connection id profile. |
 | `initial_packet_number` | number | preset's | the first Initial's packet number. |
 | `quic_transport_parameters` | string | preset's | QUIC transport parameters. |
+| `ws_header` | array of [name, value] | object | list of strings | preset's | WebSocket handshake field overrides laid over the preset's handshake set: a matching name replaces it, an empty value removes it, any other name is appended. Handle-level pairs apply to every upgrade; `rci_websocket_open_with_options`'s `headers`/`header_order` lay further ones over them for one connection. An illegal name or value, or a line with no `:`, is an error (ABI 12). |
 | `ws_header_order` | string | preset's | WebSocket handshake header order. |
 | `ws_disable_ticket` | boolean | preset's | do not send a WebSocket session ticket. |
 | `ws_cert_compression` | string | preset's | WebSocket certificate compression. |
@@ -425,9 +427,17 @@ without it the preset only greases ECH,
 "header_order": "x-a,x-b",
 "http3_settings": "...", "http3_curves": "...", "http3_sigalgs": "...",
 "http3_pseudo_order": "masp", "http3_header_order": "x-a,x-b",
+"http3_header": ["X-Handle: one", ["X-Extra","v"]],
+HTTP/3 field overrides: replaced, removed
+(empty value) or appended over the preset's
+HTTP/3 set, for every QUIC request on this
+handle (ABI 12),
 "http3_extension_order": "0-5-10-...",
 "quic_cid": "webkit"|"firefox", "initial_packet_number": 1,
 "quic_transport_parameters": "...",
+"ws_header": ["X-Ws: hello", ["Sec-WebSocket-Protocol","chat"]],
+WebSocket handshake field overrides over
+the preset's handshake set (ABI 12),
 "ws_header_order": "...", "ws_disable_ticket": true,
 "ws_cert_compression": "...",
 "proxy_credential_no_reuse": true,
@@ -1105,6 +1115,12 @@ QUIC transport parameters,
 "http3_settings":"1:9", "http3_curves":"...", "http3_sigalgs":"...",
 "http3_extension_order":"...", "http3_pseudo_order":"masp",
 "http3_header_order":"...",         HTTP/3 overrides for this request
+"http3_header": [["x-request","two"], ["accept-language",""]],
+further HTTP/3 fields for this QUIC
+exchange only; a pair merges over
+the handle's field set, an empty
+value removes a field. Only an
+`http3` request reads it (ABI 12).
 "quic_cid":"8", "initial_packet_number":7,
 "quic_transport_parameters":"ff00...",
 "http3":{"addr":"ip:port","host":null,"path":null,"fallback":false,

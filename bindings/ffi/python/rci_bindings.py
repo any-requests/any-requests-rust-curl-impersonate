@@ -2561,7 +2561,10 @@ _HANDLE_OPTION_KEYS = frozenset({
     "http3_settings", "http3_curves", "http3_sigalgs", "http3_pseudo_order",
     "http3_header_order", "http3_extension_order", "quic_cid",
     "initial_packet_number", "quic_transport_parameters",
-    "ws_header_order", "ws_disable_ticket", "ws_cert_compression",
+    "ws_header", "ws_header_order", "ws_disable_ticket", "ws_cert_compression",
+    # ABI 12: the HTTP/3 field override is a handle key and a request key; the
+    # handle set is the one a module call routes to it.
+    "http3_header",
     "http2_stream_weight", "http2_stream_exclusive", "stream_buffer_chunks",
 })
 

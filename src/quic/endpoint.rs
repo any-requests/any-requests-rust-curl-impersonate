@@ -758,12 +758,16 @@ fn request_headers(
         };
         headers.push((name.to_string(), value));
     }
-    let mut fields = policy::negotiated_headers(
-        true,
-        endpoint.http3_header_override.as_deref(),
-        Some(endpoint.profile.headers),
-        &endpoint.regular_headers,
-    );
+    let base = policy::negotiated_headers(true, None, Some(endpoint.profile.headers), &endpoint.regular_headers);
+    // The caller's list is laid over that set, not swapped for it: a list that
+    // names one header leaves the other HTTP/3 fields alone. A name an entry
+    // repeats replaces that field, an empty value removes it, any other name
+    // is appended — the same merge the regular path's caller headers get, so
+    // `Client::headers_for(true)` and this function cannot disagree.
+    let mut fields = match endpoint.http3_header_override.as_deref() {
+        Some(override_pairs) => policy::merge_headers(&base, override_pairs),
+        None => base,
+    };
     // A bind-level override wins; otherwise the profile's own HTTP/3 order
     // applies, the same way the pseudo-header order falls back to it.
     if let Some(order) = endpoint.header_order.as_deref().or(endpoint.profile.header_order) {

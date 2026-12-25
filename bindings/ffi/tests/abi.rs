@@ -2748,6 +2748,127 @@ fn websocket_open_honours_an_headers_json() {
 }
 
 #[test]
+fn a_handle_ws_header_reaches_the_handshake_and_keeps_the_preset_headers() {
+    // The handle-level `ws_header` key: a pair list merges over the preset's
+    // handshake set instead of replacing it, so the extra header is on the
+    // wire and the emulated `user-agent` still is too.
+    let (port, seen) = recording_websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"ws_header\":[\"X-Ws: hello\"]}".as_ptr());
+    assert!(!handle.is_null());
+    let opened = unsafe { take(rci_websocket_open(handle, url.as_ptr(), std::ptr::null())) };
+    assert_eq!(opened, serde_json::json!({}), "{opened}");
+    let request = recorded_handshake(&seen);
+    assert!(
+        handshake_has(&request, "x-ws", "hello"),
+        "the handle ws_header is on the wire: {request}"
+    );
+    assert!(
+        request.to_ascii_lowercase().contains("user-agent:"),
+        "the preset headers survive the merge: {request}"
+    );
+    unsafe { take(rci_websocket_close(handle)) };
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_connections_own_ws_header_lays_over_the_handles_set() {
+    // The connection-level `headers` key of `rci_websocket_open_with_options`
+    // had to be a `[[name, value]]` array; a line list or object (ABI 12) now
+    // works and merges over the handle's own `ws_header`, a matching name
+    // replacing the handle's value.
+    let (port, seen) = recording_websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"ws_header\":[[\"x-ws\",\"one\"]]}".as_ptr());
+    assert!(!handle.is_null());
+    let options = cstr(r#"{"headers":["X-Ws: two","X-Extra: 3"]}"#);
+    let opened = unsafe {
+        take(rci_websocket_open_with_options(
+            handle,
+            url.as_ptr(),
+            std::ptr::null(),
+            options.as_ptr(),
+        ))
+    };
+    assert_eq!(opened, serde_json::json!({}), "{opened}");
+    let request = recorded_handshake(&seen);
+    assert!(handshake_has(&request, "x-ws", "two"), "the connection value wins: {request}");
+    assert!(!handshake_has(&request, "x-ws", "one"), "the replaced value is gone: {request}");
+    assert!(
+        handshake_has(&request, "x-extra", "3"),
+        "a new connection header is added: {request}"
+    );
+    unsafe { take(rci_websocket_close(handle)) };
+    rci_client_free(handle);
+
+    // An illegal pair in the connection's own list is an error, not a socket.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let bad = cstr(r#"{"headers":"X Bad: v"}"#);
+    let reply = unsafe {
+        take(rci_websocket_open_with_options(
+            handle,
+            url.as_ptr(),
+            std::ptr::null(),
+            bad.as_ptr(),
+        ))
+    };
+    assert!(reply["error"].is_string(), "{reply}");
+    rci_client_free(handle);
+    // A line with no colon in `headers_json` is the same kind of error.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let no_colon = cstr("[\"NoColonHere\"]");
+    let reply = unsafe { take(rci_websocket_open(handle, url.as_ptr(), no_colon.as_ptr())) };
+    assert!(reply["error"].is_string(), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_name_named_by_both_ws_header_spellings_is_sent_once() {
+    // `headers_json` and the connection's own `headers` are one overlay: a
+    // name both spellings carry is the connection's value once, not two
+    // values on the wire (wreq's `header()` appends, so appending the two
+    // source lists separately used to ship `x-dupe` twice).
+    let (port, seen) = recording_websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let headers = cstr(r#"[["x-dupe","one"]]"#);
+    let options = cstr(r#"{"headers":[["x-dupe","two"]]}"#);
+    let opened = unsafe {
+        take(rci_websocket_open_with_options(
+            handle,
+            url.as_ptr(),
+            headers.as_ptr(),
+            options.as_ptr(),
+        ))
+    };
+    assert_eq!(opened, serde_json::json!({}), "{opened}");
+    let request = recorded_handshake(&seen);
+    let count =
+        request.lines().filter(|line| line.split_once(':').is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("x-dupe"))).count();
+    assert_eq!(count, 1, "one value for the repeated name: {request}");
+    // `headers_json` is laid over the options object's `headers`, so its
+    // value wins for a name both spellings carry.
+    assert!(
+        handshake_has(&request, "x-dupe", "one"),
+        "headers_json wins the repeated name: {request}"
+    );
+    unsafe { take(rci_websocket_close(handle)) };
+    rci_client_free(handle);
+}
+
+#[test]
+fn an_illegal_handle_ws_header_fails_the_build() {
+    // A name or value that is not a legal header is a build error: the client
+    // is not created, so no later handshake can silently send nothing.
+    let bad_name = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"ws_header\":[\"Bad Name: v\"]}".as_ptr());
+    assert!(bad_name.is_null(), "an illegal header name is a build error");
+    let error = unsafe { CStr::from_ptr(rci_last_error()) }.to_str().unwrap();
+    assert!(error.contains("ws_header"), "{error}");
+    let bad_line = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"ws_header\":[\"NoColon\"]}".as_ptr());
+    assert!(bad_line.is_null(), "a line with no colon is a build error");
+}
+
+#[test]
 fn a_websocket_close_frame_carries_its_code_and_reason() {
     use rust_curl_impersonate_ffi::rci_websocket_recv;
     let port = websocket_server();
@@ -3267,6 +3388,75 @@ fn websocket_server() -> u16 {
         }
     });
     port
+}
+
+/// A WebSocket server that keeps the handshake request text of every
+/// connection it accepted, so a test can assert which headers actually went
+/// on the wire. It answers 101 and closes like `websocket_server`.
+fn recording_websocket_server() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for _ in 0..16 {
+            let Ok((mut socket, _)) = listener.accept() else { continue };
+            let log = std::sync::Arc::clone(&log);
+            std::thread::spawn(move || {
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while let Ok(count) = socket.read(&mut buffer) {
+                    request.extend_from_slice(&buffer[..count]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") || count == 0 {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&request).to_string();
+                let key = text
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        (name.trim().eq_ignore_ascii_case("sec-websocket-key")).then(|| value.trim().to_string())
+                    })
+                    .unwrap_or_else(|| "dGhlIHNhbXBsZSBub25jZQ==".to_string());
+                let accept = websocket_accept(&key);
+                log.lock().unwrap().push(text);
+                let _ = socket.write_all(
+                    format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+                // A close frame so the receive path has an end of stream.
+                let mut close = Vec::new();
+                close.extend_from_slice(&1000u16.to_be_bytes());
+                let _ = socket.write_all(&websocket_frame(0x8, &close));
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// The handshake request text the given port recorded, waiting for the first
+/// one to arrive.
+fn recorded_handshake(seen: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> String {
+    for _ in 0..100 {
+        let text = seen.lock().unwrap().first().cloned().unwrap_or_default();
+        if !text.is_empty() {
+            return text;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    String::new()
+}
+
+/// `true` when a request's header block carries `name` (case-insensitively)
+/// with the given value.
+fn handshake_has(request: &str, name: &str, value: &str) -> bool {
+    request
+        .lines()
+        .any(|line| line.split_once(':').is_some_and(|(header, rest)| header.trim().eq_ignore_ascii_case(name) && rest.trim() == value))
 }
 
 /// The `Sec-WebSocket-Accept` value for a client key: SHA-1 of key + the
@@ -7133,6 +7323,93 @@ fn a_request_carrying_a_valid_certificate_pair_builds_a_derived_client() {
     };
     let message = reply["error"].as_str().unwrap_or_default();
     assert!(message.contains("certificate") || message.contains("PKCS"), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn http3_header_overrides_reach_the_quic_field_set() {
+    // The handle-level `http3_header` and the request-level one both have to
+    // land in the HTTP/3 field set the QUIC exchange actually writes: the
+    // handle's pair replaces a preset field and adds one, and the request's
+    // pair lay over the same set for this exchange only.
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let runtime = std::sync::Arc::new(runtime);
+    let recorded = {
+        let runtime = std::sync::Arc::clone(&runtime);
+        runtime.block_on(async {
+            let _serial = testserver::serial().await;
+            testserver::clear_test_roots();
+            let (address, running, recorded) = testserver::serve_recording().await.unwrap();
+            let addr_text = address.to_string();
+            let reply = tokio::task::spawn_blocking(move || unsafe {
+                let handle_options = serde_json::json!({"http3_header": ["X-Handle: one", "Accept-Language: "]}).to_string();
+                let handle = rci_client_new_with_options(c"chrome150".as_ptr(), cstr(&handle_options).as_ptr());
+                assert!(!handle.is_null(), "{}", CStr::from_ptr(rci_last_error()).to_string_lossy());
+                let request_options = serde_json::json!({
+                    "http3": {"addr": addr_text},
+                    "http3_header": [["x-request", "two"]]
+                })
+                .to_string();
+                let reply = take(rci_request_with_options(
+                    handle,
+                    c"GET".as_ptr(),
+                    c"https://localhost/h3-fields".as_ptr(),
+                    cstr(&request_options).as_ptr(),
+                ));
+                rci_client_free(handle);
+                reply
+            })
+            .await
+            .unwrap();
+            drop(running);
+            assert_eq!(reply["status"], 200, "{reply}");
+            recorded
+        })
+    };
+    let recorded = recorded.lock().unwrap();
+    let has = |name: &str, value: &str| recorded.headers.iter().any(|(sent, sent_value)| sent == name && sent_value == value);
+    assert!(has("x-handle", "one"), "the handle's field is on the wire: {recorded:?}");
+    assert!(has("x-request", "two"), "the request's field is on the wire: {recorded:?}");
+    assert!(
+        !recorded.headers.iter().any(|(name, _)| name == "accept-language"),
+        "an empty value removes the preset's field: {recorded:?}"
+    );
+    // The preset's other fields survive the merge.
+    assert!(recorded.headers.iter().any(|(name, _)| name == "user-agent"), "{recorded:?}");
+}
+
+#[test]
+fn a_request_level_http3_header_is_a_request_error_when_it_is_not_a_header() {
+    // The request-level override is validated when the options are parsed, so
+    // an illegal name or a line with no `:` is an error object, not a QUIC
+    // exchange that drops the field.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let bad_name = cstr(r#"{"http3": {"addr": "127.0.0.1:1"}, "http3_header": ["Bad Name: v"]}"#);
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"https://localhost/x".as_ptr(),
+            bad_name.as_ptr(),
+        ))
+    };
+    let message = reply["error"].as_str().unwrap_or_default();
+    assert!(message.contains("http3_header"), "{reply}");
+    rci_client_free(handle);
+
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let no_colon = cstr(r#"{"http3": {"addr": "127.0.0.1:1"}, "http3_header": ["NoColon"]}"#);
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"https://localhost/x".as_ptr(),
+            no_colon.as_ptr(),
+        ))
+    };
+    let message = reply["error"].as_str().unwrap_or_default();
+    assert!(message.contains("no ':'"), "{reply}");
     rci_client_free(handle);
 }
 
