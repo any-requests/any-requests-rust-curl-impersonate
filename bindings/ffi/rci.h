@@ -275,6 +275,11 @@ RciClient *rci_client_new(const char *profile);
  *                                  callback model has no chunk queue,
  *     "debug": true,               record a verbose trace in each response's
  *                                  "debug" array (CURLOPT_VERBOSE),
+ *     "max_filesize": 4096,        ABI 10: cap a response body at this many
+ *                                  bytes. A larger body is
+ *                                  {"error":...,"kind":"incomplete_read"}, on
+ *                                  the HTTP/2 path and the QUIC path both.
+ *                                  "0" is no cap.
  *     "curl_options": {"10018":"agent"},  numeric CURLOPT_* codes; unsupported
  *                                  codes are an error. Supported at handle
  *                                  level: 13/155 timeout, 78/156 connect
@@ -637,6 +642,10 @@ char *rci_websocket_close(RciClient *handle);
  *    "accept_encoding":"gzip, br",
  *    "referer":"https://example.com/",
  *    "max_recv_speed":1024,      cap the download rate in bytes per second,
+ *    "max_filesize":4096,        ABI 10: cap this response body at this many
+ *                                bytes; a larger body is
+ *                                {"error":...,"kind":"incomplete_read"}. Wins
+ *                                over the handle's value; "0" is no cap.
  *    "proxy":"socks5://h:1080",  proxy for this request alone,
  *    "proxies":{"http":"http://h:8080","all":"socks5://h:1080"},
  *                                per-scheme proxies for this request, replacing

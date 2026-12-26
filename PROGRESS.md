@@ -2321,3 +2321,61 @@ Rust 层 `ClientBuilder::ws_header`/`http3_header` 与 `Overrides::websocket_hea
 Rust 侧 `a_websocket_header_override_merges_over_the_preset_list` 等。全量
 `cargo test -p rust-curl-impersonate --lib` 516、`-p rust-curl-impersonate-ffi --lib` 128、
 `--test abi` 320 全绿；`render_api_reference.py --check` 与 `check_abi.py` 均通过。
+
+## 文档与绑定同步：键表可机器核对，Python 路由改读 ABI 反射
+
+三处「文档/绑定悄悄落后于 ABI」一起收掉，并把它们变成会失败的门禁：
+
+- `bindings/ffi/rci.h` 的 handle 与请求键表各补 `max_filesize`（ABI 10 起就在
+  ABI 里，头注释一直没写），说明超限是 `{"error":...,"kind":"incomplete_read"}`、
+  `"0"` 为不限。
+- `tools/render_api_reference.py` 的 `OPTIONS` 补上缺失的 8 个键
+  （`timeout`、`verify`、`cert`、`extra_fp`、`follow`、`trust_env`、
+  `allow_redirects`、`key_usage_no_check`，并删掉并不存在的 `curl_options`
+  条目），新增 `REQUEST_ONLY_OPTIONS`（12 个只在请求里认的键）与
+  `check_options_tables()`：从 `bindings/ffi/src/lib.rs` 的 `struct Options`/
+  `struct RequestOptions` 字段加 `HANDLE_ALIAS_KEYS`/`REQUEST_ALIAS_KEYS` 反射出
+  真实键集，与两张表双向比对（缺行、多行、重复、四列有空都 FAIL），接进
+  `main()` 的退出码与 CI 的 `--check`。现在 `--check` 输出
+  `OK: ... 101 handle and 96 request option keys`。
+- 反射本身有个真 bug：`struct_field_names` 按 `` ` `` 切尾，而 serde_json 在
+  错误消息末尾追加 ` at line 1 column 16`，于是 serde 列在最后的字段被吞 ——
+  handle 少 `curl_options`（100 而非 101）、request 少 `pkcs12_password`（95
+  而非 96）。`rci_option_keys()` 因此一直是错的，Python 绑定按它路由就会把
+  `curl_options` 送到请求层。改用 `rsplit_once(" at line ")` 先剥位置串，回归测试
+  `the_field_probe_keeps_the_last_field_serde_names` 正反两次验证（去掉剥离后
+  立刻 FAILED）。
+- `bindings/ffi/python/rci_bindings.py` 删掉手抄的 100 项
+  `_HANDLE_OPTION_KEYS`，改为每库一次 `library.option_keys()["handle"]` 并用
+  `weakref.WeakKeyDictionary` 缓存（ABI 11 之前的旧库回退到静态兜底集）；
+  模块级 `request()` 一次算好两个桶再分发。新增
+  `test_handle_option_routing_covers_the_abi_key_set`（断言绑定处理的键集
+  `==library.option_keys()["handle"]`）与
+  `test_module_level_request_sends_every_key_to_the_right_layer`。
+- `bindings/ffi/README.md` 与两份 README 的 ABI 版本同步到 11/52 函数；技能源仓库
+  的 `assets/`（Python 绑定、其测试、`RciLibrary.java`、`references/api.md`、
+  `verify_abi.py`、`SKILL.md`）按 `scripts/sync.py` 对齐，站点镜像与 zip 由
+  `sync_agent_mirror.py` 重建。
+
+- 自审时跑了 CI 的另外两道门禁，发现 `main` 在 `f01b6a0`（ws_header/http3_header）
+  之后就已经是红的：`src/client.rs` 932、`src/prepare.rs` 927 产品行，双双越过
+  `check_structure.py` 的 900 行预算；`tests/api.rs` 的
+  `impersonate_register_and_websocket_overrides` 与
+  `headers_cookies_boundaries_and_http3_selection` 还在断言「整表替换」的旧语义
+  （`assert_eq!(names, ["x-ws"])`），实测在 HEAD 上同样 FAILED。这一轮一并收掉：
+  `src/client/websocket.rs` 收 WebSocket 四个入口、`src/prepare/websocket.rs` 收
+  `ws_header` 的合并/校验与 `websocket_emulation`、`src/prepare/overrides.rs` 收
+  `Overrides`（`prepare` 仍 `pub use` 出去，公开 API 不变）、`src/prepare/headers.rs`
+  收 `HeaderMap` ↔ 键值对互转；两个 `tests/api.rs` 用例改成断言「合并 + 调用方顺序
+  在前 + 预设头仍在」。现在 54 个模块、全部文件在预算内。
+
+**验证**：`python3 -I tools/check_abi.py` 与
+`python3 -I tools/render_api_reference.py --check` 均 OK；`cargo test -p
+rust-curl-impersonate-ffi` 132+325+2+15 全绿；`pytest bindings/ffi/python/tests`
+54 passed, 2 skipped；`cargo test --workspace --all-targets` 全绿、
+`cargo clippy --workspace --all-targets -- -D warnings` 通过、`rustfmt --check`
+无 diff、`scripts/check_structure.py` 报 `OK: 54 modules, no cycles, every file
+under 900 product lines`；技能 `verify_abi.py --lib target/debug --echo
+--echo-url http://127.0.0.1:8765/index.html` 20 项 `all checks passed`；
+`sync.py --check` 报 `assets match upstream (6 paths)`、
+`sync_agent_mirror.py --check` 报 `mirror matches 30 published files`。

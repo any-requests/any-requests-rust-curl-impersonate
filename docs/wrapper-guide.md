@@ -227,7 +227,8 @@ python3 bindings/ffi/python/testserver.py 8765 &
 按顺序做，别跳步：
 
 1. **先看 Rust API 有没有**：`ClientBuilder` 上每个 `pub fn` 都对应一个线上字段
-   （`src/client.rs` 的 builder 段）。大部分指纹旋钮已经在那里。
+   （`src/client.rs` 与 `src/client/{websocket,socket_bind}.rs` 的 builder 段）。
+   大部分指纹旋钮已经在那里。
 2. **在 `bindings/ffi/src/lib.rs` 加函数**：照现有函数的模式——
    `guarded(AssertUnwindSafe(...))` 包住、返回 `into_c_string(...)`、
    句柄类操作走 `off_runtime(...)`（在已进入 runtime 的线程上调用会 abort）、

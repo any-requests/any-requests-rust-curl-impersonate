@@ -8,7 +8,6 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use wreq::header::{HeaderMap, HeaderName, HeaderValue};
 use wreq::http2::{PseudoId, PseudoOrder, SettingId, SettingsOrder, StreamDependency, StreamId};
 use wreq::Emulation;
 
@@ -20,7 +19,14 @@ use crate::quic;
 use crate::quic::spec::QuicTls;
 use crate::socks::{self, SocksChoice};
 
+mod headers;
+mod overrides;
 mod quic_tls;
+mod websocket;
+
+use headers::{header_pairs, write_headers};
+pub use overrides::Overrides;
+use websocket::{websocket_emulation, websocket_header_list};
 
 /// The wire options a built client will use.
 pub struct Prepared {
@@ -66,88 +72,6 @@ pub struct Prepared {
 
 /// The permessage-deflate offer curl-impersonate puts on a WebSocket handshake.
 pub const WEBSOCKET_EXTENSION: &str = "permessage-deflate; client_max_window_bits";
-
-/// Caller changes applied on top of a built-in preset.
-#[derive(Debug, Clone, Default)]
-pub struct Overrides {
-    /// Name recorded for this client. Defaults to the preset's target.
-    pub name: Option<String>,
-    /// Headers merged onto the preset. An empty value removes that header.
-    pub headers: Vec<(String, String)>,
-    /// `false` drops the preset's base headers before the caller headers.
-    pub base_headers: Option<bool>,
-    /// Comma-separated normal header order.
-    pub header_order: Option<String>,
-    /// Replacement for the preset's HTTP/2 stream window, when set.
-    pub http2_initial_window_size: Option<u32>,
-    /// `1:v;2:v` HTTP/2 SETTINGS.
-    pub http2_settings: Option<String>,
-    /// `WINDOW_UPDATE` connection window.
-    pub http2_window_update: Option<u32>,
-    /// `STREAMS` max concurrent streams.
-    pub http2_streams: Option<u32>,
-    /// `NO_PRIORITY`.
-    pub http2_no_priority: Option<bool>,
-    /// Force HTTP/1.1 even when the profile would negotiate `h2`.
-    pub http1_only: Option<bool>,
-    /// Force HTTP/2: ALPN `h2` over TLS, h2c prior knowledge over cleartext.
-    pub http2_only: Option<bool>,
-    /// Pseudo-header letters `m`, `a`, `s`, `p`.
-    pub http2_pseudo_order: Option<String>,
-    /// `STREAM_EXCLUSIVE`, `0` or `1`.
-    pub stream_exclusive: Option<i64>,
-    /// `STREAM_WEIGHT` (1..=256): the weight of the outgoing HEADERS stream,
-    /// curl_cffi's `extra_fp.http2_stream_weight`.
-    pub stream_weight: Option<u16>,
-    /// Proxy URL, `http://`, `https://`, or `socks5://`.
-    pub proxy_url: Option<String>,
-    pub sigalgs: Option<String>,
-    pub enable_alps: Option<bool>,
-    pub new_alps_codepoint: Option<bool>,
-    pub cert_compression: Option<String>,
-    pub session_ticket: Option<bool>,
-    pub pre_shared_key: Option<bool>,
-    pub permute_extensions: Option<bool>,
-    pub grease: Option<bool>,
-    /// A serialized `ECHConfigList` (DNS `HTTPS` record `ech=`, base64-decoded)
-    /// sent with a real Encrypted ClientHello, not just ECH grease.
-    pub ech_config: Option<Vec<u8>>,
-    pub extension_order: Option<String>,
-    pub key_usage_no_check: Option<bool>,
-    pub signed_cert_timestamps: Option<bool>,
-    pub status_request: Option<bool>,
-    pub delegated_credentials: Option<String>,
-    pub trust_anchors: Option<String>,
-    pub record_size_limit: Option<u16>,
-    pub key_shares_limit: Option<usize>,
-    /// TLS version floor (`"1.2"`, `"1.3"`), curl_cffi's
-    /// `extra_fp.tls_min_version`.
-    pub min_tls_version: Option<String>,
-    pub http3_pseudo_order: Option<String>,
-    pub http3_settings: Option<String>,
-    pub http3_curves: Option<String>,
-    pub http3_sigalgs: Option<String>,
-    pub http3_extension_order: Option<String>,
-    pub http3_headers: Option<Vec<(String, String)>>,
-    pub http3_header_order: Option<String>,
-    pub quic_cid: Option<String>,
-    pub initial_packet_number: Option<i64>,
-    pub quic_transport_parameters: Option<String>,
-    pub form_boundary: Option<String>,
-    pub split_cookies: Option<bool>,
-    /// A TLS cipher list to install in place of the preset's (JA3-style).
-    pub cipher_list: Option<String>,
-    /// Key-exchange groups to install in place of the preset's.
-    pub curves: Option<String>,
-    pub websocket_headers: Option<Vec<(String, String)>>,
-    pub websocket_header_order: Option<String>,
-    pub websocket_disable_ticket: Option<bool>,
-    pub websocket_cert_compression: Option<String>,
-    pub proxy_credential_no_reuse: bool,
-    pub follow_safe: Option<bool>,
-    /// curl_cffi's `discard_cookies`: record `Set-Cookie` but keep no jar.
-    pub discard_cookies: Option<bool>,
-}
 
 impl Prepared {
     /// Apply `profile` and `overrides` to the settings that go on the wire.
@@ -834,22 +758,6 @@ fn apply_headers(emulation: &mut Emulation, overrides: &Overrides) -> Result<Vec
     Ok(pairs)
 }
 
-fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
-    headers.iter().filter_map(|(name, value)| value.to_str().ok().map(|text| (name.as_str().to_string(), text.to_string()))).collect()
-}
-
-fn write_headers(headers: &mut HeaderMap, order: &mut wreq::header::OrigHeaderMap, pairs: &[(String, String)]) -> Result<(), String> {
-    headers.clear();
-    *order = wreq::header::OrigHeaderMap::new();
-    for (name, value) in pairs {
-        let header_name = HeaderName::try_from(name.as_str()).map_err(|error| error.to_string())?;
-        let header_value = HeaderValue::try_from(value.as_str()).map_err(|error| error.to_string())?;
-        headers.append(header_name, header_value);
-        order.insert(name.clone());
-    }
-    Ok(())
-}
-
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn no_tls_options() -> Result<(), String> {
     Ok(())
@@ -861,68 +769,6 @@ fn parse_boundary(style: &str) -> Result<FormBoundary, String> {
         "firefox" => Ok(FormBoundary::Firefox),
         other => Err(format!("form boundary must be webkit or firefox, not {other}")),
     }
-}
-
-fn websocket_emulation(base: &Emulation, overrides: &Overrides) -> Result<Option<Emulation>, String> {
-    let headers_set = overrides.websocket_headers.is_some();
-    let tls_set = overrides.websocket_disable_ticket.is_some() || overrides.websocket_cert_compression.is_some();
-    if !headers_set && !tls_set && overrides.websocket_header_order.is_none() {
-        return Ok(None);
-    }
-    let mut emulation = base.clone();
-    if headers_set || overrides.websocket_header_order.is_some() {
-        // The override is laid over the preset's own list, not swapped for it:
-        // a caller that names one header still sends the rest of the
-        // fingerprint, and the caller's order applies to the result. The merge
-        // is the regular path's (`policy::merge_headers` in `apply_headers`),
-        // so the two spellings of "add a header" cannot disagree about whether
-        // an empty value removes a name.
-        let pairs = websocket_header_list(&header_pairs(&emulation.headers), overrides)?;
-        write_headers(&mut emulation.headers, &mut emulation.orig_headers, &pairs)?;
-    }
-    if let Some(tls) = emulation.tls_options.as_mut() {
-        if overrides.websocket_disable_ticket == Some(true) {
-            tls.session_ticket = false;
-        }
-        if let Some(spec) = overrides.websocket_cert_compression.as_deref() {
-            tls.certificate_compressors = Some(Cow::Owned(crate::profile::compress::named_list(spec)?));
-        }
-    }
-    Ok(Some(emulation))
-}
-
-/// The header set a WebSocket upgrade sends: `regular` plus any of `regular`'s
-/// own overrides, with the caller's `ws_header` merged in (`policy::
-/// merge_headers`: a matching name replaces, an empty value removes, any other
-/// name is appended) and `ws_header_order` applied last.
-///
-/// `regular` is the preset's post-override list while a client is being built,
-/// and the caller's whole header set when `Prepared` is assembled. The caller's
-/// pairs are validated the same way the emulation write validates them, so an
-/// illegal name or value is a build error rather than a handshake that sends
-/// nothing.
-fn websocket_header_list(regular: &[(String, String)], overrides: &Overrides) -> Result<Vec<(String, String)>, String> {
-    let base = match overrides.websocket_headers.as_deref() {
-        Some(caller) => policy::merge_headers(regular, caller),
-        // An order without headers still reorders the inherited list.
-        None => regular.to_vec(),
-    };
-    if overrides.websocket_headers.is_none() && overrides.websocket_header_order.is_none() {
-        return Ok(base);
-    }
-    let ordered = match overrides.websocket_header_order.as_deref() {
-        Some(order) => policy::order_headers(&base, order),
-        None => base,
-    };
-    // A caller header that did not replace one of the preset's is not yet
-    // written into an emulation's `HeaderMap`, so the merge alone would ship
-    // an illegal pair to the handshake. Checking every name and value here
-    // makes the error the client-build one.
-    for (name, value) in &ordered {
-        wreq::header::HeaderName::try_from(name.as_str()).map_err(|error| format!("ws_header {name:?}: {error}"))?;
-        wreq::header::HeaderValue::try_from(value.as_str()).map_err(|error| format!("ws_header {name:?} value: {error}"))?;
-    }
-    Ok(ordered)
 }
 
 #[cfg(test)]

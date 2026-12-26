@@ -128,7 +128,7 @@ OPTIONS = [
     ("doh_url", "string", "none", "resolve names through this DNS-over-HTTPS endpoint (RFC 8484 POST, curl_cffi `doh_url=`); "
      "must be `https://` and wins over `dns`. The endpoint's own host is resolved by the system resolver."),
     ("pkcs12_base64", "string", "none", "client certificate (mTLS) as PKCS#12 bytes, standard base64."),
-    ("pkcs12_password", "string", "", "the PKCS#12 passphrase."),
+    ("pkcs12_password", "string", "empty", "the PKCS#12 passphrase; empty means none is needed."),
     ("cert_pem_base64", "string", "none", "client certificate chain as PEM, standard base64; needs `key_pem_base64`."),
     ("key_pem_base64", "string", "none", "the matching PKCS#8 private key as PEM, standard base64; wins over `pkcs12_*` when both are set."),
     ("base_headers", "boolean", "true", "false drops the preset's own headers before the caller's."),
@@ -214,6 +214,38 @@ OPTIONS = [
     ("akamai", "string", "none", "`settings|window_update|pseudo_order`; expands into `http2_settings`, `http2_window_update` and `http2_pseudo_order`."),
     ("perk", "string", "none", "`settings|pseudo_order|quic_transport_parameters`; expands into `http3_settings`, "
      "`http3_pseudo_order` and `quic_transport_parameters`. An empty part keeps that setting, and an explicit field wins."),
+    # The spellings `rci_option_keys` reports because the ABI folds them into its
+    # own fields before the strict deserialiser runs. They are real handle keys,
+    # so they belong in this table; a reference that omits one leaves a wrapper
+    # author guessing what the reflection is reporting.
+    ("timeout", "number or [connect, read]", "none", "curl_cffi's `timeout=`: seconds, or a [connect, read] pair, folded into `timeout_ms`; the pair's read half also lands on `read_timeout_ms`, and on a handle its first element becomes `connect_timeout_ms`. An explicit `timeout_ms`/`read_timeout_ms`/`connect_timeout_ms` wins."),
+    ("verify", "boolean or string", "none", "curl_cffi's `verify=`: `false` folds to `insecure: true`, a CA path folds to `ca_pem`."),
+    ("cert", "string or [cert, key]", "none", "curl_cffi's `cert=`: a PEM path or a `[cert, key]` pair, read and folded to `cert_pem_base64`/`key_pem_base64`."),
+    ("extra_fp", "object", "none", "curl_cffi's `ExtraFingerprints` names (`tls_grease`, `tls_permute_extensions`, `tls_signature_algorithms`, `http2_no_priority`, ...), folded onto the matching knob."),
+    ("follow", "boolean or string or number", "none", "`requests`' spelling of `allow_redirects`; a `CurlFollow` name or its number also works."),
+    ("trust_env", "boolean", "true", "`requests`' `trust_env`: `false` folds to `no_system_proxy: true`. Handle-only: it has no per-request meaning."),
+    ("allow_redirects", "boolean or string or number", "true", "`requests`' `allow_redirects`; folded to `follow_redirects`. A `CurlFollow` name (`safe`, `all`, `obeycode`, `firstonly`) or its number also works."),
+    ("key_usage_no_check", "boolean", "false", "skip the key-usage checks on the client certificate chain (a TLS knob with no byte-visible difference, for a peer that sends a chain BoringSSL's default check rejects). Applies to the TCP handshake and the QUIC handshake both."),
+]
+
+# The `options_json` keys a request accepts that are *not* handle keys, typed
+# the same way. A binding reads `rci_option_keys` for the machine-readable
+# split; this table is the prose half, so a wrapper author sees what a request
+# can carry beyond the handle's set.
+REQUEST_ONLY_OPTIONS = [
+    ("body", "string", "none", "the request body as text; see `body_encoding` for its wire form."),
+    ("body_hex", "boolean", "false", "true means `body` is lowercase hex bytes."),
+    ("body_encoding", "string", "text", "`text`, `hex` or `base64`: how `body` is encoded; `base64` overrides `body_hex` (ABI 9)."),
+    ("json", "any", "none", "the body serialized as JSON, with `Content-Type: application/json`."),
+    ("form", "array of [name, value] | object", "none", "a `application/x-www-form-urlencoded` body."),
+    ("files", "array | object", "none", "a multipart body: an `{name, file, ...}` list, or curl_cffi's name-to-value mapping. Rejected over HTTP/3, where wreq never hands the QUIC path the bytes."),
+    ("accept_encoding", "string", "preset's", "the request's `Accept-Encoding` value."),
+    ("referer", "string", "none", "a `Referer` header for this request."),
+    ("quote", "boolean", "true", "whether `params` are percent-encoded when appended."),
+    ("max_recv_speed", "number", "0", "download rate cap in bytes per second (`0` is no cap)."),
+    ("curl_infos", "array of number", "[]", "numeric `CURLINFO_*` codes to report in the response's `infos` object; an unknown code is an error."),
+    ("http3", "object", "none", "`{addr, host, path, fallback, follow_redirects, redirect_on_3xx}`: send this request over QUIC to `addr`. `fallback` sends the request over the handle's HTTP/2-or-1.1 path when the QUIC attempt fails."),
+    ("impersonate", "string", "the handle's profile", "send this request through a handle built for another profile (builds a derived client)."),
 ]
 
 # The two callback types, which a wrapper must marshal.
@@ -330,6 +362,72 @@ def rust_blocks(text):
     return blocks
 
 
+# The Rust side of the option sets: the two structs, the alias spellings the
+# ABI folds before the strict deserialiser runs, and the reflection that reads
+# both. The reference's tables are prose; this is the code they describe.
+LIB = os.path.join(ROOT, "bindings", "ffi", "src", "lib.rs")
+ALIAS_CONST = re.compile(r"^const (HANDLE_ALIAS_KEYS|REQUEST_ALIAS_KEYS): &\[&str\] = &\[([^\]]*)\];$", re.M)
+
+
+def rust_option_keys():
+    """The handle and request keys as the Rust side defines them.
+
+    `option_key_names` adds every struct field (serde's own list) to the alias
+    spellings, so the union of the two here is the shipped set, without a copy
+    of it in this file. A rename attribute would break the correspondence, and
+    there is none in `lib.rs`; the assertion below says so out loud rather than
+    trusting the reader.
+    """
+    text = open(LIB, encoding="utf-8").read()
+    if "serde(rename" in text:
+        raise SystemExit("lib.rs carries a serde rename: the field name is no longer the key")
+    aliases = {}
+    for name, body in ALIAS_CONST.findall(text):
+        aliases[name] = [part.strip().strip('"') for part in body.split(",") if part.strip()]
+    handle = _struct_fields(text, "struct Options {")
+    request = _struct_fields(text, "struct RequestOptions {")
+    return (
+        sorted(set(handle) | set(aliases["HANDLE_ALIAS_KEYS"])),
+        sorted(set(request) | set(aliases["REQUEST_ALIAS_KEYS"])),
+    )
+
+
+def _struct_fields(text, marker):
+    """The field names of the one struct `marker` opens."""
+    start = text.index(marker)
+    end = text.index("\n}\n", start)
+    return re.findall(r"^    ([a-z0-9_]+): ", text[start:end], re.M)
+
+
+def check_options_tables():
+    """The prose tables and the shipped key sets must agree, both directions."""
+    handle, request = rust_option_keys()
+    problems = []
+    prose = [key for key, *_ in OPTIONS]
+    if sorted(set(handle) - set(prose)):
+        problems.append(f"handle keys with no row in OPTIONS: {sorted(set(handle) - set(prose))}")
+    if sorted(set(prose) - set(handle)):
+        problems.append(f"OPTIONS rows the handle does not accept: {sorted(set(prose) - set(handle))}")
+    extra = [key for key, *_ in REQUEST_ONLY_OPTIONS]
+    undocumented = sorted(set(request) - set(prose) - set(extra))
+    if undocumented:
+        problems.append(f"request keys with no row in either table: {undocumented}")
+    if sorted(set(extra) - set(request)):
+        problems.append(f"REQUEST_ONLY_OPTIONS rows a request does not accept: {sorted(set(extra) - set(request))}")
+    if len(set(prose)) != len(prose):
+        problems.append("OPTIONS repeats a key")
+    # Every row states its type, its default and its effect: a row that says
+    # nothing would render as a blank cell, which is what a wrapper author
+    # cannot implement against.
+    for table_name, rows in (("OPTIONS", OPTIONS), ("REQUEST_ONLY_OPTIONS", REQUEST_ONLY_OPTIONS)):
+        for row in rows:
+            if len(row) != 4 or not all(isinstance(cell, str) and cell.strip() for cell in row):
+                problems.append(f"{table_name} row {row[0]!r} is missing a type, default or effect")
+    if len(set(extra)) != len(extra):
+        problems.append("REQUEST_ONLY_OPTIONS repeats a key")
+    return problems
+
+
 def render():
     header_text = open(abi_contract.HEADER, encoding="utf-8").read()
     functions = abi_contract.parse_header(header_text)
@@ -389,6 +487,15 @@ def render():
               "Pass NULL, `{}`, empty or blank text for all defaults.", "",
               "| key | type | default | effect |", "|---|---|---|---|"]
     for key, kind, default, effect in OPTIONS:
+        lines.append(f"| `{key}` | {kind} | {default} | {effect} |")
+    lines += ["", "## `options_json` a request adds", "",
+              "These are the keys `rci_request_with_options` (and the streamed and",
+              "upload entries) accept that a handle does not; every other key",
+              "carries the same meaning it has on a handle. Which key belongs where",
+              "is also machine-readable: `rci_option_keys()` returns the two sets",
+              "from the ABI's own structs.", "",
+              "| key | type | default | effect |", "|---|---|---|---|"]
+    for key, kind, default, effect in REQUEST_ONLY_OPTIONS:
         lines.append(f"| `{key}` | {kind} | {default} | {effect} |")
     lines += ["", "## Callback types", "", "| type | C signature | behaviour |", "|---|---|---|"]
     for name, signature, behaviour in CALLBACKS:
@@ -498,6 +605,13 @@ def main():
     text, missing = render()
     if missing:
         print(f"note: these response keys have no meaning table entry: {missing}", file=sys.stderr)
+    # The prose tables and the shipped key sets are checked in both directions,
+    # so a new option key cannot land in the library and be missing here.
+    problems = check_options_tables()
+    if problems:
+        for problem in problems:
+            print(f"FAIL: {problem}", file=sys.stderr)
+        return 1
 
     if args.render:
         for target in (DOC, PUBLIC):
@@ -516,7 +630,9 @@ def main():
         if current != text:
             print(f"FAIL: {os.path.relpath(target, ROOT)} is stale; run --render")
             return 1
-    print(f"OK: native API reference covers {len(abi_contract.parse_header(open(abi_contract.HEADER, encoding='utf-8').read()))} functions")
+    handle_keys, request_keys = rust_option_keys()
+    print(f"OK: native API reference covers {len(abi_contract.parse_header(open(abi_contract.HEADER, encoding='utf-8').read()))} functions,"
+          f" {len(handle_keys)} handle and {len(request_keys)} request option keys")
     return 0
 
 

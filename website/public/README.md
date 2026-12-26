@@ -75,8 +75,8 @@ python3 bindings/ffi/python/demo.py chrome150 https://tls.peet.ws/api/all
 ```
 
 The Python `ctypes` demo returns HTTP 200, `h2`, the `Chrome/150.0.0.0` UA and
-the JA4. `rci.h` is the contract; the C ABI is at version 10 and every
-caller from versions 1 through 9 keeps working.
+the JA4. `rci.h` is the contract; the C ABI is at version 11 and every
+caller from versions 1 through 10 keeps working.
 
 ## Usage
 
@@ -116,9 +116,12 @@ accepts, `WebSocketUpgrade::accepted_codec` compresses text and binary payloads
 and inflates them back to the original bytes; control frames stay uncompressed.
 Deflate combined with raw mode is an argument error.
 `Client::try_websocket_deflate` returns `WsError::NotBuilt` when zlib is not
-linked and does not offer the extension. `ClientBuilder::ws_header`,
-`ws_header_order`, `ws_disable_ticket` and `ws_cert_compression` change only the
-WebSocket path's headers and TLS.
+linked and does not offer the extension. `ClientBuilder::ws_header` and `ws_header_order` merge over the preset's
+handshake headers the way ordinary request headers merge — a matching name
+replaces it, an empty value removes it, any other name is appended — and
+`Client::websocket_with_headers` lays one connection's list over the same set;
+`ws_disable_ticket` and `ws_cert_compression` change only the WebSocket path's
+TLS.
 
 **Headers, cookies, forms.** Each preset sends its default request headers in
 the order `lib/impersonate.c` uses. A caller's header with the same name

@@ -648,3 +648,57 @@ def test_module_level_functions_match_curl_cffi(lib, upload_server):
     reply = rci_bindings.get(upload_server + "/index.html", impersonate="chrome150", library=lib)
     assert reply.status_code == 200
     assert rci_bindings.request("GET", upload_server + "/index.html", library=lib).ok
+
+
+def test_handle_option_routing_covers_the_abi_key_set(lib):
+    """A module-level call routes every key the ABI reports for a handle.
+
+    The set used to be hand-copied here and drifted: a handle build refused
+    `key_usage_no_check`, `pkcs12_password` fell into the request bucket, and
+    `curl_options` was never seen at all because the reflection lost the field
+    serde printed last. `rci_option_keys()` is the source now, so this asserts
+    the binding agrees with it instead of with a list in this file.
+    """
+    import rci_bindings
+
+    reported = lib.option_keys()
+    handle = set(reported["handle"])
+    request = set(reported["request"])
+    routed = set(rci_bindings._handle_option_keys(lib))
+    assert routed == handle, f"the binding routes {sorted(routed ^ handle)} incorrectly"
+    # A handle build must accept the two keys the old copy never routed.
+    assert "key_usage_no_check" in routed
+    assert "curl_options" in routed
+    assert "pkcs12_password" in routed
+    # The request-only half stays out of the handle bucket.
+    for key in ("json", "body_hex", "files", "curl_infos", "http3", "body"):
+        assert key in request and key not in routed, key
+
+
+def test_module_level_request_sends_every_key_to_the_right_layer(lib):
+    """`rci_bindings.request` splits a keyword by the ABI's own sets."""
+    seen = {}
+
+    class Recorder(rci_bindings.Client):
+        def __init__(self, profile="chrome", library=None, **options):
+            seen["handle"] = set(options)
+            super().__init__(profile, library=library, **options)
+
+        def request(self, method, url, **options):
+            seen["request"] = set(options)
+            return super().request(method, url, **options)
+
+    import rci_bindings as bindings
+
+    original = bindings.Client
+    bindings.Client = Recorder
+    try:
+        with pytest.raises(rci_bindings.RciError):
+            bindings.request("GET", "http://127.0.0.1:1/", library=lib,
+                             key_usage_no_check=True, json={"a": 1})
+    finally:
+        bindings.Client = original
+    # It failed at the connect, so both buckets were already filled.
+    assert "key_usage_no_check" in seen["handle"], seen
+    assert "json" in seen["request"], seen
+    assert "key_usage_no_check" not in seen["request"], seen

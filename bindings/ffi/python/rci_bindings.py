@@ -29,6 +29,7 @@ import json
 import os
 import re
 import sys
+import weakref
 import time
 from urllib.parse import urljoin
 from dataclasses import dataclass
@@ -2524,8 +2525,10 @@ def get(profile: str, url: str) -> Response:
 def request(method: str, url: str, *, impersonate: Optional[str] = None,
             library: Optional[Library] = None, **options: Any) -> Response:
     """curl_cffi's module-level `request`: one request on a throwaway handle."""
-    with Client(impersonate or "chrome", library=library, **{k: v for k, v in options.items() if _is_handle_option(k)}) as client:
-        return client.request(method, url, **{k: v for k, v in options.items() if not _is_handle_option(k)})
+    lib = library or default_library()
+    handle_keys = {k for k, _ in options.items() if _is_handle_option(k, lib)}
+    with Client(impersonate or "chrome", library=lib, **{k: v for k, v in options.items() if k in handle_keys}) as client:
+        return client.request(method, url, **{k: v for k, v in options.items() if k not in handle_keys})
 
 
 def get(url: str, *, impersonate: Optional[str] = None, library: Optional[Library] = None, **options: Any) -> Response:
@@ -2539,38 +2542,56 @@ def post(url: str, *, body: Any = None, impersonate: Optional[str] = None,
 
 # The option keys `rci_client_new_with_options` (a handle) accepts, so a
 # module-level call can split them from the per-request ones.
-_HANDLE_OPTION_KEYS = frozenset({
-    "timeout_ms", "connect_timeout_ms", "read_timeout_ms", "local_address", "local_addresses",
-    "proxy", "proxies", "proxy_auth", "follow_redirects",
-    "follow_safe", "max_redirects", "pool_max_idle_per_host", "headers", "split_cookies",
-    "http1_only", "http_version", "insecure", "interface", "dns", "doh_url", "pkcs12_base64",
-    "pkcs12_password", "cert_pem_base64", "key_pem_base64", "base_headers", "default_headers",
-    "ciphers", "curves", "sigalgs", "target_name", "http2_settings", "http2_window_update",
-    "http2_initial_window_size", "http2_streams", "http2_no_priority", "http2_pseudo_order",
-    "extension_order", "permute_extensions", "grease", "ech_config", "alps", "new_alps_codepoint",
-    "cert_compression", "session_ticket", "pre_shared_key", "signed_cert_timestamps",
-    "status_request", "trust_anchors", "record_size_limit", "delegated_credentials",
-    "key_shares_limit", "tls_min_version", "form_boundary", "header_order", "proxy_credential_no_reuse",
-    "discard_cookies", "retry", "retry_statuses", "retry_delay_ms", "retry_jitter_ms",
-    "retry_backoff", "auth", "cookies", "params", "base_url", "ca_pem", "no_system_proxy",
-    "default_encoding", "cache", "debug", "curl_options", "akamai", "perk", "ja3",
-    # ABI 10: the curl_cffi-shaped argument object and the body-size cap.
-    "curl_cffi", "max_filesize",
-    # ABI 4/5 handle-only keys the set used to miss, so a module-level call
-    # routes them to the handle instead of the request (which rejects them).
-    "http3_settings", "http3_curves", "http3_sigalgs", "http3_pseudo_order",
-    "http3_header_order", "http3_extension_order", "quic_cid",
-    "initial_packet_number", "quic_transport_parameters",
-    "ws_header", "ws_header_order", "ws_disable_ticket", "ws_cert_compression",
-    # ABI 12: the HTTP/3 field override is a handle key and a request key; the
-    # handle set is the one a module call routes to it.
-    "http3_header",
-    "http2_stream_weight", "http2_stream_exclusive", "stream_buffer_chunks",
+# The option keys `rci_client_new_with_options` accepts are not copied here:
+# `rci_option_keys()` (ABI 11) reports both entry points' sets from the ABI's
+# own structs, so a key added to a release reaches a module call without this
+# file being edited. The hand-copied set this replaces had drifted (a handle
+# build refused `key_usage_no_check`, `curl_options` never arrived because the
+# reflection lost the field serde named last); `library.option_keys()` is the
+# one source now. `_handle_option_keys()` caches the answer per library so a
+# module-level call does not pay for it twice.
+_HANDLE_OPTION_KEYS: "weakref.WeakKeyDictionary[Library, frozenset]" = weakref.WeakKeyDictionary()
+
+
+# A library older than ABI 11 predates `rci_option_keys`; this is the handle set
+# as the last ABI that hand-listed it shipped them, used only on that path.
+_FALLBACK_HANDLE_OPTION_KEYS = frozenset({
+    "akamai", "allow_redirects", "alps", "auth", "base_headers", "base_url", "ca_pem", "cache",
+    "cert", "cert_compression", "cert_pem_base64", "ciphers", "connect_timeout_ms", "cookies",
+    "curl_cffi", "curl_options", "curves", "debug", "default_encoding", "default_headers", "delegated_credentials",
+    "discard_cookies", "dns", "doh_url", "ech_config", "extension_order", "extra_fp", "follow",
+    "follow_redirects", "follow_safe", "form_boundary", "grease", "header_order", "headers", "http1_only",
+    "http2_initial_window_size", "http2_no_priority", "http2_pseudo_order", "http2_settings", "http2_stream_exclusive",
+    "http2_stream_weight", "http2_streams", "http2_window_update", "http3_curves", "http3_extension_order",
+    "http3_header", "http3_header_order", "http3_pseudo_order", "http3_settings", "http3_sigalgs",
+    "http_version", "initial_packet_number", "insecure", "interface", "ja3", "key_pem_base64",
+    "key_shares_limit", "key_usage_no_check", "local_address", "local_addresses", "max_filesize",
+    "max_redirects", "new_alps_codepoint", "no_system_proxy", "params", "perk", "permute_extensions",
+    "pkcs12_base64", "pkcs12_password", "pool_max_idle_per_host", "pre_shared_key", "proxies",
+    "proxy", "proxy_auth", "proxy_credential_no_reuse", "quic_cid", "quic_transport_parameters",
+    "read_timeout_ms", "record_size_limit", "retry", "retry_backoff", "retry_delay_ms", "retry_jitter_ms",
+    "retry_statuses", "session_ticket", "sigalgs", "signed_cert_timestamps", "split_cookies", "status_request",
+    "stream_buffer_chunks", "target_name", "timeout", "timeout_ms", "tls_min_version", "trust_anchors",
+    "trust_env", "verify", "ws_cert_compression", "ws_disable_ticket", "ws_header", "ws_header_order",
 })
 
 
-def _is_handle_option(key: str) -> bool:
-    return key in _HANDLE_OPTION_KEYS
+def _handle_option_keys(library: "Library") -> frozenset:
+    """The handle's key set, read once per loaded library."""
+    cached = _HANDLE_OPTION_KEYS.get(library)
+    if cached is None:
+        try:
+            cached = frozenset(library.option_keys()["handle"])
+        except RciError:
+            # A library older than ABI 11 has no `rci_option_keys`; fall back to
+            # the request set's complement, which is the split these keys need.
+            cached = frozenset(_FALLBACK_HANDLE_OPTION_KEYS)
+        _HANDLE_OPTION_KEYS[library] = cached
+    return cached
+
+
+def _is_handle_option(key: str, library: Optional["Library"] = None) -> bool:
+    return key in _handle_option_keys(library or default_library())
 
 
 # curl_cffi's `Session` is this binding's `Client`: the same handle-backed

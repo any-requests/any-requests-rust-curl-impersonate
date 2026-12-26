@@ -92,7 +92,7 @@ member of the top-level module and of `Session`/`Response`/`WebSocket`/
 raise `NotImplementedError` (this project does not link libcurl) rather than
 pretending; `CurlOpt`/`CurlInfo`/`CurlECode` enumerate the codes the ABI accepts.
 
-## API (version 10, 51 functions)
+## API (version 11, 52 functions)
 
 The complete per-function reference — prototype, ownership, `options_json`
 keys, callback typedefs, and the JSON keys each call returns — is
@@ -102,6 +102,7 @@ kept current by CI. This table is the one-line summary.
 | Function | Purpose |
 |---|---|
 | `rci_version()` | ABI version (11) |
+| `rci_option_keys()` | the option keys each entry point accepts (`{"handle":[...],"request":[...]}`, ABI 11), so a binding routes a keyword without copying the list |
 | `rci_targets()` | the 48 preset names, JSON array |
 | `rci_profiles()` | every selectable name (presets + library records) |
 | `rci_profile_info(profile)` | family/platform/fidelity/http1_only/has_http3/deviation for one name |
@@ -173,10 +174,10 @@ response's own `Set-Cookie` fields parsed with the library's RFC 6265 code
   thread/task; do not call `rci_get` in a hot loop.
 - All returned strings are owned by the library; free them with
   `rci_string_free`. A handle must be freed with `rci_client_free`.
-- Settings that are not in `rci_client_new_with_options` (TLS overrides,
-  HTTP/2 tuning, HTTP/3 parameters) live on the Rust `ClientBuilder`; use the
-  Rust API directly when a profile preset is not enough. Widening the C ABI is
-  a field here worth doing when a binding needs it.
+- The `options_json` key sets are both documented (`docs/native-api.md`'s
+  two tables) and machine-readable: `rci_option_keys()` reports them from the
+  library's own structs, and `tools/render_api_reference.py` fails when the
+  prose tables and that report disagree, so a key cannot ship undocumented.
 - `rci_load_fingerprints` registers a user-priority provider, so a record it
   adds can shadow a built-in one of the same name for the life of the process,
   without waiting for a new release.

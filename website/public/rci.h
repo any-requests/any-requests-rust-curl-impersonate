@@ -160,12 +160,26 @@ RciClient *rci_client_new(const char *profile);
  *     "insecure": false,           skip TLS certificate and hostname checks
  *                                  (the QUIC handshake included),
  *     "connect_timeout_ms": 5000,  bound connection establishment alone,
+ *     "read_timeout_ms": 15000,    bound the gap between each READ of a
+ *                                  response body (not the total; that is
+ *                                  timeout_ms). 0 means unbounded. curl's
+ *                                  CURLOPT_LOW_SPEED_TIME analogue; HTTP/3
+ *                                  honours it on the QUIC body reads too.
  *     "interface": "eth0",         bind outbound sockets to this interface
  *                                  (the HTTP/3 UDP socket included). Only
  *                                  platforms with SO_BINDTODEVICE/IP_BOUND_IF
  *                                  (Linux, Android, *BSD/Solaris, macOS/iOS)
  *                                  honour it; elsewhere the option is an
  *                                  explicit error, never a silent no-op.
+ *     "local_address": "192.168.1.83",  bind outbound sockets to this source
+ *                                  address (an IP, not a name); the HTTP/3
+ *                                  UDP socket binds to it too. A non-IP string
+ *                                  is an error.
+ *     "local_addresses": ["192.168.1.83", "::1"],  per-family source
+ *                                  addresses; either may be null, each entry
+ *                                  is validated against its family position
+ *                                  (index 0 is IPv4, index 1 IPv6), and this
+ *                                  list overrides "local_address".
  *     "dns": "1.1.1.1,8.8.8.8",    DNS servers for lookups (string or array;
  *                                  "ip:port" accepted, port 53 otherwise).
  *                                  It also carries the HTTP/3 `addr`: a name
@@ -217,9 +231,17 @@ RciClient *rci_client_new(const char *profile);
  *     "header_order": "x-a,x-b",
  *     "http3_settings": "...", "http3_curves": "...", "http3_sigalgs": "...",
  *     "http3_pseudo_order": "masp", "http3_header_order": "x-a,x-b",
+ *     "http3_header": ["X-Handle: one", ["X-Extra","v"]],
+ *                                  HTTP/3 field overrides: replaced, removed
+ *                                  (empty value) or appended over the preset's
+ *                                  HTTP/3 set, for every QUIC request on this
+ *                                  handle (ABI 12),
  *     "http3_extension_order": "0-5-10-...",
  *     "quic_cid": "webkit"|"firefox", "initial_packet_number": 1,
  *     "quic_transport_parameters": "...",
+ *     "ws_header": ["X-Ws: hello", ["Sec-WebSocket-Protocol","chat"]],
+ *                                  WebSocket handshake field overrides over
+ *                                  the preset's handshake set (ABI 12),
  *     "ws_header_order": "...", "ws_disable_ticket": true,
  *     "ws_cert_compression": "...",
  *     "proxy_credential_no_reuse": true,
@@ -253,10 +275,16 @@ RciClient *rci_client_new(const char *profile);
  *                                  callback model has no chunk queue,
  *     "debug": true,               record a verbose trace in each response's
  *                                  "debug" array (CURLOPT_VERBOSE),
+ *     "max_filesize": 4096,        ABI 10: cap a response body at this many
+ *                                  bytes. A larger body is
+ *                                  {"error":...,"kind":"incomplete_read"}, on
+ *                                  the HTTP/2 path and the QUIC path both.
+ *                                  "0" is no cap.
  *     "curl_options": {"10018":"agent"},  numeric CURLOPT_* codes; unsupported
  *                                  codes are an error. Supported at handle
  *                                  level: 13/155 timeout, 78/156 connect
- *                                  timeout, 52 follow, 68 max redirects,
+ *                                  timeout, 159 read timeout, 10065 local
+ *                                  address, 52 follow, 68 max redirects,
  *                                  64/81 insecure, 84 HTTP version, 10004 proxy,
  *                                  10062 interface, 10211 dns, 10279 doh_url,
  *                                  10083 ciphers, 10018 user agent, 10016
@@ -586,6 +614,9 @@ char *rci_websocket_close(RciClient *handle);
  *    "connect_timeout_ms":5000,  bound connection establishment (DNS + TCP +
  *                                TLS) alone for this request; the total timeout
  *                                still applies to the response,
+ *    "read_timeout_ms":15000,    bound the gap between each read of this
+ *                                request's response body (a derived client);
+ *                                must be positive, 0 is an error here,
  *    "allow_redirects":true|false|"safe"|"all"|"obeycode"|"firstonly",
  *                                        overrides the handle's policy. "safe"
  *                                        follows GET/HEAD only (curl_cffi's
@@ -611,6 +642,10 @@ char *rci_websocket_close(RciClient *handle);
  *    "accept_encoding":"gzip, br",
  *    "referer":"https://example.com/",
  *    "max_recv_speed":1024,      cap the download rate in bytes per second,
+ *    "max_filesize":4096,        ABI 10: cap this response body at this many
+ *                                bytes; a larger body is
+ *                                {"error":...,"kind":"incomplete_read"}. Wins
+ *                                over the handle's value; "0" is no cap.
  *    "proxy":"socks5://h:1080",  proxy for this request alone,
  *    "proxies":{"http":"http://h:8080","all":"socks5://h:1080"},
  *                                per-scheme proxies for this request, replacing
@@ -623,6 +658,14 @@ char *rci_websocket_close(RciClient *handle);
  *    "base_headers":false,       drop the preset's own headers,
  *    "default_headers":false,    curl_cffi's name for the same switch,
  *    "interface":"eth0",         bind this request's sockets to an interface,
+ *    "local_address":"192.168.1.83",  bind this request's sockets to a source
+ *                                address (a derived client). Unlike the other
+ *                                request keys this one replaces the handle's
+ *                                bind outright: a family it leaves null is
+ *                                unbound for this request, not inherited,
+ *    "local_addresses":["192.168.1.83","::1"],  per-family source addresses
+ *                                (a derived client; same validation and same
+ *                                replace-not-merge rule as the single key),
  *    "dns":"1.1.1.1",            DNS servers for this request's lookups,
  *    "doh_url":"https://...",    resolve this request through DoH,
  *    "cert_pem_base64":"...", "key_pem_base64":"...",  client certificate,
@@ -680,6 +723,12 @@ char *rci_websocket_close(RciClient *handle);
  *    "http3_settings":"1:9", "http3_curves":"...", "http3_sigalgs":"...",
  *    "http3_extension_order":"...", "http3_pseudo_order":"masp",
  *    "http3_header_order":"...",         HTTP/3 overrides for this request
+ *    "http3_header": [["x-request","two"], ["accept-language",""]],
+ *                                        further HTTP/3 fields for this QUIC
+ *                                        exchange only; a pair merges over
+ *                                        the handle's field set, an empty
+ *                                        value removes a field. Only an
+ *                                        `http3` request reads it (ABI 12).
  *    "quic_cid":"8", "initial_packet_number":7,
  *    "quic_transport_parameters":"ff00...",
  *    "http3":{"addr":"ip:port","host":null,"path":null,"fallback":false,

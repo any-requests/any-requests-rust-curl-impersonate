@@ -76,7 +76,7 @@ outer SNI 是配置里的 public name，服务端接受与否可用 `ech_accepte
 | HTTP/1.1 | ✅ |
 | HTTP/2 | ✅ |
 | HTTP/3（QUIC 指纹：传输参数、CID 长度、初始包号） | ✅ 指纹；❌ 0-RTT：QUIC 的早期密钥/会话恢复未实现，每次连接都是完整握手。`timeout_ms`/`max_filesize`/`insecure`/`ca_pem`/`interface` 与响应 `trailers` 都作用于 QUIC 路径；QPACK **动态表解码**已支持（预置通告的 `1:` 容量对应的 INSERT 会喂进每连接的 `QpackState`），编码仍只用静态表 |
-| WebSocket（permessage-deflate） | ✅ |
+| WebSocket（permessage-deflate） | ✅ 握手头可逐条覆盖：`ClientBuilder::ws_header`/`ws_header_order` 与 `options_json.ws_header` 在预设握手头之上合并（同名替换、空值删除、其余追加），`rci_websocket_open_with_options` 连接级 `headers`/`header_order` 再叠一层；`ws_disable_ticket`/`ws_cert_compression` 同理 |
 | gzip / deflate / brotli / zstd | ✅ |
 | cookie 存储、逐条 `Cookie` 头拆分 | ✅ |
 | 重定向与重定向历史 | ✅ |

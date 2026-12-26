@@ -13,7 +13,7 @@
         "source": "archive",
         "url": "https://any-requests.github.io/any-requests-rust-curl-impersonate/rust-curl-impersonate-native.zip"
       },
-      "description": "Embed any-requests-rust-curl-impersonate's C ABI (51 functions, ABI v10) from Python, Java/Kotlin, Go, Node, PHP, C#, Swift, C/C++ or Android. Ships the downloader, the ABI verifier, a declaration generator, and ready-made ctypes and JNA bindings.",
+      "description": "Embed any-requests-rust-curl-impersonate's C ABI (52 functions, ABI 11) from Python, Java/Kotlin, Go, Node, PHP, C#, Swift, C/C++ or Android. Ships the downloader, the ABI verifier, a declaration generator, and ready-made ctypes and JNA bindings.",
       "version": "0.3.0",
       "author": {
         "name": "any-requests",

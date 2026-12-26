@@ -2099,18 +2099,21 @@ fn option_key_names<T: for<'de> serde::Deserialize<'de>>(aliases: &[&str]) -> Ve
 }
 
 /// Parse the field list out of serde's unknown-field error.
+///
+/// The message ends with `` `last_name` at line 1 column 16`` (serde_json
+/// appends the position where the error was raised), and serde formats each
+/// name as a backquoted pair. Splitting on the `` ` ``, `` ` pair leaves the
+/// last name glued to its position, so the field serde lists last was the one
+/// key set silently lost: `curl_options` on the handle and
+/// `pkcs12_password` on the request. Strip the position before matching.
 fn struct_field_names<T: for<'de> serde::Deserialize<'de>>() -> Vec<String> {
     let probe = r#"{"__rci_probe__":0}"#;
     let Err(error) = serde_json::from_str::<T>(probe) else { return Vec::new() };
     let text = error.to_string();
-    let Some(list) = text.split_once("expected one of ").map(|(_, list)| list) else { return Vec::new() };
-    list.split(", ")
-        .filter_map(|part| {
-            let trimmed = part.trim();
-            let quoted = trimmed.strip_prefix('`')?;
-            quoted.strip_suffix('`').map(str::to_string)
-        })
-        .collect()
+    let Some((_, list)) = text.split_once("expected one of ") else { return Vec::new() };
+    // Drop the trailing ` at line L column C` serde_json adds.
+    let list = list.rsplit_once(" at line ").map(|(names, _)| names).unwrap_or(list);
+    list.split(", ").filter_map(|part| part.trim().strip_prefix('`')?.strip_suffix('`').map(str::to_string)).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -11081,6 +11084,38 @@ mod option_key_tests {
         // A struct with no `deny_unknown_fields` yields no names; the probe
         // therefore only serves the two strict structs.
         assert!(struct_field_names::<serde_json::Value>().is_empty());
+    }
+
+    /// The probe recovers every field, including the one serde lists last.
+    ///
+    /// serde_json appends ` at line ... column ...` to its unknown-field
+    /// message, so the name serde printed last used to be dropped: the key set
+    /// was missing `curl_options` on the handle and `pkcs12_password` on the
+    /// request, and a binding that routed keywords by the list rejected a
+    /// caller's valid `pkcs12_password`. This asserts a field at each end and
+    /// one in the middle survive the parse, and that the length is not one
+    /// short of the struct.
+    #[test]
+    fn the_field_probe_keeps_the_last_field_serde_names() {
+        let options = struct_field_names::<Options>();
+        let request = struct_field_names::<RequestOptions>();
+        // The last field of each struct, the one the trailing position cut.
+        assert!(options.contains(&"curl_options".to_string()), "{options:?}");
+        assert!(request.contains(&"pkcs12_password".to_string()), "{request:?}");
+        // First and middle, so a fix that only handles the tail is also caught.
+        assert!(options.contains(&"timeout_ms".to_string()), "{options:?}");
+        assert!(request.contains(&"headers".to_string()), "{request:?}");
+        // And the whole set, not just a prefix: 90+ names survive.
+        assert!(
+            options.len() >= 90,
+            "the handle probe recovered only {}: {options:?}",
+            options.len()
+        );
+        assert!(
+            request.len() >= 85,
+            "the request probe recovered only {}: {request:?}",
+            request.len()
+        );
     }
 
     /// Every spelling `rci_option_keys` reports must be a key the entry point

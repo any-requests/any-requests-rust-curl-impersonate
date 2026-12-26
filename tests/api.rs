@@ -416,7 +416,17 @@ async fn headers_cookies_boundaries_and_http3_selection() {
     let replaced =
         Client::builder(Profile::find("chrome152").unwrap()).http3_header("x-h3", "1").http3_header_order("x-h3").build().unwrap();
     let fields = replaced.headers_after_negotiation(true).unwrap();
-    assert_eq!(fields, vec![("x-h3".to_string(), "1".to_string())]);
+    // The override merges over the preset's HTTP/3 list (replacing a name, not
+    // swapping the whole set), and the caller's order puts `x-h3` first.
+    assert_eq!(fields.first(), Some(&("x-h3".to_string(), "1".to_string())), "{fields:?}");
+    assert!(
+        fields.iter().any(|(name, _)| name.eq_ignore_ascii_case("user-agent")),
+        "the preset headers stay: {fields:?}"
+    );
+    assert!(
+        fields.iter().any(|(name, _)| name.eq_ignore_ascii_case("sec-fetch-mode")),
+        "{fields:?}"
+    );
     assert_eq!(
         replaced
             .http3_endpoint()
@@ -472,10 +482,23 @@ fn impersonate_register_and_websocket_overrides() {
         vec![CertificateCompressionAlgorithm::ZLIB]
     );
     let names: Vec<_> = ws.prepared().websocket_emulation().unwrap().headers.keys().map(|name| name.as_str().to_string()).collect();
-    assert_eq!(names, ["x-ws"]);
+    // `ws_header` merges over the preset's handshake headers, so adding one
+    // header still ships the emulated ones; `ws_header_order` puts it first.
+    assert_eq!(names.first().map(String::as_str), Some("x-ws"), "{names:?}");
+    assert!(names.iter().any(|name| name.eq_ignore_ascii_case("user-agent")), "{names:?}");
     let upgrade = ws.websocket_deflate("wss://example.com");
     assert_eq!(upgrade.extensions(), "permessage-deflate; client_max_window_bits");
-    assert_eq!(upgrade.headers(), [("x-ws".to_string(), "1".to_string())]);
+    assert_eq!(
+        upgrade.headers().first(),
+        Some(&("x-ws".to_string(), "1".to_string())),
+        "{:?}",
+        upgrade.headers()
+    );
+    assert!(
+        upgrade.headers().iter().any(|(name, _)| name.eq_ignore_ascii_case("accept")),
+        "{:?}",
+        upgrade.headers()
+    );
 
     let mut codec = upgrade.accepted_codec();
     let text = codec.encode(0x1, b"hello impersonate", false).unwrap();

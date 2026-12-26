@@ -110,7 +110,7 @@ Pass NULL, `{}`, empty or blank text for all defaults.
 | `dns` | string or array of string | system resolver | DNS servers for every lookup the client makes (curl_cffi `dns=`, curl `CURLOPT_DNS_SERVERS`). Entries are IP addresses; an `ip:port` entry uses that port, a bare IP uses 53. |
 | `doh_url` | string | none | resolve names through this DNS-over-HTTPS endpoint (RFC 8484 POST, curl_cffi `doh_url=`); must be `https://` and wins over `dns`. The endpoint's own host is resolved by the system resolver. |
 | `pkcs12_base64` | string | none | client certificate (mTLS) as PKCS#12 bytes, standard base64. |
-| `pkcs12_password` | string |  | the PKCS#12 passphrase. |
+| `pkcs12_password` | string | empty | the PKCS#12 passphrase; empty means none is needed. |
 | `cert_pem_base64` | string | none | client certificate chain as PEM, standard base64; needs `key_pem_base64`. |
 | `key_pem_base64` | string | none | the matching PKCS#8 private key as PEM, standard base64; wins over `pkcs12_*` when both are set. |
 | `base_headers` | boolean | true | false drops the preset's own headers before the caller's. |
@@ -182,6 +182,38 @@ Pass NULL, `{}`, empty or blank text for all defaults.
 | `curl_options` | object of number: value | {} | numeric `CURLOPT_*` codes, keyed by the decimal number, for a binding that already speaks libcurl. Supported codes are listed in `rci.h`; 61/99/121/213/237 are accepted as no-ops, and every other unsupported code is an error rather than a silent no-op. |
 | `akamai` | string | none | `settings|window_update|pseudo_order`; expands into `http2_settings`, `http2_window_update` and `http2_pseudo_order`. |
 | `perk` | string | none | `settings|pseudo_order|quic_transport_parameters`; expands into `http3_settings`, `http3_pseudo_order` and `quic_transport_parameters`. An empty part keeps that setting, and an explicit field wins. |
+| `timeout` | number or [connect, read] | none | curl_cffi's `timeout=`: seconds, or a [connect, read] pair, folded into `timeout_ms`; the pair's read half also lands on `read_timeout_ms`, and on a handle its first element becomes `connect_timeout_ms`. An explicit `timeout_ms`/`read_timeout_ms`/`connect_timeout_ms` wins. |
+| `verify` | boolean or string | none | curl_cffi's `verify=`: `false` folds to `insecure: true`, a CA path folds to `ca_pem`. |
+| `cert` | string or [cert, key] | none | curl_cffi's `cert=`: a PEM path or a `[cert, key]` pair, read and folded to `cert_pem_base64`/`key_pem_base64`. |
+| `extra_fp` | object | none | curl_cffi's `ExtraFingerprints` names (`tls_grease`, `tls_permute_extensions`, `tls_signature_algorithms`, `http2_no_priority`, ...), folded onto the matching knob. |
+| `follow` | boolean or string or number | none | `requests`' spelling of `allow_redirects`; a `CurlFollow` name or its number also works. |
+| `trust_env` | boolean | true | `requests`' `trust_env`: `false` folds to `no_system_proxy: true`. Handle-only: it has no per-request meaning. |
+| `allow_redirects` | boolean or string or number | true | `requests`' `allow_redirects`; folded to `follow_redirects`. A `CurlFollow` name (`safe`, `all`, `obeycode`, `firstonly`) or its number also works. |
+| `key_usage_no_check` | boolean | false | skip the key-usage checks on the client certificate chain (a TLS knob with no byte-visible difference, for a peer that sends a chain BoringSSL's default check rejects). Applies to the TCP handshake and the QUIC handshake both. |
+
+## `options_json` a request adds
+
+These are the keys `rci_request_with_options` (and the streamed and
+upload entries) accept that a handle does not; every other key
+carries the same meaning it has on a handle. Which key belongs where
+is also machine-readable: `rci_option_keys()` returns the two sets
+from the ABI's own structs.
+
+| key | type | default | effect |
+|---|---|---|---|
+| `body` | string | none | the request body as text; see `body_encoding` for its wire form. |
+| `body_hex` | boolean | false | true means `body` is lowercase hex bytes. |
+| `body_encoding` | string | text | `text`, `hex` or `base64`: how `body` is encoded; `base64` overrides `body_hex` (ABI 9). |
+| `json` | any | none | the body serialized as JSON, with `Content-Type: application/json`. |
+| `form` | array of [name, value] | object | none | a `application/x-www-form-urlencoded` body. |
+| `files` | array | object | none | a multipart body: an `{name, file, ...}` list, or curl_cffi's name-to-value mapping. Rejected over HTTP/3, where wreq never hands the QUIC path the bytes. |
+| `accept_encoding` | string | preset's | the request's `Accept-Encoding` value. |
+| `referer` | string | none | a `Referer` header for this request. |
+| `quote` | boolean | true | whether `params` are percent-encoded when appended. |
+| `max_recv_speed` | number | 0 | download rate cap in bytes per second (`0` is no cap). |
+| `curl_infos` | array of number | [] | numeric `CURLINFO_*` codes to report in the response's `infos` object; an unknown code is an error. |
+| `http3` | object | none | `{addr, host, path, fallback, follow_redirects, redirect_on_3xx}`: send this request over QUIC to `addr`. `fallback` sends the request over the handle's HTTP/2-or-1.1 path when the QUIC attempt fails. |
+| `impersonate` | string | the handle's profile | send this request through a handle built for another profile (builds a derived client). |
 
 ## Callback types
 
@@ -470,6 +502,11 @@ handle pointed at the directory.
 callback model has no chunk queue,
 "debug": true,               record a verbose trace in each response's
 "debug" array (CURLOPT_VERBOSE),
+"max_filesize": 4096,        ABI 10: cap a response body at this many
+bytes. A larger body is
+{"error":...,"kind":"incomplete_read"}, on
+the HTTP/2 path and the QUIC path both.
+"0" is no cap.
 "curl_options": {"10018":"agent"},  numeric CURLOPT_* codes; unsupported
 codes are an error. Supported at handle
 level: 13/155 timeout, 78/156 connect
@@ -1038,6 +1075,10 @@ this request
 "accept_encoding":"gzip, br",
 "referer":"https://example.com/",
 "max_recv_speed":1024,      cap the download rate in bytes per second,
+"max_filesize":4096,        ABI 10: cap this response body at this many
+bytes; a larger body is
+{"error":...,"kind":"incomplete_read"}. Wins
+over the handle's value; "0" is no cap.
 "proxy":"socks5://h:1080",  proxy for this request alone,
 "proxies":{"http":"http://h:8080","all":"socks5://h:1080"},
 per-scheme proxies for this request, replacing

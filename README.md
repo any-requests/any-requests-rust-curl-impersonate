@@ -75,8 +75,8 @@ python3 bindings/ffi/python/demo.py chrome150 https://tls.peet.ws/api/all
 ```
 
 The Python `ctypes` demo returns HTTP 200, `h2`, the `Chrome/150.0.0.0` UA and
-the JA4. `rci.h` is the contract; the C ABI is at version 10 and every
-caller from versions 1 through 9 keeps working.
+the JA4. `rci.h` is the contract; the C ABI is at version 11 and every
+caller from versions 1 through 10 keeps working.
 
 ## Usage
 

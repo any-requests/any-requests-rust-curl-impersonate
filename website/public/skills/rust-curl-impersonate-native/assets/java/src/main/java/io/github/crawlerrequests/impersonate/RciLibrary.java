@@ -25,7 +25,7 @@ import com.sun.jna.Pointer;
 public interface RciLibrary extends Library {
 
     /** ABI version reported by {@link #rci_version()}. */
-    int ABI_VERSION = 10;
+    int ABI_VERSION = 11;
 
     // -- version and library ------------------------------------------------
 
@@ -46,6 +46,13 @@ public interface RciLibrary extends Library {
     void rci_client_free(Pointer handle);
 
     Pointer rci_client_profile(Pointer handle);
+
+    /**
+     * ABI 11: the option keys each entry point accepts, as
+     * {@code {"handle":[...], "request":[...]}}. Lets a one-shot call route a
+     * keyword to the handle or to the request without a copied list.
+     */
+    Pointer rci_option_keys();
 
     // -- requests ------------------------------------------------------------
 
