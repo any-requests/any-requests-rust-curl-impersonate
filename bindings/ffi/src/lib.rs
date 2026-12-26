@@ -823,6 +823,12 @@ struct Options {
     delegated_credentials: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key_shares_limit: Option<usize>,
+    /// Skip the RSA key-usage check on the client certificate chain
+    /// (`ClientBuilder::key_usage_no_check`). The request-level key existed
+    /// but the handle rejected it, so a session could not relax the check for
+    /// every request on the handle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_usage_no_check: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     form_boundary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1320,6 +1326,9 @@ fn build_client(
     }
     if let Some(limit) = options.key_shares_limit {
         builder = builder.key_shares_limit(limit);
+    }
+    if let Some(no_check) = options.key_usage_no_check {
+        builder = builder.key_usage_no_check(no_check);
     }
     if let Some(style) = options.form_boundary.as_deref() {
         builder = builder.form_boundary(style);
@@ -3142,51 +3151,6 @@ fn cached_json(mut value: serde_json::Value) -> String {
 /// handle's cookie jar and redirect log.
 fn derived_client(handle: &HandleInner, options: &RequestOptions) -> Result<Option<rust_curl_impersonate::Client>, String> {
     let has_cert = options.cert_pem_base64.is_some() || options.key_pem_base64.is_some();
-    // A request-level `impersonate` needs its own client; `http3_get` reads
-    // its emulation from the client, so a perk on that path does too.
-    let h3_perk = options.http3.is_some() && options.perk.is_some();
-    // The HTTP/3 path takes its TLS inputs from the client, not from the
-    // request builder's per-request emulation, so any TLS knob this request
-    // names has to reach a derived client or it would be accepted and then
-    // silently dropped.
-    let h3_tls = options.http3.is_some()
-        && (options.ech_config.is_some()
-            || options.grease.is_some()
-            || options.sigalgs.is_some()
-            || options.ciphers.is_some()
-            || options.curves.is_some()
-            || options.extension_order.is_some()
-            || options.permute_extensions.is_some()
-            || options.alps.is_some()
-            || options.new_alps_codepoint.is_some()
-            || options.cert_compression.is_some()
-            || options.session_ticket.is_some()
-            || options.pre_shared_key.is_some()
-            || options.trust_anchors.is_some()
-            || options.delegated_credentials.is_some()
-            || options.key_shares_limit.is_some()
-            || options.signed_cert_timestamps.is_some()
-            || options.status_request.is_some()
-            || options.record_size_limit.is_some()
-            || options.tls_min_version.is_some()
-            || options.http3_curves.is_some()
-            || options.http3_sigalgs.is_some()
-            || options.http3_extension_order.is_some()
-            || options.quic_cid.is_some()
-            || options.initial_packet_number.is_some()
-            || options.quic_transport_parameters.is_some()
-            || options.ja3.is_some());
-    let wants_http3 = options.http3.is_some()
-        || matches!(
-            options.http_version.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-            Some("3" | "http/3" | "h3" | "v3" | "3only" | "v3only")
-        );
-    // The HTTP/3 field set the QUIC exchange sends is read from the client's
-    // `Prepared`, so a request-level `http3_header` must reach a derived
-    // client as well as `http3_headers`; otherwise a request that derives a
-    // client for any other reason (a cert, a read bound) would send its
-    // `http3_header` nowhere.
-    let h3_fields = wants_http3 && (options.http3_header.is_some() || options.http3_header_order.is_some());
     if options.dns.is_none()
         && options.doh_url.is_none()
         && !has_cert
@@ -3195,12 +3159,9 @@ fn derived_client(handle: &HandleInner, options: &RequestOptions) -> Result<Opti
         && options.verify.is_none()
         && options.ca_pem.is_none()
         && options.discard_cookies.is_none()
-        && options.read_timeout_ms.is_none()
         && options.local_address.is_none()
         && options.local_addresses.is_none()
-        && !h3_perk
-        && !h3_tls
-        && !h3_fields
+        && !options.wants_derived_client()
     {
         return Ok(None);
     }
@@ -3232,86 +3193,17 @@ fn derived_client(handle: &HandleInner, options: &RequestOptions) -> Result<Opti
     if let Some(discard) = options.discard_cookies {
         base.discard_cookies = Some(discard);
     }
-    // The read bound and the source address are client-wide in the transport
-    // (the bounds and the connector's bind options), so a request that names
-    // them gets a derived client; the normal path's request builder has no
-    // way to carry them. `base.local_address` is dropped as a spelling so the
-    // pair below is the only one the derived build reads.
-    if let Some(read) = options.read_timeout_ms {
-        base.read_timeout_ms = Some(read);
-    }
+    // The source address is a connector bind input, so the request's own pair
+    // has to replace the snapshot's; the table's `local_address` members are
+    // only its presence switch, not an overlay.
     if options.local_address.is_some() || options.local_addresses.is_some() {
         base.local_address = options.local_address.clone();
         base.local_addresses = options.local_addresses.clone();
     }
-    // The HTTP/3 path has no request-level emulation: it sends the client's
-    // own `QuicTls`, so every TLS knob this request names has to reach the
-    // derived client or it would be accepted and then silently dropped. On the
-    // normal path these are request overrides, so they are applied here only
-    // when the request also asks for `http3`.
-    if options.http3.is_some() {
-        base.ech_config = options.ech_config.clone().or(base.ech_config);
-        base.grease = options.grease.or(base.grease);
-        base.sigalgs = options.sigalgs.clone().or(base.sigalgs);
-        base.ciphers = options.ciphers.clone().or(base.ciphers);
-        base.curves = options.curves.clone().or(base.curves);
-        base.extension_order = options.extension_order.clone().or(base.extension_order);
-        base.permute_extensions = options.permute_extensions.or(base.permute_extensions);
-        base.alps = options.alps.or(base.alps);
-        base.new_alps_codepoint = options.new_alps_codepoint.or(base.new_alps_codepoint);
-        base.cert_compression = options.cert_compression.clone().or(base.cert_compression);
-        base.session_ticket = options.session_ticket.or(base.session_ticket);
-        base.pre_shared_key = options.pre_shared_key.or(base.pre_shared_key);
-        base.trust_anchors = options.trust_anchors.clone().or(base.trust_anchors);
-        base.delegated_credentials = options.delegated_credentials.clone().or(base.delegated_credentials);
-        base.key_shares_limit = options.key_shares_limit.or(base.key_shares_limit);
-        base.signed_cert_timestamps = options.signed_cert_timestamps.or(base.signed_cert_timestamps);
-        base.status_request = options.status_request.or(base.status_request);
-        base.record_size_limit = options.record_size_limit.or(base.record_size_limit);
-        base.tls_min_version = options.tls_min_version.clone().or(base.tls_min_version);
-        base.http3_curves = options.http3_curves.clone().or(base.http3_curves);
-        base.http3_sigalgs = options.http3_sigalgs.clone().or(base.http3_sigalgs);
-        base.http3_extension_order = options.http3_extension_order.clone().or(base.http3_extension_order);
-        base.quic_cid = options.quic_cid.clone().or(base.quic_cid);
-        base.initial_packet_number = options.initial_packet_number.or(base.initial_packet_number);
-        base.quic_transport_parameters = options.quic_transport_parameters.clone().or(base.quic_transport_parameters);
-    }
-    if let Some(perk) = options.perk.as_deref() {
-        let (settings, order, parameters) = expand_perk(perk)?;
-        // The normal path carries these as request overrides; the HTTP/3 path
-        // has none, so the alias is baked into the derived client here.
-        base.http3_settings = settings.or(base.http3_settings);
-        base.http3_pseudo_order = order.or(base.http3_pseudo_order);
-        base.quic_transport_parameters = parameters.or(base.quic_transport_parameters);
-    }
-    // The HTTP/3 send path reads its field set from the client's `Prepared`,
-    // so a request-level `http3_header`/`http3_header_order` has to reach this
-    // derived client, exactly as the TLS knobs above do. The switch itself is
-    // `http3` (an explicit object) or `http_version: v3`/`v3only`.
-    let wants_http3 = options.http3.is_some()
-        || matches!(
-            options.http_version.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-            Some("3" | "http/3" | "h3" | "v3" | "3only" | "v3only")
-        );
-    if wants_http3 {
-        // Merged, not replaced: the handle's own `http3_header` is already in
-        // the snapshot, and a request that names one pair has to keep the
-        // handle's other pairs (an empty request value removes one). A plain
-        // `or` here dropped the handle's list the moment the request named a
-        // single field.
-        if let Some(pairs) = options.http3_header.as_deref() {
-            base.http3_header = Some(rust_curl_impersonate::merge_headers(
-                base.http3_header.as_deref().unwrap_or_default(),
-                pairs,
-            ));
-        }
-        base.http3_header_order = options.http3_header_order.clone().or(base.http3_header_order);
-    }
-    // `impersonate="name:no"` means "this preset's bytes, but none of its own
-    // headers" (curl's `--impersonate name:no`). The preset rides on the
-    // derived client, so the switch has to reach that client's build too;
-    // a plain per-request `base_headers` override does not, because the
-    // normal path never rebuilds the client.
+    // Every read bound, interface, TLS knob and HTTP/3-only input whose value
+    // the QUIC exchange reads from the client lands here, from the one table
+    // that also decides whether this request needs a derived client at all.
+    options.apply_derived_keys(&mut base)?;
     if let Some(install) = options.base_headers.or(options.default_headers) {
         base.base_headers = Some(install);
     }
@@ -4729,6 +4621,524 @@ struct RequestOptions {
     pkcs12_base64: Option<String>,
     #[serde(default)]
     pkcs12_password: Option<String>,
+}
+
+/// One request-level key that only a derived client can carry to the HTTP/3
+/// exchange.
+///
+/// The HTTP/3 path has no request-level emulation: the QUIC exchange reads its
+/// TLS inputs, SETTINGS list, pseudo order, cookie splitting, field set and
+/// socket bindings from the *client*, so each such key has to be baked into a
+/// derived client's `Options` or it would be accepted and then silently
+/// dropped. `named` says whether this request wrote the key, `overlay` copies
+/// it onto the handle's snapshot, and `http3_only` marks the keys only the
+/// QUIC path reads.
+///
+/// This table is the one place that fact is written. `derived_client` derives
+/// when any member is named and applies every named member; the sync test
+/// sends each member's `probe` and checks it changes the `h3_bind` fields
+/// `touched` names — the QUIC exchange's own input set. A key added to the
+/// request set without a landing point, or a landing point with no key, fails
+/// that test instead of vanishing on the wire.
+#[cfg_attr(not(test), allow(dead_code))]
+struct DerivedKey {
+    /// The `RequestOptions` key, as the ABI and `rci_option_keys` spell it.
+    request: &'static str,
+    /// Whether this request wrote the key.
+    named: fn(&RequestOptions) -> bool,
+    /// Copy the named key's value onto the handle's snapshot. `Err` is the
+    /// same validation the request path's own override reports (a `perk`
+    /// string, for example).
+    overlay: fn(&mut Options, &RequestOptions) -> Result<(), String>,
+    /// `true` when only the HTTP/3 exchange reads it, so it derives only for a
+    /// request that asks for HTTP/3; `false` when both paths read it (the
+    /// connector binds it at build time), so any request naming it derives.
+    http3_only: bool,
+    /// The preset the probe runs against: one whose value differs from the
+    /// probe's, so the field's change is observable.
+    profile: &'static str,
+    /// The request options the sync test sends for this key.
+    probe: &'static str,
+    /// The [`crate::quic::endpoint::H3Bind`] fields the probe must change,
+    /// as [`h3_bind_fields`] names them.
+    touched: &'static [&'static str],
+}
+
+impl DerivedKey {
+    /// Whether this request needs a derived client for this key.
+    fn carries(&self, options: &RequestOptions) -> bool {
+        (self.named)(options) && (!self.http3_only || options.wants_http3())
+    }
+}
+
+/// Copy `value` onto `base` when the request named it, keeping the handle's
+/// value otherwise.
+fn overlay_or<T: Clone>(base: &mut Option<T>, value: &Option<T>) {
+    if let Some(value) = value {
+        *base = Some(value.clone());
+    }
+}
+
+/// Keys whose presence needs a derived client but whose overlay is bespoke
+/// (a pair, a certificate, a DNS list), so they are checked by name rather
+/// than through the `DerivedKey` table. Read by the sync test.
+#[cfg_attr(not(test), allow(dead_code))]
+const IMPLICIT_DERIVED_KEYS: &[&str] = &[
+    "dns",
+    "doh_url",
+    "cert_pem_base64",
+    "key_pem_base64",
+    "pkcs12_base64",
+    "impersonate",
+    "verify",
+    "ca_pem",
+    "discard_cookies",
+    "local_address",
+    "local_addresses",
+];
+
+/// Every key whose presence needs a derived client, how it lands on it, and
+/// what its probe must change on the QUIC exchange. Ordered as the ABI's
+/// documentation lists them.
+const DERIVED_KEYS: &[DerivedKey] = &[
+    // Read by both paths: the connector binds them at build time, and a wreq
+    // request builder has no per-request equivalent.
+    DerivedKey {
+        request: "read_timeout_ms",
+        named: |options| options.read_timeout_ms.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.read_timeout_ms, &options.read_timeout_ms);
+            Ok(())
+        },
+        http3_only: false,
+        profile: "chrome150",
+        probe: r#"{"read_timeout_ms":1500}"#,
+        touched: &["read_timeout"],
+    },
+    DerivedKey {
+        request: "interface",
+        named: |options| options.interface.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.interface, &options.interface);
+            Ok(())
+        },
+        http3_only: false,
+        profile: "chrome150",
+        probe: r#"{"interface":"lo"}"#,
+        touched: &["interface"],
+    },
+    // Only the QUIC exchange reads the rest. Each overlay is the same grammar
+    // the request path's own override applies (`request_overrides`), written
+    // into a client build instead.
+    DerivedKey {
+        request: "ja3",
+        named: |options| options.ja3.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.ja3, &options.ja3);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"ja3":"771,4865-49199,0-23-65281-10-11,29-23,0"}"#,
+        touched: &["tls.ciphers", "tls.curves"],
+    },
+    DerivedKey {
+        request: "ech_config",
+        named: |options| options.ech_config.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.ech_config, &options.ech_config);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"ech_config":"aGVsbG8="}"#,
+        touched: &["tls.ech_config_list"],
+    },
+    DerivedKey {
+        request: "grease",
+        named: |options| options.grease.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.grease, &options.grease);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"grease":false}"#,
+        touched: &["tls.grease"],
+    },
+    DerivedKey {
+        request: "sigalgs",
+        named: |options| options.sigalgs.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.sigalgs, &options.sigalgs);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"sigalgs":"ecdsa_secp256r1_sha256"}"#,
+        touched: &["tls.sigalgs"],
+    },
+    DerivedKey {
+        request: "ciphers",
+        named: |options| options.ciphers.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.ciphers, &options.ciphers);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"ciphers":"TLS_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"}"#,
+        touched: &["tls.ciphers"],
+    },
+    DerivedKey {
+        request: "curves",
+        named: |options| options.curves.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.curves, &options.curves);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"curves":"X25519"}"#,
+        touched: &["tls.curves"],
+    },
+    DerivedKey {
+        request: "extension_order",
+        named: |options| options.extension_order.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.extension_order, &options.extension_order);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"extension_order":"0-5-10"}"#,
+        touched: &["tls.extension_permutation"],
+    },
+    DerivedKey {
+        request: "permute_extensions",
+        named: |options| options.permute_extensions.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.permute_extensions, &options.permute_extensions);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"permute_extensions":false}"#,
+        touched: &["tls.permute_extensions"],
+    },
+    DerivedKey {
+        request: "alps",
+        named: |options| options.alps.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.alps, &options.alps);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"alps":false}"#,
+        touched: &["tls.alps"],
+    },
+    DerivedKey {
+        request: "new_alps_codepoint",
+        named: |options| options.new_alps_codepoint.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.new_alps_codepoint, &options.new_alps_codepoint);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"new_alps_codepoint":false}"#,
+        touched: &["tls.new_alps"],
+    },
+    DerivedKey {
+        request: "cert_compression",
+        named: |options| options.cert_compression.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.cert_compression, &options.cert_compression);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"cert_compression":"zlib"}"#,
+        touched: &["tls.cert_compression"],
+    },
+    DerivedKey {
+        request: "session_ticket",
+        named: |options| options.session_ticket.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.session_ticket, &options.session_ticket);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"session_ticket":false}"#,
+        touched: &["tls.session_ticket"],
+    },
+    DerivedKey {
+        request: "trust_anchors",
+        named: |options| options.trust_anchors.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.trust_anchors, &options.trust_anchors);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"trust_anchors":"1.3.6.1.4.1.11129.2.4.4"}"#,
+        touched: &["tls.trust_anchors"],
+    },
+    DerivedKey {
+        request: "delegated_credentials",
+        named: |options| options.delegated_credentials.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.delegated_credentials, &options.delegated_credentials);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"delegated_credentials":"ecdsa_secp256r1_sha256"}"#,
+        touched: &["tls.delegated_credentials"],
+    },
+    DerivedKey {
+        request: "key_shares_limit",
+        named: |options| options.key_shares_limit.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.key_shares_limit, &options.key_shares_limit);
+            Ok(())
+        },
+        http3_only: true,
+        // A preset whose key shares list is not empty, so the limit shows.
+        profile: "chrome151",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"key_shares_limit":1}"#,
+        touched: &["tls.key_shares"],
+    },
+    DerivedKey {
+        request: "key_usage_no_check",
+        named: |options| options.key_usage_no_check.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.key_usage_no_check, &options.key_usage_no_check);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"key_usage_no_check":true}"#,
+        touched: &["tls.enforce_rsa_key_usage"],
+    },
+    DerivedKey {
+        request: "signed_cert_timestamps",
+        named: |options| options.signed_cert_timestamps.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.signed_cert_timestamps, &options.signed_cert_timestamps);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"signed_cert_timestamps":false}"#,
+        touched: &["tls.signed_cert_timestamps"],
+    },
+    DerivedKey {
+        request: "status_request",
+        named: |options| options.status_request.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.status_request, &options.status_request);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"status_request":false}"#,
+        touched: &["tls.status_request"],
+    },
+    DerivedKey {
+        request: "record_size_limit",
+        named: |options| options.record_size_limit.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.record_size_limit, &options.record_size_limit);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"record_size_limit":16384}"#,
+        touched: &["tls.record_size_limit"],
+    },
+    DerivedKey {
+        request: "http3_settings",
+        named: |options| options.http3_settings.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.http3_settings, &options.http3_settings);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"http3_settings":"1:7777"}"#,
+        touched: &["settings"],
+    },
+    DerivedKey {
+        request: "http3_pseudo_order",
+        named: |options| options.http3_pseudo_order.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.http3_pseudo_order, &options.http3_pseudo_order);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"http3_pseudo_order":"psam"}"#,
+        touched: &["pseudo_order"],
+    },
+    DerivedKey {
+        request: "split_cookies",
+        named: |options| options.split_cookies.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.split_cookies, &options.split_cookies);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"split_cookies":false}"#,
+        touched: &["split_cookies"],
+    },
+    DerivedKey {
+        request: "http3_curves",
+        named: |options| options.http3_curves.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.http3_curves, &options.http3_curves);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"http3_curves":"X25519"}"#,
+        touched: &["tls.curves"],
+    },
+    DerivedKey {
+        request: "http3_sigalgs",
+        named: |options| options.http3_sigalgs.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.http3_sigalgs, &options.http3_sigalgs);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"http3_sigalgs":"ecdsa_secp256r1_sha256"}"#,
+        touched: &["tls.sigalgs"],
+    },
+    DerivedKey {
+        request: "http3_extension_order",
+        named: |options| options.http3_extension_order.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.http3_extension_order, &options.http3_extension_order);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"http3_extension_order":"0-5-10"}"#,
+        touched: &["tls.extension_permutation"],
+    },
+    DerivedKey {
+        request: "http3_header",
+        named: |options| options.http3_header.is_some(),
+        overlay: |base, options| {
+            if let Some(pairs) = options.http3_header.as_deref() {
+                // Merged, not replaced: the handle's own pairs survive, and an
+                // empty request value removes one.
+                base.http3_header = Some(rust_curl_impersonate::merge_headers(
+                    base.http3_header.as_deref().unwrap_or_default(),
+                    pairs,
+                ));
+            }
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"http3_header":[["X-Probe","one"]]}"#,
+        touched: &["http3_header_override"],
+    },
+    DerivedKey {
+        request: "http3_header_order",
+        named: |options| options.http3_header_order.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.http3_header_order, &options.http3_header_order);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"http3_header_order":"priority,accept-language"}"#,
+        touched: &["header_order"],
+    },
+    DerivedKey {
+        request: "quic_cid",
+        named: |options| options.quic_cid.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.quic_cid, &options.quic_cid);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"quic_cid":"firefox"}"#,
+        touched: &["cid_profile"],
+    },
+    DerivedKey {
+        request: "initial_packet_number",
+        named: |options| options.initial_packet_number.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.initial_packet_number, &options.initial_packet_number);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"initial_packet_number":7}"#,
+        touched: &["initial_packet_number"],
+    },
+    DerivedKey {
+        request: "quic_transport_parameters",
+        named: |options| options.quic_transport_parameters.is_some(),
+        overlay: |base, options| {
+            overlay_or(&mut base.quic_transport_parameters, &options.quic_transport_parameters);
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"quic_transport_parameters":"1:30000;3:1472"}"#,
+        touched: &["transport_parameters"],
+    },
+    DerivedKey {
+        request: "perk",
+        named: |options| options.perk.is_some(),
+        overlay: |base, options| {
+            let (settings, order, parameters) = expand_perk(options.perk.as_deref().unwrap_or_default())?;
+            base.http3_settings = settings.or(base.http3_settings.take());
+            base.http3_pseudo_order = order.or(base.http3_pseudo_order.take());
+            base.quic_transport_parameters = parameters.or(base.quic_transport_parameters.take());
+            Ok(())
+        },
+        http3_only: true,
+        profile: "chrome150",
+        probe: r#"{"http3":{"addr":"127.0.0.1:1"},"perk":"1:7777|psam|1:30000"}"#,
+        touched: &["settings", "pseudo_order", "transport_parameters"],
+    },
+];
+
+impl RequestOptions {
+    /// Whether this request asks for HTTP/3: an explicit `http3` object or a
+    /// `http_version` of 3 (every spelling curl and curl_cffi accept).
+    fn wants_http3(&self) -> bool {
+        self.http3.is_some()
+            || matches!(
+                self.http_version.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+                Some("3" | "http/3" | "h3" | "v3" | "3only" | "v3only")
+            )
+    }
+
+    /// Whether a derived client is needed for the keys in [`DERIVED_KEYS`].
+    fn wants_derived_client(&self) -> bool {
+        DERIVED_KEYS.iter().any(|key| key.carries(self))
+    }
+
+    /// Lay every request-level key the request named over the handle's
+    /// snapshot, in table order.
+    fn apply_derived_keys(&self, base: &mut Options) -> Result<(), String> {
+        for key in DERIVED_KEYS.iter().filter(|key| key.carries(self)) {
+            (key.overlay)(base, self)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -8526,6 +8936,176 @@ mod internal_tests {
         // rather than dropped: the request still builds without an error.
         assert_eq!(derived.prepared().cid_profile_override(), Some("webkit"));
         assert_eq!(derived.prepared().initial_packet_number(), Some(7));
+    }
+
+    /// The [`super::H3Bind`] this client would send with, flattened so each of
+    /// [`DerivedKey::touched`]'s field names can be read back as a value.
+    fn h3_bind_fields(client: &rust_curl_impersonate::Client) -> std::collections::BTreeMap<&'static str, String> {
+        use rust_curl_impersonate::quic::endpoint::H3Bind;
+        let Some(H3Bind {
+            tls,
+            transport_parameters,
+            cid_profile,
+            settings,
+            pseudo_order,
+            http3_header_override,
+            header_order,
+            split_cookies,
+            read_timeout,
+            interface,
+            ..
+        }) = client.h3_bind(false, None)
+        else {
+            return std::collections::BTreeMap::new();
+        };
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("tls.ciphers", tls.ciphers.clone());
+        fields.insert("tls.curves", tls.curves.clone());
+        fields.insert("tls.sigalgs", tls.sigalgs.clone());
+        fields.insert("tls.grease", format!("{:?}", tls.grease));
+        fields.insert("tls.permute_extensions", format!("{:?}", tls.permute_extensions));
+        fields.insert("tls.signed_cert_timestamps", format!("{:?}", tls.signed_cert_timestamps));
+        fields.insert("tls.session_ticket", format!("{:?}", tls.session_ticket));
+        fields.insert("tls.status_request", format!("{:?}", tls.status_request));
+        fields.insert("tls.extension_permutation", format!("{:?}", tls.extension_permutation));
+        fields.insert("tls.delegated_credentials", format!("{:?}", tls.delegated_credentials));
+        fields.insert("tls.record_size_limit", format!("{:?}", tls.record_size_limit));
+        fields.insert("tls.cert_compression", format!("{:?}", tls.cert_compression));
+        fields.insert("tls.key_shares", format!("{:?}", tls.key_shares));
+        fields.insert("tls.ech_config_list", format!("{:?}", tls.ech_config_list));
+        fields.insert("tls.alps", format!("{:?}", tls.alps));
+        fields.insert("tls.new_alps", format!("{:?}", tls.new_alps));
+        fields.insert("tls.trust_anchors", format!("{:?}", tls.trust_anchors));
+        fields.insert("tls.enforce_rsa_key_usage", format!("{:?}", tls.enforce_rsa_key_usage));
+        fields.insert("transport_parameters", format!("{transport_parameters:?}"));
+        fields.insert("cid_profile", format!("{cid_profile:?}"));
+        fields.insert("settings", format!("{settings:?}"));
+        fields.insert("pseudo_order", format!("{pseudo_order:?}"));
+        fields.insert("http3_header_override", format!("{http3_header_override:?}"));
+        fields.insert("header_order", format!("{header_order:?}"));
+        fields.insert("split_cookies", format!("{split_cookies:?}"));
+        fields.insert("read_timeout", format!("{read_timeout:?}"));
+        fields.insert("interface", format!("{interface:?}"));
+        // The packet number rides `bind_with` beside `H3Bind`, not in it.
+        fields.insert("initial_packet_number", format!("{:?}", client.prepared().initial_packet_number()));
+        fields
+    }
+
+    #[test]
+    fn every_derived_key_lands_on_the_quic_exchange_and_is_a_known_option() {
+        // The one table (`DERIVED_KEYS`) decides when a request derives a
+        // client and what each key writes onto it. This test is the second
+        // half of that contract: for every member, the probe the table names
+        // has to change exactly the `H3Bind` fields the table names, and the
+        // request key has to be one `RequestOptions` really accepts. A key
+        // added to the request set without a landing point (or a landing
+        // point with no key) fails here instead of being silently dropped.
+        let accepted = option_key_names::<RequestOptions>(REQUEST_ALIAS_KEYS);
+        let mut checked = std::collections::BTreeSet::new();
+        for key in DERIVED_KEYS {
+            assert!(
+                accepted.iter().any(|name| name == key.request),
+                "{} is in DERIVED_KEYS but RequestOptions does not accept it",
+                key.request
+            );
+            checked.insert(key.request);
+            let plain = build_handle(key.profile, Options::default()).unwrap();
+            let base = h3_bind_fields(&plain.client);
+            let options: RequestOptions = serde_json::from_str(key.probe).unwrap();
+            let derived = derived_client(&plain, &options)
+                .unwrap_or_else(|error| panic!("{} derived a client that fails to build: {error}", key.request))
+                .unwrap_or_else(|| panic!("{} derives a client", key.request));
+            let after = h3_bind_fields(&derived);
+            for field in key.touched {
+                assert!(
+                    after.contains_key(field),
+                    "{} names h3-bind field {field}, which h3_bind_fields does not flatten",
+                    key.request
+                );
+                assert_ne!(
+                    base.get(field),
+                    after.get(field),
+                    "{} probe changed nothing at {field}; before {:?} after {:?}",
+                    key.request,
+                    base.get(field),
+                    after.get(field)
+                );
+            }
+        }
+        // Every HTTP/3-only request key in the ABI has to be in the table:
+        // `http3_only` keys are the ones the QUIC exchange reads, so a new one
+        // without a table entry would be accepted and then dropped.
+        let handled: std::collections::BTreeSet<&str> = checked.into_iter().collect();
+        let table_names: std::collections::BTreeSet<&str> = DERIVED_KEYS.iter().map(|key| key.request).collect();
+        let request_names = option_key_names::<RequestOptions>(REQUEST_ALIAS_KEYS);
+        for name in [
+            "http3_settings",
+            "http3_curves",
+            "http3_sigalgs",
+            "http3_extension_order",
+            "http3_pseudo_order",
+            "http3_header",
+            "http3_header_order",
+            "quic_cid",
+            "initial_packet_number",
+            "quic_transport_parameters",
+            "perk",
+            "split_cookies",
+            "ja3",
+        ] {
+            assert!(
+                handled.contains(name),
+                "{name} is an HTTP/3-only request key with no DERIVED_KEYS entry"
+            );
+            assert!(request_names.iter().any(|accepted| accepted == name), "{name} is not accepted");
+        }
+        // No duplicates: one key, one landing point.
+        assert_eq!(table_names.len(), DERIVED_KEYS.len(), "DERIVED_KEYS repeats a key");
+    }
+
+    #[test]
+    fn an_http_version_of_three_alone_derives_for_the_http3_only_keys() {
+        // The HTTP/3 switch is `http3` *or* `http_version: v3` — every probe
+        // in `DERIVED_KEYS` writes the explicit object, so without this test
+        // the version spelling could collapse to `http3.is_some()` and the
+        // `v3only` path would keep the handle's client and drop the request's
+        // QUIC-only keys.
+        let plain = build_handle("chrome150", Options::default()).unwrap();
+        let options: RequestOptions =
+            serde_json::from_str(r#"{"http_version":"v3only","http3_header":[["X-Probe","one"]],"key_usage_no_check":true}"#).unwrap();
+        assert!(options.wants_http3(), "v3only asks for HTTP/3");
+        assert!(options.wants_derived_client(), "the QUIC-only keys derive a client");
+        let derived = derived_client(&plain, &options).unwrap().expect("a derived client");
+        let bind = h3_bind_fields(&derived);
+        assert_eq!(
+            bind["http3_header_override"],
+            format!("{:?}", Some(vec![("X-Probe".to_string(), "one".to_string())])),
+            "{bind:?}"
+        );
+        assert_eq!(bind["tls.enforce_rsa_key_usage"], "Some(false)", "{bind:?}");
+        // Without a QUIC-only key, the version alone needs no derived client:
+        // the request reaches the handle's client and no key is dropped.
+        let options: RequestOptions = serde_json::from_str(r#"{"http_version":"v3only"}"#).unwrap();
+        assert!(!options.wants_derived_client());
+        assert!(derived_client(&plain, &options).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_implicit_derived_keys_are_real_request_options() {
+        // The keys with a bespoke overlay outside the table (a pair, a
+        // certificate, a DNS list) still have to be options the ABI accepts;
+        // a rename in `RequestOptions` would otherwise leave the derive
+        // switch naming a ghost.
+        let accepted = option_key_names::<RequestOptions>(REQUEST_ALIAS_KEYS);
+        let table_names: std::collections::BTreeSet<&str> = DERIVED_KEYS.iter().map(|key| key.request).collect();
+        assert!(!IMPLICIT_DERIVED_KEYS.is_empty());
+        for name in IMPLICIT_DERIVED_KEYS {
+            assert!(
+                accepted.iter().any(|accepted| accepted == name),
+                "{name} is not a RequestOptions key"
+            );
+            assert!(!table_names.contains(name), "{name} is both implicit and in DERIVED_KEYS");
+        }
     }
 }
 

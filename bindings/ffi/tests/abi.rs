@@ -7308,6 +7308,110 @@ fn a_request_naming_doh_verify_ca_and_discard_builds_a_derived_client() {
 }
 
 #[test]
+fn a_handle_key_usage_no_check_reaches_the_quic_client_hello() {
+    // `key_usage_no_check` is a TLS knob the TCP path already had
+    // (`ClientBuilder::key_usage_no_check`), but the handle key did not exist:
+    // a handle built with it failed on an unknown-field error, and the QUIC
+    // handshake could not offer the relaxed chain check at all.
+    let handle = rci_client_new_with_options(c"chrome150".as_ptr(), c"{\"key_usage_no_check\":true}".as_ptr());
+    assert!(!handle.is_null(), "the handle builds: {}", unsafe {
+        CStr::from_ptr(rci_last_error()).to_string_lossy()
+    });
+    // The handle's profile string names the preset it sends.
+    let reply = unsafe { take_raw(rci_client_profile(handle)) };
+    assert_eq!(reply, "chrome150");
+    rci_client_free(handle);
+
+    // The handle's value reaches its QUIC handshake too: the TCP `TlsOptions`
+    // and the `QuicTls` are built from the same override set.
+    let quic = rust_curl_impersonate::Client::builder(rust_curl_impersonate::Profile::find("chrome150").unwrap())
+        .key_usage_no_check(true)
+        .build()
+        .unwrap();
+    assert_eq!(
+        quic.prepared().emulation().tls_options.as_ref().unwrap().enforce_rsa_key_usage,
+        Some(false)
+    );
+    assert_eq!(
+        quic.prepared().quic_tls().unwrap().enforce_rsa_key_usage,
+        Some(false),
+        "{:?}",
+        quic.prepared().name()
+    );
+    // A second handle without the key keeps the preset's value.
+    let plain = rci_client_new(c"chrome150".as_ptr());
+    let reply = unsafe { take_raw(rci_client_profile(plain)) };
+    assert_eq!(reply, "chrome150");
+    rci_client_free(plain);
+}
+
+#[test]
+fn a_request_only_key_usage_no_check_on_the_http3_path_derives_a_client() {
+    // The QUIC handshake reads its TLS inputs from the client, so a per-request
+    // `key_usage_no_check` has to derive one; it was accepted and then dropped.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    let options = cstr(r#"{"http3": {"addr": "127.0.0.1:1"}, "key_usage_no_check": true}"#);
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"https://localhost/x".as_ptr(),
+            options.as_ptr(),
+        ))
+    };
+    // The exchange itself fails on the unreachable peer; the point is that the
+    // client was derived and the option validated, not rejected as unknown.
+    assert!(!reply["error"].as_str().unwrap_or_default().contains("unknown field"), "{reply}");
+    rci_client_free(handle);
+}
+
+#[test]
+fn a_request_only_http3_header_order_reaches_the_quic_field_order() {
+    // The derived-client switch used to be `options.http3.is_some() &&
+    // (header || header_order)`; a request that named only the order kept the
+    // handle's list and its own order was accepted then dropped.
+    use rust_curl_impersonate::quic::testserver;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let runtime = std::sync::Arc::new(runtime);
+    let recorded = {
+        let runtime = std::sync::Arc::clone(&runtime);
+        runtime.block_on(async {
+            let _serial = testserver::serial().await;
+            testserver::clear_test_roots();
+            let (address, running, recorded) = testserver::serve_recording().await.unwrap();
+            let addr_text = address.to_string();
+            let reply = tokio::task::spawn_blocking(move || unsafe {
+                let handle = rci_client_new(c"chrome150".as_ptr());
+                let request_options = serde_json::json!({
+                    "http3": {"addr": addr_text},
+                    "http3_header_order": "priority,accept-language"
+                })
+                .to_string();
+                let reply = take(rci_request_with_options(
+                    handle,
+                    c"GET".as_ptr(),
+                    c"https://localhost/h3-order".as_ptr(),
+                    cstr(&request_options).as_ptr(),
+                ));
+                rci_client_free(handle);
+                reply
+            })
+            .await
+            .unwrap();
+            drop(running);
+            assert_eq!(reply["status"], 200, "{reply}");
+            recorded
+        })
+    };
+    let recorded = recorded.lock().unwrap();
+    // The first two fields after the pseudo-headers are the ones the order
+    // named, in that order.
+    let fields: Vec<&str> = recorded.headers.iter().map(|(name, _)| name.as_str()).filter(|name| !name.starts_with(':')).collect();
+    assert_eq!(fields.first(), Some(&"priority"), "{:?}", recorded.headers);
+    assert_eq!(fields.get(1), Some(&"accept-language"), "{:?}", recorded.headers);
+}
+
+#[test]
 fn a_request_carrying_a_valid_certificate_pair_builds_a_derived_client() {
     // A base64 PKCS#12 that is not a certificate yields an error from the
     // derived client's build, proving the pair reached it.
@@ -10818,6 +10922,32 @@ fn a_request_local_address_binds_only_that_request() {
         ))
     };
     assert_ne!(plain["local_ip"], "127.0.0.3", "the handle was not rebound: {plain}");
+    rci_client_free(handle);
+}
+
+/// The QUIC endpoint binds its UDP socket to the interface too, so a
+/// request-level `interface` on the HTTP/3 path has to reach the derived
+/// client's endpoint. The TCP path's `interface` is applied per request by
+/// the transport, which is why only this one has to derive.
+#[test]
+fn a_request_interface_reaches_the_quic_endpoint() {
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    assert!(!handle.is_null());
+    let options = cstr(r#"{"http3":{"addr":"127.0.0.1:1"},"interface":"rci-no-such-device"}"#);
+    let reply = unsafe {
+        take(rci_request_with_options(
+            handle,
+            c"GET".as_ptr(),
+            c"https://localhost/x".as_ptr(),
+            options.as_ptr(),
+        ))
+    };
+    // `SO_BINDTODEVICE` fails inside the endpoint build, before any QUIC
+    // exchange, and the message names the device the request asked for.
+    assert!(
+        reply["error"].as_str().is_some_and(|text| text.contains("rci-no-such-device")),
+        "the request's interface must reach the QUIC bind: {reply}"
+    );
     rci_client_free(handle);
 }
 

@@ -26,27 +26,38 @@ impl Client {
     /// carries them.
     pub fn http3_endpoint_with(&self, insecure: bool, ca_der: Option<Vec<Vec<u8>>>) -> Result<H3Endpoint, String> {
         let profile = self.prepared.http3().copied().ok_or_else(|| "HTTP/3 is unavailable".to_string())?;
-        let tls = self.prepared.quic_tls().cloned().ok_or_else(|| "HTTP/3 is unavailable".to_string())?;
         H3Endpoint::bind_with(
             &profile,
             self.prepared.initial_packet_number(),
-            H3Bind {
-                tls,
-                transport_parameters: self.prepared.transport_parameters().map(str::to_string),
-                cid_profile: self.prepared.cid_profile_override().map(str::to_string),
-                settings: self.prepared.http3_settings().map(|settings| settings.to_vec()),
-                pseudo_order: self.prepared.http3_pseudo_order().map(str::to_string),
-                http3_header_override: self.prepared.http3_headers().map(|pairs| pairs.to_vec()),
-                regular_headers: self.prepared.regular_headers().to_vec(),
-                header_order: self.prepared.http3_header_order().map(str::to_string),
-                split_cookies: self.prepared.splits_cookies(),
-                insecure,
-                ca_der,
-                interface: self.interface_name.clone(),
-                local_address: self.local_address,
-                read_timeout: self.read_timeout,
-            },
+            self.h3_bind(insecure, ca_der).ok_or_else(|| "HTTP/3 is unavailable".to_string())?,
         )
+    }
+
+    /// The settings an HTTP/3 endpoint takes from this client, exactly as
+    /// [`Self::http3_endpoint_with`] passes them.
+    ///
+    /// Exposed so a caller can see *which* client inputs reach the QUIC
+    /// exchange without binding a UDP socket: a request-level option that a
+    /// derived client carries is visible here, and the same set is what
+    /// `rci_*`'s derived-client switch has to cover. `None` when the preset
+    /// has no HTTP/3 profile (there is no exchange to configure).
+    pub fn h3_bind(&self, insecure: bool, ca_der: Option<Vec<Vec<u8>>>) -> Option<H3Bind> {
+        Some(H3Bind {
+            tls: self.prepared.quic_tls().cloned()?,
+            transport_parameters: self.prepared.transport_parameters().map(str::to_string),
+            cid_profile: self.prepared.cid_profile_override().map(str::to_string),
+            settings: self.prepared.http3_settings().map(|settings| settings.to_vec()),
+            pseudo_order: self.prepared.http3_pseudo_order().map(str::to_string),
+            http3_header_override: self.prepared.http3_headers().map(|pairs| pairs.to_vec()),
+            regular_headers: self.prepared.regular_headers().to_vec(),
+            header_order: self.prepared.http3_header_order().map(str::to_string),
+            split_cookies: self.prepared.splits_cookies(),
+            insecure,
+            ca_der,
+            interface: self.interface_name.clone(),
+            local_address: self.local_address,
+            read_timeout: self.read_timeout,
+        })
     }
 
     /// Send one HTTP/3 GET with this preset's QUIC profile.
