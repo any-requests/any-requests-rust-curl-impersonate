@@ -1,4 +1,4 @@
-"""ctypes binding for the rust-curl-impersonate C ABI (ABI version 11).
+"""ctypes binding for the rust-curl-impersonate C ABI (ABI version 13).
 
 Copy this file into your project next to the library archive, or install it
 from the archive's ``python/`` directory. It has no third-party dependencies.
@@ -35,7 +35,7 @@ from urllib.parse import urljoin
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence, Optional
 
-ABI_VERSION = 11
+ABI_VERSION = 13
 
 # File name of the shared library per platform.
 LIB_NAMES = {
@@ -323,6 +323,24 @@ _BUILTIN_SIGNATURES = {
         ctypes.c_void_p,
         [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p],
         True,
+    ),
+    # ABI 12
+    "rci_provider_list": (ctypes.c_void_p, [], True),
+    "rci_provider_remove": (ctypes.c_void_p, [ctypes.c_char_p], True),
+    "rci_provider_refresh": (ctypes.c_void_p, [], True),
+    "rci_provider_of": (ctypes.c_void_p, [ctypes.c_char_p], True),
+    "rci_libraries": (ctypes.c_void_p, [], True),
+    "rci_library_records": (ctypes.c_void_p, [ctypes.c_char_p], True),
+    "rci_library_version": (
+        ctypes.c_void_p,
+        [ctypes.c_char_p, ctypes.c_char_p],
+        True,
+    ),
+    "rci_client_direct_queries": (ctypes.c_void_p, [ctypes.c_void_p], True),
+    "rci_client_new_from_pool": (
+        ctypes.c_void_p,
+        [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p],
+        False,
     ),
 }
 
@@ -1033,7 +1051,9 @@ class Client:
             raise failure[0]
         if "error" in reply:
             _raise_error(reply)
-        return StreamResponse(head, chunks, self._lib, reply.get("cookies"))
+        return StreamResponse(
+            head, chunks, self._lib, parsed_cookies=reply.get("cookies"), statistics=reply,
+        )
 
     def http3_stream(self, addr: str, method: str, host: str, path: str,
                      headers: Optional[Iterable[Sequence[str]]] = None,
@@ -1069,7 +1089,9 @@ class Client:
             _raise_error(reply)
         head.update(reply)
         head.setdefault("chunks", chunks)
-        return StreamResponse(head, chunks, self._lib, reply.get("cookies"))
+        return StreamResponse(
+            head, chunks, self._lib, parsed_cookies=reply.get("cookies"), statistics=reply,
+        )
 
     def start(self, method: str, url: str, **options: Any) -> "Job":
         """Start a request on the library's own thread (rci_request_start).
@@ -1251,6 +1273,15 @@ class Client:
             self.close()
         except Exception:
             pass
+
+
+# The six counters a streamed reply reports (ABI 13). `Response.elapsed_ms`,
+# `download_size` and `response_size` read them through `StreamResponse.raw`,
+# so a `stream=True` caller sees the same numbers a buffered one does.
+_STREAM_STATISTICS = (
+    "elapsed_ms", "download_size", "upload_size", "header_size",
+    "response_size", "redirect_count",
+)
 
 
 def _is_utf8(body: bytes) -> bool:
@@ -1572,7 +1603,8 @@ class StreamResponse:
     """
 
     def __init__(self, head: Mapping[str, Any], chunks: list[bytes], library: "Library",
-                 parsed_cookies: Optional[list[dict[str, Any]]] = None) -> None:
+                 parsed_cookies: Optional[list[dict[str, Any]]] = None,
+                 statistics: Optional[Mapping[str, Any]] = None) -> None:
         body = b"".join(chunks)
         self.raw = {
             "status": head.get("status", 0),
@@ -1587,6 +1619,13 @@ class StreamResponse:
             # streaming entry reported them; the binding does not re-split.
             "cookies": parsed_cookies,
         }
+        # ABI 13: the streamed entries report the same size and timing
+        # counters the buffered ones do, so `Response.elapsed_ms` and
+        # `response_size` read here exactly as they do after a whole-body
+        # call.
+        for key in _STREAM_STATISTICS:
+            if statistics is not None and key in statistics:
+                self.raw[key] = statistics[key]
         self._lib = library
 
     @property
@@ -1638,6 +1677,26 @@ class StreamResponse:
     # The same curl_cffi names `Response` carries.
     status_code = property(lambda self: int(self.raw["status"]))
     http_version = property(lambda self: {"HTTP/1.0": 10, "HTTP/1.1": 11, "HTTP/2.0": 20, "HTTP/3.0": 30}.get(str(self.raw["version"]), 0))
+
+    # ABI 13 statistics, read exactly as `Response` reports them: `elapsed_ms`
+    # is the same integer curl_cffi turns into `elapsed`, and `response_size`
+    # is curl_cffi's `header_size + download_size`.
+    elapsed_ms = property(lambda self: int(self.raw.get("elapsed_ms", 0)))
+    download_size = property(lambda self: int(self.raw.get("download_size", 0)))
+    upload_size = property(lambda self: int(self.raw.get("upload_size", 0)))
+    header_size = property(lambda self: int(self.raw.get("header_size", 0)))
+    response_size = property(
+        lambda self: int(self.raw.get("response_size", 0))
+        or int(self.raw.get("header_size", 0)) + int(self.raw.get("download_size", 0))
+    )
+    redirect_count = property(lambda self: int(self.raw.get("redirect_count", 0)))
+
+    @property
+    def elapsed(self) -> Any:
+        """curl_cffi's `Response.elapsed` as a `timedelta`."""
+        import datetime
+
+        return datetime.timedelta(milliseconds=self.elapsed_ms)
 
     @property
     def headers(self) -> "ResponseHeaders":
@@ -2240,9 +2299,12 @@ class Response:
 
     _FIELDS = (
         "status", "version", "url", "body", "body_is_text",
-        # Present on the rci_request_with_options response.
+        # Present on every buffered entry since ABI 13 (was
+        # `rci_request_with_options` only), so `response.elapsed_ms`, the
+        # sizes and the peer/local address read on any of them.
         "ok", "reason", "elapsed_ms", "download_size", "upload_size",
-        "header_size", "redirect_count", "primary_ip", "primary_port",
+        "header_size", "response_size", "redirect_count", "primary_ip",
+        "primary_port", "local_ip", "local_port", "trailers",
     )
 
     def __getattr__(self, item: str) -> Any:
@@ -2469,8 +2531,9 @@ class Response:
 
     @property
     def elapsed(self) -> Any:
-        """curl_cffi's `Response.elapsed`: a `timedelta`, 0 when the call did
-        not report one (only `rci_request_with_options` reports `elapsed_ms`)."""
+        """curl_cffi's `Response.elapsed`: a `timedelta`. Every buffered entry
+        reports `elapsed_ms` since ABI 13, so this is never a stand-in zero
+        for a completed response."""
         import datetime
 
         return datetime.timedelta(milliseconds=int(self.raw.get("elapsed_ms", 0)))

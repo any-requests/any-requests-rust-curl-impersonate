@@ -11,6 +11,9 @@ Those files are copies, and copies drift. Run this from the repository root:
     python3 scripts/sync_agent_mirror.py --from ../any-requests-rust-curl-impersonate-skills --check
 
 `--from` is the skills repository (the one with `.claude-plugin/marketplace.json`).
+It defaults to the sibling checkout (`../any-requests-rust-curl-impersonate-skills`,
+or `$SKILLS_REPO` when set), so `--check` runs without it in a layout where both
+repositories sit next to each other.
 `--check` exits 1 when a published file differs from its source, so a release
 checklist can run it instead of trusting that someone remembered.
 """
@@ -24,6 +27,12 @@ import sys
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# `--from` defaults to the sibling checkout, so `--check` works from a bare
+# clone or a CI job that has both repositories checked out side by side.
+DEFAULT_SOURCE = os.environ.get(
+    "SKILLS_REPO",
+    os.path.join(os.path.dirname(ROOT), "any-requests-rust-curl-impersonate-skills"),
+)
 PUBLISHED = os.path.join(ROOT, "website", "public", "skills", "rust-curl-impersonate-native")
 # Everything above and through `doc_pairs()` is data and pure functions, so
 # `check_agent_entry.py` execs this file's definitions instead of duplicating
@@ -233,8 +242,9 @@ def check(source_repo):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--from", dest="source", required=True,
-                        help="the any-requests-rust-curl-impersonate-skills checkout")
+    parser.add_argument("--from", dest="source", nargs="?", default=DEFAULT_SOURCE,
+                        help="the any-requests-rust-curl-impersonate-skills checkout "
+                             "(default: the sibling directory next to this repository)")
     parser.add_argument("--check", action="store_true",
                         help="verify the published mirror without writing")
     arguments = parser.parse_args()

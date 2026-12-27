@@ -1,7 +1,7 @@
-# The C ABI — authoritative contract (ABI version 11)
+# The C ABI — authoritative contract (ABI version 13)
 
 Derived from `rci.h`; every statement here was verified against a built library.
-52 functions, all `extern "C"`. The ABI is append-only: every signature and
+61 functions, all `extern "C"`. The ABI is append-only: every signature and
 JSON shape that shipped in an earlier version is unchanged, and a new version
 only appends.
 
@@ -23,95 +23,145 @@ Consequences per language:
   may be `String` because it is borrowed.
 - Anything else: keep the raw pointer, read the bytes, then free.
 
-## The 47 functions
+## The 61 functions
+
+Every function below is one `extern "C"` symbol. Grouped by the ABI that
+introduced it; a library that reports ABI `N` exports every group up to `N`.
+
+#### ABI 1 — 7 functions
 
 ```c
-uint32_t      rci_version(void);                                    /* 4 */
-char         *rci_targets(void);                                    /* 48 preset names, JSON array */
-char         *rci_profiles(void);                                   /* presets + library records, JSON array */
-char         *rci_profile_info(const char *profile);                /* JSON object or {"error":...} */
-RciClient    *rci_client_new(const char *profile);                  /* NULL on unknown profile */
-RciClient    *rci_client_new_with_options(const char *profile, const char *options_json);
-void          rci_client_free(RciClient *handle);                   /* NULL is a no-op */
-char         *rci_client_profile(RciClient *handle);                /* bare preset name, not JSON */
-char         *rci_client_terminate(RciClient *handle);              /* "{}" */
-char         *rci_client_reset_terminate(RciClient *handle);        /* "{}" */
-char         *rci_request(RciClient *h, const char *method, const char *url,
-                          const uint8_t *body, size_t body_len);    /* body NULL when len 0 */
-char         *rci_request_with(RciClient *h, const char *method, const char *url,
-                               const char *headers_json, const char *body); /* body NUL-terminated string */
-char         *rci_request_stream(RciClient *h, const char *method, const char *url,
-                                 const char *headers_json, const char *body,
-                                 RciHeadCallback head, RciChunkCallback chunk,
-                                 void *userdata);                    /* "{}" or {"aborted":true} */
-char         *rci_request_with_options(RciClient *h, const char *method,
-                                       const char *url, const char *options_json);
-char         *rci_get(const char *profile, const char *url);        /* builds, sends, frees a client */
-char         *rci_http3_get(const char *profile, const char *addr,
-                            const char *host, const char *path);
-char         *rci_http3_stream(RciClient *h, const char *addr, const char *method,
-                               const char *host, const char *path,
-                               const char *headers_json, const char *body,
-                               RciHeadCallback head, RciChunkCallback chunk,
-                               void *userdata);                    /* H3 head once, DATA per frame */
-char         *rci_websocket_open(RciClient *h, const char *url, const char *headers_json);
-char         *rci_websocket_send(RciClient *h, void *payload, size_t length, int binary);
-char         *rci_websocket_recv(RciClient *h);
-char         *rci_websocket_close(RciClient *h);
-char         *rci_websocket_send_kind(RciClient *h, void *payload, size_t length,
-                                      const char *kind_json);      /* text|binary|ping|pong */
-char         *rci_websocket_close_with(RciClient *h, uint16_t code, const char *reason);
-char         *rci_websocket_open_with_options(RciClient *h, const char *url,
-                                             const char *headers_json, const char *options_json);
-char         *rci_websocket_open_with_callbacks(RciClient *h, const char *url,
-                                                const char *headers_json,
-                                                const char *options_json,
-                                                RciEventCallback on_open,
-                                                RciMessageCallback on_message,
-                                                RciTextCallback on_error,
-                                                RciCloseCallback on_close,
-                                                void *userdata);
-char         *rci_websocket_run(RciClient *h);                     /* drive callbacks until close */
-char         *rci_tls_connect(const char *profile, const char *host, unsigned short port,
-                            const char *sni, const char *alpn_json); /* opaque stream */
-char         *rci_tls_connect_with_ca(const char *profile, const char *host,
-                            unsigned short port, const char *sni,
-                            const char *alpn_json, const char *ca_pem); /* + private CA */
-int64_t       rci_tls_read(RciTlsStream *stream, unsigned char *buffer, size_t length);
-int64_t       rci_tls_write(RciTlsStream *stream, const unsigned char *buffer, size_t length);
-void          rci_tls_shutdown(RciTlsStream *stream);
-void          rci_tls_free(RciTlsStream *stream);
-char         *rci_ftp_get(const char *profile, const char *url, const char *user,
-                          const char *password, const char *ca_pem);
-char         *rci_protocol_run(const char *profile, const char *url,
-                             const char *action_json, const char *ca_pem);
-char         *rci_client_last_headers(RciClient *handle);           /* JSON [name,value] pairs */
-char         *rci_client_activity(RciClient *handle);               /* {"cookies":[..],"redirects":[..]} */
-char         *rci_client_options(RciClient *handle);                /* {"options":{...}} */
-char         *rci_client_cookies(RciClient *handle);                /* {"cookies":[{...}]} */
-char         *rci_client_set_cookie(RciClient *handle, const char *cookie_json);   /* "{}" */
-char         *rci_client_delete_cookies(RciClient *handle, const char *selector_json); /* {"removed":n} */
-char         *rci_request_upload(RciClient *h, const char *method, const char *url,
-                                 const char *options_json, RciReadCallback read,
-                                 void *userdata);                    /* body pulled 64 KiB at a time */
-RciRequestJob *rci_request_start(RciClient *h, const char *method,
-                                 const char *url, const char *options_json);
-char         *rci_request_poll(RciRequestJob *job);                 /* NULL while running */
-void          rci_request_job_free(RciRequestJob *job);
-const char   *rci_last_error(void);                                 /* thread-local, do not free */
-char         *rci_load_fingerprints(const char *json);              /* "{}" or {"error":...} */
-void          rci_string_free(char *text);
+uint32_t     rci_version(void);                                  /* the version this library speaks */
+RciClient   *rci_client_new(const char *profile);                /* NULL on unknown profile */
+void         rci_client_free(RciClient *handle);                 /* NULL is a no-op */
+char        *rci_request(RciClient *handle, const char *method, const char *url,
+                         const uint8_t *body, size_t body_len);  /* body NULL when len 0 */
+char        *rci_get(const char *profile, const char *url);      /* builds, sends, frees a client */
+const char  *rci_last_error(void);                               /* thread-local, do not free */
+void         rci_string_free(char *text);
 ```
 
-**Only `rci_client_new*` returns `NULL`.** Every query and request function
-returns a JSON object, including on failure (`{"error": "..."}`).
+#### ABI 2 — 10 functions
 
-`rci_last_error()` records **client-construction failures only**. A failed
-request does not update it — read the `error` field of the reply instead.
+```c
+char        *rci_targets(void);                                  /* 48 preset names, JSON array */
+char        *rci_profiles(void);                                 /* presets + library records, JSON array */
+char        *rci_profile_info(const char *profile);              /* JSON object or {"error":...} */
+RciClient   *rci_client_new_with_options(const char *profile, const char *options_json);
+char        *rci_client_profile(RciClient *handle);              /* bare preset name, not JSON */
+char        *rci_request_with(RciClient *handle, const char *method, const char *url,
+                              const char *headers_json, const char *body); /* body NUL-terminated */
+char        *rci_http3_get(const char *profile, const char *addr, const char *host,
+                           const char *path);                    /* always HTTP/3 */
+char        *rci_client_last_headers(RciClient *handle);         /* JSON [name,value] pairs */
+char        *rci_client_activity(RciClient *handle);             /* {"cookies":[..],"redirects":[..]} */
+char        *rci_load_fingerprints(const char *json);            /* "{}" or {"error":...} */
+```
 
-Only `http://` and `https://` request URLs are accepted (`ws://`/`wss://` for
-the WebSocket calls); FTP, SMTP and other libcurl protocols return an
-"unsupported scheme" error.
+#### ABI 3 — 5 functions
+
+```c
+char        *rci_request_stream(RciClient *handle, const char *method, const char *url,
+                                const char *headers_json, const char *body,
+                                RciHeadCallback head, RciChunkCallback chunk,
+                                void *userdata);                       /* cookies, or aborted + stats */
+char        *rci_websocket_open(RciClient *handle, const char *url, const char *headers_json);
+char        *rci_websocket_send(RciClient *handle, void *payload, size_t length, int binary);
+char        *rci_websocket_recv(RciClient *handle);
+char        *rci_websocket_close(RciClient *handle);
+```
+
+#### ABI 4 — 5 functions
+
+```c
+char        *rci_client_terminate(RciClient *handle);            /* "{}" */
+char        *rci_client_reset_terminate(RciClient *handle);      /* "{}" */
+char        *rci_request_with_options(RciClient *handle, const char *method,
+                                      const char *url, const char *options_json);
+char        *rci_client_options(RciClient *handle);              /* {"options":{...}} */
+char        *rci_client_cookies(RciClient *handle);              /* {"cookies":[{...}]} */
+```
+
+#### ABI 5 — 12 functions
+
+```c
+char        *rci_http3_stream(RciClient *handle, const char *addr, const char *method,
+                              const char *host, const char *path,
+                              const char *headers_json, const char *body,
+                              RciHeadCallback head, RciChunkCallback chunk,
+                              void *userdata);                    /* H3 head once, DATA per frame */
+char        *rci_websocket_open_with_options(RciClient *handle, const char *url,
+                                             const char *headers_json, const char *options_json);
+char        *rci_websocket_open_with_callbacks(RciClient *handle, const char *url,
+                                               const char *headers_json,
+                                               const char *options_json,
+                                               RciEventCallback on_open,
+                                               RciMessageCallback on_message,
+                                               RciTextCallback on_error,
+                                               RciCloseCallback on_close,
+                                               void *userdata);
+char        *rci_websocket_run(RciClient *handle);               /* drive callbacks until close */
+char        *rci_websocket_send_kind(RciClient *handle, void *payload, size_t length,
+                                     const char *kind_json);     /* text|binary|ping|pong */
+char        *rci_websocket_close_with(RciClient *handle, uint16_t code, const char *reason);
+char        *rci_request_upload(RciClient *handle, const char *method, const char *url,
+                                const char *options_json, RciReadCallback read,
+                                void *userdata);                 /* body pulled 64 KiB at a time */
+RciRequestJob *rci_request_start(RciClient *handle, const char *method, const char *url,
+                                 const char *options_json);
+char        *rci_request_poll(RciRequestJob *job);               /* NULL while running */
+void         rci_request_job_free(RciRequestJob *job);           /* free while running detaches */
+char        *rci_client_set_cookie(RciClient *handle, const char *cookie_json);   /* "{}" or an error */
+char        *rci_client_delete_cookies(RciClient *handle, const char *selector_json); /* {"removed":n} */
+```
+
+#### ABI 6 — 8 functions
+
+```c
+RciTlsStream *rci_tls_connect(const char *profile, const char *host, unsigned short port,
+                              const char *sni, const char *alpn_json); /* opaque stream */
+RciTlsStream *rci_tls_connect_with_ca(const char *profile, const char *host,
+                              unsigned short port, const char *sni,
+                              const char *alpn_json, const char *ca_pem); /* + private CA */
+int64_t      rci_tls_read(RciTlsStream *stream, unsigned char *buffer, size_t length);
+int64_t      rci_tls_write(RciTlsStream *stream, const unsigned char *buffer, size_t length);
+void         rci_tls_shutdown(RciTlsStream *stream);
+void         rci_tls_free(RciTlsStream *stream);
+char        *rci_ftp_get(const char *profile, const char *url, const char *user,
+                        const char *password, const char *ca_pem);
+char        *rci_protocol_run(const char *profile, const char *url,
+                              const char *action_json, const char *ca_pem);
+```
+
+#### ABI 7–11 — one function each
+
+```c
+char        *rci_request_stream_with_options(RciClient *handle, const char *method,
+                                             const char *url, const char *options_json,
+                                             RciHeadCallback head, RciChunkCallback chunk,
+                                             void *userdata);     /* ABI 7: stream + per-request options */
+char        *rci_cookie_header(RciClient *handle, const char *url,
+                               const char *options_json);         /* ABI 8: the Cookie header for this URL */
+char        *rci_form_boundary(const char *profile, const char *style); /* ABI 9: a multipart boundary */
+char        *rci_request_wait(RciRequestJob *job, uint64_t timeout_ms); /* ABI 10: NULL on timeout */
+char        *rci_option_keys(void);                              /* ABI 11: {"handle":[...],"request":[...]} */
+```
+
+#### ABI 12 — 9 functions
+
+```c
+char        *rci_libraries(void);                                /* {"libraries":["webkit", ...]} */
+char        *rci_library_records(const char *library);           /* versions + entries, newest first */
+char        *rci_library_version(const char *library, const char *version); /* covering entry, or null */
+RciClient   *rci_client_new_from_pool(const char *library, const char *rule,
+                                      const char *min_version, const char *max_version);
+                                                                 /* NULL on unknown rule / empty pool */
+char        *rci_client_direct_queries(RciClient *handle);       /* destinations resolved without a proxy */
+char        *rci_provider_list(void);                            /* {"providers":[{id,priority,records,...}]} */
+char        *rci_provider_remove(const char *id);                /* {"error":...,"kind":"builtin_locked"} */
+char        *rci_provider_refresh(void);                         /* {"refreshed":[...],"errors":[...]} */
+char        *rci_provider_of(const char *name);                  /* the provider winning a name */
+```
 
 ## Errors, exactly as they come back
 
@@ -161,7 +211,17 @@ rci_client_profile(NULL)                        -> {"error":"null client handle"
   and no `url`** (it is always HTTP/3). Do not index those fields.
 - `rci_request_with_options` adds `ok`, `reason`, `elapsed_ms`, `download_size`,
   `upload_size`, `header_size`, `response_size`, `redirect_count`, `primary_ip`,
-  `primary_port`, `local_ip`, `local_port`.
+  `primary_port`, `local_ip`, `local_port`, and since ABI 13 `trailers`.
+- **ABI 13 gave `rci_request`, `rci_request_with` and `rci_request_upload` the
+  same keys**: `ok`, `reason`, `elapsed_ms`, `download_size`, `upload_size`,
+  `header_size`, `response_size`, `redirect_count`, `primary_ip`,
+  `primary_port`, `local_ip`, `local_port`, `trailers`. Every buffered entry
+  point now reports one response shape, so a binding needs one model.
+- The streaming entries (`rci_request_stream`, `rci_request_stream_with_options`,
+  `rci_http3_stream`) return `{"cookies":[...]}` or `{"aborted":true}` and, since
+  ABI 13, carry the six statistics a streaming caller needs: `elapsed_ms`,
+  `download_size`, `upload_size`, `header_size`, `response_size`,
+  `redirect_count`.
 
 ## `options_json` keys for `rci_client_new_with_options` (all optional; unknown keys are rejected)
 
@@ -260,6 +320,38 @@ HTTP/3 carries the request's method, field set, cookies and body: `headers`,
 all apply. Only a multipart `files` list is rejected (wreq builds it and never
 hands the QUIC path bytes); send the encoded body through `body` instead.
 
+## Cookie header, form boundary, option keys (ABI 8, 9, 11)
+
+Three helpers a binding otherwise re-derives by hand:
+
+- `rci_cookie_header(handle, url, options_json)` returns the `Cookie` header
+  values curl_cffi would send for `url`: the handle's jar scoped the RFC 6265
+  way, the request's own cookies laid over it, in libcurl's last-in-first-out
+  wire order (`c=3; b=2; a=1` for a jar filled `a`, `b`, `c`). `options_json`
+  may be `NULL`/`{}` or `{"cookies":[["name","value"],...],
+  "protocol":"1.1"|"2"|"3"}`; HTTP/2 and HTTP/3 split when the handle's
+  `split_cookies` says so. Reply: `{"headers":["a=1", ...]}` in send order
+  (empty for no cookies) or `{"error":"..."}` for a bad URL, protocol or
+  options object.
+- `rci_form_boundary(profile, style)` returns a boundary for a
+  `multipart/form-data` body, so a binding that builds the body itself carries
+  the browser's boundary instead of inventing one: `webkit` gives
+  `------WebKitFormBoundary` + 16 alphanumerics, `firefox` gives
+  `------geckoformboundary` + 32 hex characters. `style` is `"webkit"`,
+  `"firefox"`, or `NULL` to take the profile's own `form_boundary`. A profile
+  that names none (`okhttp4_android`) with `NULL` style is an error. Reply:
+  `{"boundary":"------WebKitFormBoundary..."}` — the value alone, so the
+  header is `multipart/form-data; boundary=<value>`.
+- `rci_option_keys()` returns `{"handle":[...],"request":[...]}`: the option
+  keys each entry point accepts. `rci_client_new_with_options` reads the handle
+  set; `rci_request_with_options`, `rci_request_upload` and
+  `rci_request_stream_with_options` read the request set. A set lists the
+  strict struct's fields plus the requests-shaped spellings the ABI folds first
+  (`timeout`, `verify`, `cert`, `extra_fp`, `follow`, `data`, `curl_cffi`). A
+  binding that offers one-shot module functions routes each keyword to the
+  handle or the request with `key in handle and key not in request`, without
+  copying the list by hand.
+
 ## `rci_profile_info` object
 
 ```json
@@ -292,6 +384,11 @@ Verified values: `chrome150` → `family: chrome`, `has_http3: true`, `fidelity:
 - `rci_client_last_headers` → the last request's response headers as
   `[name,value]` pairs, `[]` before any request.
 - `rci_client_activity` → `{"cookies":["SET\t..."],"redirects":["302\t..."]}`.
+- `rci_client_direct_queries` (ABI 12) → `{"names":["example.com"]}`: the names
+  this handle handed to the system resolver. Empty when origin DNS was delegated
+  (an HTTP proxy, a SOCKS5h resolve-at-proxy hop) or answered by a custom
+  resolver (`dns=`/`doh_url=`), so a caller can prove from the client that no
+  direct lookup happened instead of reading a packet capture. Never null.
 - `rci_client_terminate` makes the call in flight return
   `{"error":"terminated"}` and later calls fail at once; `rci_client_reset_terminate`
   clears it. Both return `"{}"`.
@@ -315,12 +412,64 @@ new   : cloud_premium -> wire=chrome150, fidelity=exact
 The record schema (fields for TLS, HTTP/2, HTTP/3, headers, multipart boundary,
 cookie splitting) is in the upstream repository's `docs/provider-protocol.md`.
 
+## Providers (`rci_provider_list` and friends, ABI 12)
+
+`rci_load_fingerprints` registers a **provider** as a side effect; these calls
+read and manage the registry so a binding does not have to remember an id it
+never saw.
+
+- `rci_provider_list()` → `{"providers":[{"id":"builtin","description":"",
+  "priority":0,"records":312,"overrides":[]}, {"id":"user-1",...,
+  "overrides":["chrome150"]}]}`, in registration order. `overrides` names the
+  records this provider takes from a lower-priority one.
+- `rci_provider_remove(id)` → `"{}"` on success; names whose only source was
+  that provider stop resolving. `{"error":...,"kind":"unknown_provider"}` for
+  an unknown id and `kind:"builtin_locked"` for the embedded library, which
+  cannot be removed.
+- `rci_provider_refresh()` reloads every provider except the embedded one and
+  applies the records that changed: `{"refreshed":["user-1"],
+  "errors":[{"id":"user-2","error":"..."}]}`. A provider that fails keeps its
+  previous records.
+- `rci_provider_of(name)` returns the provider whose records win `name` right
+  now, in the `rci_provider_list` object shape, or `{"error":"unknown name
+  <name>","kind":"unknown_name"}`. This is how a caller confirms which provider
+  supplied a record after a clash was resolved by priority.
+
+## Library catalogue (`rci_libraries` and friends, ABI 12)
+
+The records carry two kinds of name: 48 curl-impersonate presets and captures
+grouped by the TLS library that produced them. These calls expose the grouping:
+
+- `rci_libraries()` → `{"libraries":["cfnetwork","conscrypt","cronet","swiftnio",
+  "webkit","webkit-macos","webkitgtk","webview"]}`. A record whose stack is not
+  meaningful (a command-line client) has no library and is left out.
+- `rci_library_records(library)` → every version the library was captured at and
+  every entry that can name it, newest first:
+  `{"library":"webkit","versions":["27.0","26.0.1",...],"entries":[{"name":
+  "safari270","version":"27.0","library":"webkit","preset":true}, ...]}`. A
+  preset is one of the 48 Safari targets, standing in for browser versions newer
+  than any capture. Unknown library: `{"error":"unknown library <name>",
+  "kind":"unknown_library"}`.
+- `rci_library_version(library, version)` → the entry covering one version and
+  every capture sharing its ClientHello: `{"library":"webkit","version":"17.5",
+  "name":"ios_safari18_5","covering_versions":["15.5","18.0"]}`. A version
+  between two captures of the same shape resolves to the newer one; one no
+  capture covers names `null` with empty `covering_versions`.
+- `rci_client_new_from_pool(library, rule, min_version, max_version)` builds a
+  client from the version pool. `rule` is `"newest"`, `"random_shape"` (uniform
+  over distinct ClientHellos), `"random_version"` (uniform over captures) or
+  `"fixed"` (newest, like `"newest"`); the bounds are optional (`NULL` for
+  none). It returns `NULL` and sets `rci_last_error()` when the rule is unknown
+  or the bounded pool is empty, and the handle shares nothing with any other.
+
 ## Streaming and WebSocket
 
 - `rci_request_stream` calls `head(userdata, status, version, url, headers_json)`
   once, then `chunk(userdata, bytes, length)` per 64 KiB. Strings passed to the
   callbacks are borrowed for the call only. Return 1 from `chunk` to abort.
-  The function returns `"{}"`, `{"aborted":true}`, or `{"error":"..."}`.
+  The function returns `{"cookies":[...]}` when the response completed,
+  `{"aborted":true}`, or `{"error":"..."}`; either of the first two also
+  carries the six ABI 13 statistics keys.
 - `rci_websocket_open` upgrades through the handle's emulated client, keeping
   the socket on the handle. `rci_websocket_send` sends a text frame (payload
   must be UTF-8) or a binary frame verbatim. `rci_websocket_recv` returns
@@ -368,6 +517,11 @@ loop does not block it:
 - `rci_request_poll(job)` returns `NULL` while the request runs and the response
   JSON once it finished. Polling is cheap and may be called as often as the
   caller likes.
+- `rci_request_wait(job, timeout_ms)` (ABI 10) blocks until the job finishes
+  or `timeout_ms` elapses (clamped to at least 1 ms), returning the same reply
+  `rci_request_poll` would, or `NULL` on timeout (after which `rci_request_poll`
+  still answers). It replaces the poll/sleep loop a binding's `Job.wait(timeout)`
+  used to implement.
 - `rci_request_job_free(job)` releases the job; a job freed while running
   detaches, so the request finishes in the background and its result is
   dropped (that is always safe).
