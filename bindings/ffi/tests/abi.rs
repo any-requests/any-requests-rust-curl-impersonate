@@ -11181,11 +11181,32 @@ fn a_client_can_be_built_from_a_version_pool() {
     unsafe {
         let error = CStr::from_ptr(rci_last_error()).to_string_lossy();
         assert!(error.contains("no candidates"), "{error}");
-        // A rule the ABI does not know is rejected before a client is built.
-        let bad = rci_client_new_from_pool(c"webkit".as_ptr(), c"sideways".as_ptr(), std::ptr::null(), std::ptr::null());
-        assert!(bad.is_null());
-        let error = CStr::from_ptr(rci_last_error()).to_string_lossy();
-        assert!(error.contains("rule"), "{error}");
+    }
+    // A rule the ABI does not know is rejected before a client is built.
+    let bad = rci_client_new_from_pool(c"webkit".as_ptr(), c"sideways".as_ptr(), std::ptr::null(), std::ptr::null());
+    assert!(bad.is_null());
+    let error = unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy();
+    assert!(error.contains("rule"), "{error}");
+
+    // `random_shape` picks one of several entries; whichever it picked, the
+    // handle's profile is the one that client was built from. (Picking twice
+    // would let the two disagree.)
+    let pool = rust_curl_impersonate::fingerprint::catalog::VersionPool::for_library("webkit")
+        .with_rule(rust_curl_impersonate::fingerprint::catalog::PoolRule::RandomShape);
+    for _ in 0..3 {
+        let picked = rci_client_new_from_pool(c"webkit".as_ptr(), c"random_shape".as_ptr(), std::ptr::null(), std::ptr::null());
+        assert!(
+            !picked.is_null(),
+            "{}",
+            unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+        );
+        let profile = unsafe { take_raw(rci_client_profile(picked)) };
+        let candidates = pool.candidates();
+        assert!(
+            candidates.iter().any(|entry| entry.name() == profile),
+            "the handle reports {profile}, which is one of the pool's entries"
+        );
+        rci_client_free(picked);
     }
 }
 

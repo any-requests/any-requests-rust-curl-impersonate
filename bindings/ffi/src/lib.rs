@@ -8509,16 +8509,16 @@ pub extern "C" fn rci_client_new_from_pool(
         if let Some(maximum) = unsafe { opt_str_optional(max_version) } {
             pool = pool.at_most(maximum?);
         }
-        let candidates = pool.candidates();
-        if candidates.is_empty() {
-            return Err(format!("no candidates: the pool over {library} is empty under this rule and range"));
-        }
-        // `from_pool` picks the entry and builds its client; the error it
-        // raises for an empty pool is the text `rci_last_error` reports.
-        let client = rust_curl_impersonate::Client::from_pool(&pool).map_err(|error| error.to_string())?;
-        // The handle records the profile `from_pool` actually picked, so
-        // `rci_client_profile` answers the selected name, not the library.
-        let picked = pool.pick().map(|entry| entry.name().to_string()).ok_or_else(|| "no candidates: the pool is empty".to_string())?;
+        // One pick, used for both the client and the name the handle records.
+        // `Client::from_pool` also picks, but under a `random_*` rule a second
+        // pick can land on a different entry, which would leave the handle
+        // reporting a profile its client does not send.
+        let picked = pool
+            .pick()
+            .map(|entry| entry.name().to_string())
+            .ok_or_else(|| format!("no candidates: the pool over {library} is empty under this rule and range"))?;
+        let profile = Profile::find(&picked).ok_or_else(|| format!("no_candidates: {picked} is not installed"))?;
+        let client = rust_curl_impersonate::Client::new(profile).map_err(|error| error.to_string())?;
         wrap_handle(client, &picked, Options::default())
     }));
     match result {
