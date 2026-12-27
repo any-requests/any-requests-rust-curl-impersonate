@@ -5,9 +5,22 @@
  * response arrives. Strings returned by this library are owned by it and must
  * be released with rci_string_free.
  *
- * ABI version 11. `rci_version()` returns it. Every function present in
- * versions 1 to 10 keeps its signature and its JSON shape, so an older
- * caller keeps working. ABI 11 adds one function, `rci_option_keys`.
+ * ABI version 12. `rci_version()` returns it. Every function present in
+ * versions 1 to 11 keeps its signature and its JSON shape, so an older
+ * caller keeps working. ABI 12 adds nine functions and widens one reply:
+ *   - `rci_libraries`, `rci_library_records`, `rci_library_version` and
+ *     `rci_client_new_from_pool` expose the catalogue the Rust side already
+ *     has: which request libraries exist, the versions each was captured at,
+ *     which capture covers a version, and a client built from a version pool.
+ *   - `rci_provider_list`, `rci_provider_remove`, `rci_provider_refresh` and
+ *     `rci_provider_of` complete the provider lifecycle. `rci_load_fingerprints`
+ *     used to register a provider nothing could list or undo; its reply now
+ *     names the provider and its records.
+ *   - `rci_client_direct_queries` reports the names this handle handed to the
+ *     system resolver, which is the evidence that a proxy or a custom resolver
+ *     absorbed origin DNS.
+ *
+ * ABI 11 adds one function, `rci_option_keys`.
  *
  * ABI 10 adds no function, only option keys:
  *   - `curl_cffi` on the handle and request options: a curl_cffi-shaped
@@ -108,6 +121,52 @@ char *rci_profiles(void);
  * Unknown profile: {"error":"unknown profile <name>"}. */
 /* @since ABI 2 (2026-11-25) */
 char *rci_profile_info(const char *profile);
+
+/* Every request library the built-in records distinguish, newest-independent
+ * enumeration a caller filters by:
+ *   {"libraries":["cfnetwork","conscrypt","cronet","swiftnio","webkit",
+ *                 "webkit-macos","webkitgtk","webview"]}
+ * A record whose stack is not meaningful (a command-line client) has no
+ * library and is left out. */
+/* @since ABI 12 (2026-12-28) */
+char *rci_libraries(void);
+
+/* One library's catalogue: every version it was captured at and every entry
+ * (capture record or Safari preset) that can name it, newest first.
+ *   {"library":"webkit",
+ *    "versions":["27.0","26.0.1",...],
+ *    "entries":[{"name":"safari270","version":"27.0","library":"webkit",
+ *                "preset":true},
+ *               {"name":"ios_safari18_5","version":"18.5","library":"webkit",
+ *                "preset":false}]}
+ * A preset is one of the 48 curl-impersonate Safari targets, which stand in
+ * for browser versions newer than any capture. Unknown library:
+ * {"error":"unknown library <name>","kind":"unknown_library"}. */
+/* @since ABI 12 (2026-12-28) */
+char *rci_library_records(const char *library);
+
+/* The entry that covers one version of a library, and every capture that
+ * shares its ClientHello:
+ *   {"library":"webkit","version":"17.5","name":"ios_safari18_5",
+ *    "covering_versions":["15.5","18.0"]}
+ * A version between two captures of the same shape resolves to the newer one;
+ * one that no capture covers names `null` and leaves `covering_versions`
+ * empty. Unknown library: {"error":"unknown library <name>"}. */
+/* @since ABI 12 (2026-12-28) */
+char *rci_library_version(const char *library, const char *version);
+
+/* Create a client from a library's version pool. `rule` is "newest",
+ * "random_shape" (uniform over distinct ClientHellos), "random_version"
+ * (uniform over captures) or "fixed" (newest, like "newest"); `min_version`
+ * and `max_version` are optional bounds (pass NULL for none). Picks an entry
+ * and builds its client, sharing nothing with other handles.
+ * Returns NULL and sets rci_last_error() when the rule is unknown or the
+ * bounded pool is empty. */
+/* @since ABI 12 (2026-12-28) */
+RciClient *rci_client_new_from_pool(const char *library, const char *rule,
+                                    const char *min_version,
+                                    const char *max_version);
+
 
 /* ====================================================================== */
 /* Client construction                                                     */
@@ -848,6 +907,14 @@ char *rci_client_last_headers(RciClient *handle);
 /* @since ABI 2 (2026-11-25) */
 char *rci_client_activity(RciClient *handle);
 
+/* The names this handle handed to the system resolver, as
+ * {"names":["example.com"]}. Empty when origin DNS was delegated (an HTTP
+ * proxy, a SOCKS5h resolve-at-proxy hop) or answered by a custom resolver
+ * (`dns=`/`doh_url=`), so a caller that expects no direct lookup can prove it
+ * from the client rather than from a packet capture. Never null. */
+/* @since ABI 12 (2026-12-28) */
+char *rci_client_direct_queries(RciClient *handle);
+
 /* The options a handle was built from, wrapped as {"options": {...}} where
  * the object is what rci_client_new_with_options accepted (the binary body is
  * not recorded, so a rebuilt handle re-supplies it per request). Keys left at
@@ -1004,6 +1071,12 @@ char *rci_protocol_run(const char *profile, const char *url,
  *   "content_decoding"   a gzip/br/zstd body failed to decode
  *   "invalid_url"        the URL could not be parsed (bad host, bad idna)
  *   "invalid_schema"     the scheme is not served by this call
+ *   "unknown_provider"   no provider has the id (ABI 12)
+ *   "builtin_locked"     the embedded library cannot be unregistered (ABI 12)
+ *   "unknown_name"       no record has that name (ABI 12)
+ *   "unknown_library"    no record names that request library (ABI 12)
+ *   "unknown_rule"       the pool rule is not one of the four (ABI 12)
+ *   "no_candidates"      the version pool is empty under that rule and range (ABI 12)
  *   "invalid"            a settings/option value was rejected
  *   "request" / "other"  anything else
  * A binding written for curl_cffi maps these onto its exception classes
@@ -1022,9 +1095,43 @@ const char *rci_last_error(void);
  * with rci_client_new immediately; a name they share with a built-in record
  * resolves to the document's version for this process. The document is
  * validated before anything is kept.
- * Returns "{}" on success or {"error":"..."}. */
+ * Returns the provider the document landed in and the records it added, or an
+ * error:
+ *   {"provider":"user-1","records":1,"names":["my-record"]}
+ * The id is what rci_provider_remove() takes to undo this registration. */
 /* @since ABI 2 (2026-11-25) */
 char *rci_load_fingerprints(const char *json);
+
+/* Every registered provider, in registration order, with the names each one
+ * takes over from a lower-priority provider:
+ *   {"providers":[{"id":"builtin","description":"","priority":0,
+ *                  "records":312,"overrides":[]},
+ *                 {"id":"user-1","description":"","priority":100,
+ *                  "records":1,"overrides":["chrome150"]}]} */
+/* @since ABI 12 (2026-12-28) */
+char *rci_provider_list(void);
+
+/* Remove a provider by the id rci_load_fingerprints or rci_provider_list
+ * reported, then rebuild the merged view. Names it alone supplied stop
+ * resolving. Returns "{}" on success; {"error":"...","kind":"unknown_provider"}
+ * for an id that is not registered, and kind "builtin_locked" for the embedded
+ * library, which cannot be removed. */
+/* @since ABI 12 (2026-12-28) */
+char *rci_provider_remove(const char *id);
+
+/* Reload every provider except the embedded library, applying the records
+ * that changed. A provider that fails keeps its previous records and is
+ * reported:
+ *   {"refreshed":["user-1"],"errors":[{"id":"user-2","error":"..."}]} */
+/* @since ABI 12 (2026-12-28) */
+char *rci_provider_refresh(void);
+
+/* The provider whose records win `name` right now, in the same object
+ * rci_provider_list reports, or {"error":"unknown name <name>",
+ * "kind":"unknown_name"}. This is how a caller confirms which provider
+ * supplied a record after a clash was resolved by priority. */
+/* @since ABI 12 (2026-12-28) */
+char *rci_provider_of(const char *name);
 
 /* Release a string returned by this library; NULL is a no-op. */
 /* @since ABI 1 (2026-11-12) */

@@ -201,6 +201,43 @@
       "body_is_text": "boolean",
       "decoded_text": "string",
       "body_base64": "string"
+    },
+    "rci_load_fingerprints": {
+      "provider": "string",
+      "records": "number",
+      "names": "array"
+    },
+    "rci_provider_list": {
+      "providers": "array"
+    },
+    "rci_provider_remove": {},
+    "rci_provider_refresh": {
+      "refreshed": "array",
+      "errors": "array"
+    },
+    "rci_provider_of": {
+      "id": "string",
+      "description": "string",
+      "priority": "number",
+      "records": "number",
+      "overrides": "array"
+    },
+    "rci_libraries": {
+      "libraries": "array"
+    },
+    "rci_library_records": {
+      "library": "string",
+      "versions": "array",
+      "entries": "array"
+    },
+    "rci_library_version": {
+      "library": "string",
+      "version": "string",
+      "name": "string|null",
+      "covering_versions": "array"
+    },
+    "rci_client_direct_queries": {
+      "names": "array"
     }
   },
   "error": {

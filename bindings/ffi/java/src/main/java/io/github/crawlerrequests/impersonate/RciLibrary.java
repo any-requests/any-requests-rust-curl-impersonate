@@ -25,7 +25,7 @@ import com.sun.jna.Pointer;
 public interface RciLibrary extends Library {
 
     /** ABI version reported by {@link #rci_version()}. */
-    int ABI_VERSION = 11;
+    int ABI_VERSION = 12;
 
     // -- version and library ------------------------------------------------
 
@@ -36,6 +36,29 @@ public interface RciLibrary extends Library {
     Pointer rci_profiles();
 
     Pointer rci_profile_info(String profile);
+
+    // -- ABI 12: the record catalogue ---------------------------------------
+    //
+    // `rci_profiles` names every profile a caller can pass to
+    // `rci_client_new`; these three name the libraries those profiles came
+    // from and the versions each library was captured at, so a caller can
+    // pick a version instead of hard-coding a profile name.
+
+    /** Every request-library name the built-in records distinguish; {"libraries":[...]}. */
+    Pointer rci_libraries();
+
+    /** One library's versions and entries, newest first:
+     *  {"library","versions":[...],"entries":[{"name","version","library","preset"}]}. */
+    Pointer rci_library_records(String library);
+
+    /** The entry covering one version, and the captures sharing its shape:
+     *  {"library","version","name","covering_versions":[...]}. */
+    Pointer rci_library_version(String library, String version);
+
+    /** Build a handle from a library's version pool. `rule` is "newest",
+     *  "random_shape", "random_version" or "fixed"; NULL min/max are unbounded. */
+    Pointer rci_client_new_from_pool(String library, String rule,
+                                     String min_version, String max_version);
 
     // -- client construction -------------------------------------------------
 
@@ -178,6 +201,10 @@ public interface RciLibrary extends Library {
 
     Pointer rci_client_activity(Pointer handle);
 
+    /** Host names this handle passed to the system resolver; {"names":[...]}.
+     *  Empty when a proxy answered or nothing resolved (ABI 12). */
+    Pointer rci_client_direct_queries(Pointer handle);
+
     /** The cookie jar: name/value/domain/path/secure/http_only/expires. */
     Pointer rci_client_cookies(Pointer handle);
 
@@ -235,7 +262,25 @@ public interface RciLibrary extends Library {
 
     String rci_last_error();
 
+    /** Append a JSON document to the library; {"provider","records","names"}.
+     *  ABI 12 names the provider and the records the document added. */
     Pointer rci_load_fingerprints(String json);
+
+    // -- ABI 12: provider lifecycle ------------------------------------------
+
+    /** Every registered provider; {"providers":[{"id","description","priority","records","overrides"}]}. */
+    Pointer rci_provider_list();
+
+    /** Remove a provider by id; "{}" on success, kind "builtin_locked" for the
+     *  embedded library, "unknown_provider" for an id nobody registered. */
+    Pointer rci_provider_remove(String id);
+
+    /** Reload every provider but the embedded library; {"refreshed":[...],"errors":[{"id","error"}]}. */
+    Pointer rci_provider_refresh();
+
+    /** The provider whose records win one name; {"id","description","priority","records","overrides"},
+     *  or kind "unknown_name". */
+    Pointer rci_provider_of(String name);
 
     void rci_string_free(Pointer text);
 }

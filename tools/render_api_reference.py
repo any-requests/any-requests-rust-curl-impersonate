@@ -88,6 +88,22 @@ KEY_MEANING = {
     "boundary": "the multipart boundary string `rci_form_boundary` produced; the `Content-Type` is `multipart/form-data; boundary=<value>`.",
     "options": "the options object a handle was built from (keys at their default are omitted).",
     "error": "a human-readable message; its presence is the failure signal.",
+    "id": "a provider: the registration id a binding passes to `rci_provider_remove`; the embedded library is `builtin`.",
+    "provider": "`rci_load_fingerprints`: the id of the provider the document landed in (`user-<n>`); `rci_provider_of`: the id of the provider whose records win the name.",
+    "records": "a provider: how many records it supplies.",
+    "names": "`rci_load_fingerprints`: the distinct record names the document added, in document order; `rci_client_direct_queries`: the host names this handle passed to the system resolver, in order.",
+    "providers": "every registered provider, in resolution order: `[{id, description, priority, records, overrides}, ...]`.",
+    "priority": "a provider: the order its records win. The embedded library is 0; a user provider is higher and outranks a built-in record of the same name.",
+    "description": "a provider: the text it supplies about itself.",
+    "overrides": "a provider: the record names it takes over from a provider below it.",
+    "refreshed": "`rci_provider_refresh`: the ids of the providers it reloaded (never the embedded library).",
+    "errors": "`rci_provider_refresh`: reload failures as `[{id, error}, ...]`; `[]` when every provider reloaded.",
+    "libraries": "the request-library names the built-in records distinguish (`webkit`, `webkit-macos`, `cfnetwork`, `cronet`, `conscrypt`, `swiftnio`, `webkitgtk`, `webview`).",
+    "library": "the library name a catalogue reply is about, echoed back.",
+    "versions": "`rci_library_records`: the capture versions of that library, newest first; a library whose records carry no version (`cfnetwork`) lists none.",
+    "entries": "`rci_library_records`: every entry that names a profile, newest first, as `[{name, version, library, preset}, ...]`.",
+    "preset": "true when the entry is a curl-impersonate preset rather than a capture record.",
+    "covering_versions": "`rci_library_version`: the captures that share the shape of the entry covering `version`; `[]` when no capture covers it.",
 }
 
 # Return-type ownership, which is the one rule a binding gets wrong first.

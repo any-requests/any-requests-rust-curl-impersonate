@@ -92,7 +92,7 @@ member of the top-level module and of `Session`/`Response`/`WebSocket`/
 raise `NotImplementedError` (this project does not link libcurl) rather than
 pretending; `CurlOpt`/`CurlInfo`/`CurlECode` enumerate the codes the ABI accepts.
 
-## API (version 11, 52 functions)
+## API (version 12, 61 functions)
 
 The complete per-function reference — prototype, ownership, `options_json`
 keys, callback typedefs, and the JSON keys each call returns — is
@@ -101,10 +101,14 @@ kept current by CI. This table is the one-line summary.
 
 | Function | Purpose |
 |---|---|
-| `rci_version()` | ABI version (11) |
+| `rci_version()` | ABI version (12) |
 | `rci_option_keys()` | the option keys each entry point accepts (`{"handle":[...],"request":[...]}`, ABI 11), so a binding routes a keyword without copying the list |
 | `rci_targets()` | the 48 preset names, JSON array |
 | `rci_profiles()` | every selectable name (presets + library records) |
+| `rci_libraries()` | the request-library names the records distinguish (`webkit`, `webkit-macos`, `cfnetwork`, ...; ABI 12) |
+| `rci_library_records(library)` | one library's versions and every entry that names a profile (captures + presets), newest first (ABI 12) |
+| `rci_library_version(library, version)` | the entry covering a version, and the captures sharing its shape (ABI 12) |
+| `rci_client_new_from_pool(library, rule, min, max)` | create a handle from a version pool under `newest`/`random_shape`/`random_version`/`fixed` (ABI 12) |
 | `rci_profile_info(profile)` | family/platform/fidelity/http1_only/has_http3/deviation for one name |
 | `rci_client_new(profile)` | create a handle (runtime + client, 30 s timeout) |
 | `rci_client_new_with_options(profile, json)` | same, with timeout/proxy/headers/redirect/split-cookie/`insecure` settings |
@@ -131,11 +135,16 @@ kept current by CI. This table is the one-line summary.
 | `rci_client_profile(handle)` | the preset whose bytes the handle sends |
 | `rci_client_last_headers(handle)` | headers of the most recent response |
 | `rci_client_activity(handle)` | cookie changes and redirect history |
+| `rci_client_direct_queries(handle)` | the host names the handle passed to the system resolver (empty behind a proxy; ABI 12) |
 | `rci_client_cookies(handle)` | the cookie jar with name/value/domain/path/secure/http_only/expires |
 | `rci_client_set_cookie(handle, json)` | add or replace one cookie in the jar |
 | `rci_client_delete_cookies(handle, json)` | remove one cookie by name (or an exact key), or every cookie; `{"removed":n}` |
 | `rci_client_options(handle)` | the options a handle was built from (`{"options": {...}}`) |
-| `rci_load_fingerprints(json)` | add records to the library at runtime (a provider) |
+| `rci_load_fingerprints(json)` | add a JSON document to the library as a user provider; the reply names the provider id and the records it added (ABI 12 widens the reply) |
+| `rci_provider_list()` | every registered provider with its priority, record count and the names it overrides (ABI 12) |
+| `rci_provider_remove(id)` | unregister a user provider; the embedded library answers `kind:"builtin_locked"` (ABI 12) |
+| `rci_provider_refresh()` | reload every provider but the embedded library, reporting each id and each failure (ABI 12) |
+| `rci_provider_of(name)` | the provider whose records currently win a name (ABI 12) |
 | `rci_client_free(handle)` | release a handle |
 | `rci_tls_connect(profile, host, port, sni, alpn_json)` | a TCP socket carrying the profile's TLS handshake, for a protocol this library does not implement |
 | `rci_tls_connect_with_ca(profile, host, port, sni, alpn_json, ca_pem)` | same, with extra PEM trust roots |
@@ -180,7 +189,10 @@ response's own `Set-Cookie` fields parsed with the library's RFC 6265 code
   prose tables and that report disagree, so a key cannot ship undocumented.
 - `rci_load_fingerprints` registers a user-priority provider, so a record it
   adds can shadow a built-in one of the same name for the life of the process,
-  without waiting for a new release.
+  without waiting for a new release. Its reply names the provider
+  (`{"provider":"user-1","records":2,"names":[...]}`), which
+  `rci_provider_remove` takes back; `rci_provider_list` and `rci_provider_of`
+  answer what is registered and who supplies a name (ABI 12).
 - No registry patch is needed. `rust-curl-impersonate` depends on the modified
   `wreq`/`quinn`/`quinn-proto` sources inside this repository, so a binding crate
   in a separate project can use a plain path or git dependency.

@@ -12,9 +12,11 @@ mod abi_guard {
     const _: extern "C" fn(*mut crate::RciClient) -> *mut std::ffi::c_char = crate::rci_client_activity;
     const _: extern "C" fn(*mut crate::RciClient) -> *mut std::ffi::c_char = crate::rci_client_cookies;
     const _: extern "C" fn(*mut crate::RciClient, *const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_client_delete_cookies;
+    const _: extern "C" fn(*mut crate::RciClient) -> *mut std::ffi::c_char = crate::rci_client_direct_queries;
     const _: extern "C" fn(*mut crate::RciClient) -> () = crate::rci_client_free;
     const _: extern "C" fn(*mut crate::RciClient) -> *mut std::ffi::c_char = crate::rci_client_last_headers;
     const _: extern "C" fn(*const std::ffi::c_char) -> *mut crate::RciClient = crate::rci_client_new;
+    const _: extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char) -> *mut crate::RciClient = crate::rci_client_new_from_pool;
     const _: extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char) -> *mut crate::RciClient = crate::rci_client_new_with_options;
     const _: extern "C" fn(*mut crate::RciClient) -> *mut std::ffi::c_char = crate::rci_client_options;
     const _: extern "C" fn(*mut crate::RciClient) -> *mut std::ffi::c_char = crate::rci_client_profile;
@@ -28,11 +30,18 @@ mod abi_guard {
     const _: extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_http3_get;
     const _: extern "C" fn(*mut crate::RciClient, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char, Option<crate::RciHeadCallback>, Option<crate::RciChunkCallback>, *mut std::ffi::c_void) -> *mut std::ffi::c_char = crate::rci_http3_stream;
     const _: extern "C" fn() -> *const std::ffi::c_char = crate::rci_last_error;
+    const _: extern "C" fn() -> *mut std::ffi::c_char = crate::rci_libraries;
+    const _: extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_library_records;
+    const _: extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_library_version;
     const _: extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_load_fingerprints;
     const _: extern "C" fn() -> *mut std::ffi::c_char = crate::rci_option_keys;
     const _: extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_profile_info;
     const _: extern "C" fn() -> *mut std::ffi::c_char = crate::rci_profiles;
     const _: extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_protocol_run;
+    const _: extern "C" fn() -> *mut std::ffi::c_char = crate::rci_provider_list;
+    const _: extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_provider_of;
+    const _: extern "C" fn() -> *mut std::ffi::c_char = crate::rci_provider_refresh;
+    const _: extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_provider_remove;
     const _: extern "C" fn(*mut crate::RciClient, *const std::ffi::c_char, *const std::ffi::c_char, *const u8, usize) -> *mut std::ffi::c_char = crate::rci_request;
     const _: extern "C" fn(*mut crate::RciRequestJob) -> () = crate::rci_request_job_free;
     const _: extern "C" fn(*mut crate::RciRequestJob) -> *mut std::ffi::c_char = crate::rci_request_poll;
@@ -61,5 +70,5 @@ mod abi_guard {
     const _: extern "C" fn(*mut crate::RciClient) -> *mut std::ffi::c_char = crate::rci_websocket_run;
     const _: extern "C" fn(*mut crate::RciClient, *mut std::ffi::c_void, usize, std::ffi::c_int) -> *mut std::ffi::c_char = crate::rci_websocket_send;
     const _: extern "C" fn(*mut crate::RciClient, *mut std::ffi::c_void, usize, *const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_websocket_send_kind;
-    pub const ABI_GUARD_FUNCTIONS: usize = 52;
+    pub const ABI_GUARD_FUNCTIONS: usize = 61;
 }

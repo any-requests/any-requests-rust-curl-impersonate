@@ -32,7 +32,7 @@ use rust_curl_impersonate::{redirect, Method, Profile, Version};
 
 /// ABI version reported by [`rci_version`]. Bump when a signature or an
 /// ownership rule changes.
-const ABI_VERSION: u32 = 11;
+const ABI_VERSION: u32 = 12;
 
 // The C ABI is append-only, and these pins make that a compile-time fact.
 //
@@ -313,7 +313,7 @@ fn json_error(message: impl Into<String>) -> String {
     // The `kind` lets a binding raise the same exception type curl_cffi would
     // (`Timeout`, `ConnectionError`, `SSLError`, ...). It is additive: a
     // binding that only reads `error` keeps working.
-    serde_json::json!({ "error": message, "kind": classify_error_text(&message) }).to_string()
+    serde_json::json!({ "error": message, "kind": classify_error_prefix(&message) }).to_string()
 }
 
 /// Map a transport error to the `kind` a curl_cffi-shaped binding raises.
@@ -405,6 +405,33 @@ fn classify_error_text(message: &str) -> &'static str {
     }
 }
 
+/// The `kind` for an error raised by a library/provider entry point.
+///
+/// Those paths already know their category, so they write it in front of the
+/// text (`"<kind>: <detail>"`); without the prefix the keyword classifier
+/// applies. This keeps the wording free to change without changing the `kind`
+/// a binding branches on.
+fn classify_error_prefix(message: &str) -> &'static str {
+    const KINDS: [&str; 6] = [
+        "unknown_provider",
+        "builtin_locked",
+        "unknown_name",
+        "unknown_library",
+        "unknown_rule",
+        "no_candidates",
+    ];
+    KINDS
+        .iter()
+        .copied()
+        .find(|kind| {
+            message.len() >= kind.len()
+                && message.is_char_boundary(kind.len())
+                && message.starts_with(kind)
+                && message.as_bytes().get(kind.len()) == Some(&b':')
+        })
+        .unwrap_or_else(|| classify_error_text(message))
+}
+
 /// The error object's shape, for the test that holds it against
 /// `abi-shapes.json`. A binding branches on the `error` key, so it is part of
 /// the contract even though several paths produce it.
@@ -430,6 +457,15 @@ unsafe fn opt_str<'a>(pointer: *const c_char) -> Result<&'a str, String> {
     }
     // SAFETY: the caller guarantees a valid NUL-terminated string.
     unsafe { CStr::from_ptr(pointer) }.to_str().map_err(|error| error.to_string())
+}
+
+/// Borrow a C string that may be null; null means "not given" and answers
+/// `None`. Invalid UTF-8 is still an error.
+unsafe fn opt_str_optional<'a>(pointer: *const c_char) -> Option<Result<&'a str, String>> {
+    if pointer.is_null() {
+        return None;
+    }
+    Some(unsafe { opt_str(pointer) })
 }
 
 /// Borrow a byte buffer; an empty slice is valid and means "no body".
@@ -980,6 +1016,16 @@ fn build_handle(name: &str, mut options: Options) -> Result<Box<RciClient>, Stri
     for (name, value) in options.cookies.iter().flatten() {
         client.seed_cookie(name, value);
     }
+    wrap_handle(client, name, options)
+}
+
+/// Wrap an already-built client in a handle, under the options it was built
+/// from.
+///
+/// `build_handle` reaches here after its own `build_client`; a pool-built
+/// client arrives with its client already made, because
+/// `Client::from_pool` is the one place the selection rule runs.
+fn wrap_handle(client: rust_curl_impersonate::Client, name: &str, options: Options) -> Result<Box<RciClient>, String> {
     // A current-thread runtime, not a multi-thread one: every ABI call blocks
     // the caller, so extra worker threads would only sit idle. A multi-thread
     // runtime spawns one worker per core per handle, which made ten handles
@@ -8216,6 +8262,19 @@ pub extern "C" fn rci_client_options(handle: *mut RciClient) -> *mut c_char {
     into_c_string(text)
 }
 
+/// ABI 12, added 2026-12-28.
+/// The host names this handle passed to the system resolver, in order. Empty
+/// when the handle resolved nothing or a proxy answered instead.
+#[no_mangle]
+pub extern "C" fn rci_client_direct_queries(handle: *mut RciClient) -> *mut c_char {
+    if handle.is_null() {
+        return into_c_string(json_error("null client handle"));
+    }
+    // SAFETY: the handle is valid for the duration of the call by contract.
+    let handle = unsafe { &*handle };
+    into_c_string(serde_json::json!({ "names": handle.client.direct_queries() }).to_string())
+}
+
 /// The object [`rci_client_activity`] returns for one client.
 pub fn activity_json(client: &rust_curl_impersonate::Client) -> String {
     serde_json::json!({
@@ -8231,7 +8290,9 @@ pub fn activity_json(client: &rust_curl_impersonate::Client) -> String {
 
 static PROVIDER_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// ABI 2, added 2026-11-25.
+/// ABI 2, added 2026-11-25. ABI 12 widens the successful reply: it names the
+/// provider the document landed in and the records it added, so a caller can
+/// undo exactly this registration rather than guess an id from a list.
 /// Append a JSON document to the process's fingerprint library. Records land
 /// in a user-priority provider, so a name they share with a built-in record
 /// resolves to the document's version for this process.
@@ -8240,11 +8301,237 @@ pub extern "C" fn rci_load_fingerprints(json: *const c_char) -> *mut c_char {
     let text = guarded(std::panic::AssertUnwindSafe(|| {
         let json = unsafe { opt_str(json) }?;
         let id = format!("user-{}", PROVIDER_SEQ.fetch_add(1, Ordering::SeqCst));
-        let provider = fingerprint::JsonProvider::new(id, json);
-        fingerprint::register_provider(provider)?;
-        Ok("{}".to_string())
+        // The document is parsed once here so the reply can name the records
+        // it contributes; `JsonProvider` re-parses its own copy on load, which
+        // is what makes a failing document register nothing.
+        let records = fingerprint::parse_json(json)?;
+        let names = provider_names(&records);
+        fingerprint::register_provider(fingerprint::JsonProvider::new(id.clone(), json))?;
+        Ok(serde_json::json!({
+            "provider": id,
+            "records": names.len(),
+            "names": names,
+        })
+        .to_string())
     }));
     into_c_string(text)
+}
+
+/// The distinct names a document contributes, in document order. Two records
+/// with the same name collapse to one: the merged view keeps a single winner.
+fn provider_names(records: &[fingerprint::Fingerprint]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for record in records {
+        if !names.contains(&record.name) {
+            names.push(record.name.clone());
+        }
+    }
+    names
+}
+
+/// ABI 12, added 2026-12-28.
+/// Every registered provider with the names it takes over from a
+/// lower-priority one.
+#[no_mangle]
+pub extern "C" fn rci_provider_list() -> *mut c_char {
+    let text = guarded(std::panic::AssertUnwindSafe(|| {
+        Ok(serde_json::json!({
+            "providers": fingerprint::providers().into_iter().map(provider_json).collect::<Vec<_>>(),
+        })
+        .to_string())
+    }));
+    into_c_string(text)
+}
+
+/// One [`fingerprint::ProviderInfo`] as the ABI reports it.
+fn provider_json(info: fingerprint::ProviderInfo) -> serde_json::Value {
+    serde_json::json!({
+        "id": info.id,
+        "description": info.description,
+        "priority": info.priority,
+        "records": info.records,
+        "overrides": info.overrides,
+    })
+}
+
+/// ABI 12, added 2026-12-28.
+/// Remove a provider by id; the embedded library refuses with its own kind.
+#[no_mangle]
+pub extern "C" fn rci_provider_remove(id: *const c_char) -> *mut c_char {
+    let text = guarded(std::panic::AssertUnwindSafe(|| {
+        let id = unsafe { opt_str(id) }?;
+        match fingerprint::unregister_provider(id) {
+            // `unregister_provider` refuses the embedded library with a
+            // message of its own; the ABI maps it to a kind a binding can
+            // branch on instead of matching wording.
+            Err(message) if id == fingerprint::BuiltinProvider::ID => Err(format!("builtin_locked: {message}")),
+            Err(message) => Err(format!("unknown_provider: {message}")),
+            Ok(()) => Ok("{}".to_string()),
+        }
+    }));
+    into_c_string(text)
+}
+
+/// ABI 12, added 2026-12-28.
+/// Reload every provider except the embedded library.
+#[no_mangle]
+pub extern "C" fn rci_provider_refresh() -> *mut c_char {
+    let text = guarded(std::panic::AssertUnwindSafe(|| {
+        // The ids that answer before and after, so the reply lists the ones a
+        // refresh ran, not the ones that happen to exist when it ends: a
+        // provider unregistered by another thread mid-refresh is skipped and
+        // should not be reported as reloaded.
+        let before: Vec<String> =
+            fingerprint::providers().into_iter().filter(|info| info.id != fingerprint::BuiltinProvider::ID).map(|info| info.id).collect();
+        // `refresh_providers` reports failures as `"<id>: <message>"` joined
+        // by "; ". Split them back so each failure keeps its own id.
+        let outcome = fingerprint::refresh_providers();
+        let errors = match outcome {
+            Ok(()) => Vec::new(),
+            Err(message) => message
+                .split("; ")
+                .map(|entry| match entry.split_once(": ") {
+                    Some((id, error)) => serde_json::json!({ "id": id, "error": error }),
+                    None => serde_json::json!({ "id": "", "error": entry }),
+                })
+                .collect(),
+        };
+        Ok(serde_json::json!({ "refreshed": before, "errors": errors }).to_string())
+    }));
+    into_c_string(text)
+}
+
+/// ABI 12, added 2026-12-28.
+/// The provider whose records currently win `name`.
+#[no_mangle]
+pub extern "C" fn rci_provider_of(name: *const c_char) -> *mut c_char {
+    let text = guarded(std::panic::AssertUnwindSafe(|| {
+        let name = unsafe { opt_str(name) }?;
+        fingerprint::provider_of(name)
+            .map(|info| provider_json(info).to_string())
+            .ok_or_else(|| format!("unknown_name: no record named {name}"))
+    }));
+    into_c_string(text)
+}
+
+/// ABI 12, added 2026-12-28.
+/// Every request library the built-in records distinguish.
+#[no_mangle]
+pub extern "C" fn rci_libraries() -> *mut c_char {
+    let text = guarded(std::panic::AssertUnwindSafe(|| {
+        Ok(serde_json::json!({ "libraries": fingerprint::catalog::libraries() }).to_string())
+    }));
+    into_c_string(text)
+}
+
+/// ABI 12, added 2026-12-28.
+/// One library's versions and every entry that can name it, newest first.
+#[no_mangle]
+pub extern "C" fn rci_library_records(library: *const c_char) -> *mut c_char {
+    let text = guarded(std::panic::AssertUnwindSafe(|| {
+        let library = unsafe { opt_str(library) }?;
+        // `entries` returns an empty list for a library nothing supplies, so
+        // "no records at all" is the unknown case; a known library with no
+        // captures (`cfnetwork`) still has entries.
+        let entries = fingerprint::catalog::entries(library);
+        if entries.is_empty() {
+            return Err(format!("unknown_library: no records for {library}"));
+        }
+        Ok(serde_json::json!({
+            "library": library,
+            "versions": fingerprint::catalog::versions(library),
+            "entries": entries.into_iter().map(library_entry_json).collect::<Vec<_>>(),
+        })
+        .to_string())
+    }));
+    into_c_string(text)
+}
+
+/// One [`fingerprint::catalog::LibraryEntry`] as the ABI reports it.
+fn library_entry_json(entry: fingerprint::catalog::LibraryEntry) -> serde_json::Value {
+    serde_json::json!({
+        "name": entry.name(),
+        "version": entry.version(),
+        "library": entry.library(),
+        "preset": matches!(entry, fingerprint::catalog::LibraryEntry::Preset(_)),
+    })
+}
+
+/// ABI 12, added 2026-12-28.
+/// The entry that covers a library version, and the captures sharing its shape.
+#[no_mangle]
+pub extern "C" fn rci_library_version(library: *const c_char, version: *const c_char) -> *mut c_char {
+    let text = guarded(std::panic::AssertUnwindSafe(|| {
+        let library = unsafe { opt_str(library) }?;
+        let version = unsafe { opt_str(version) }?;
+        if fingerprint::catalog::entries(library).is_empty() {
+            return Err(format!("unknown_library: no records for {library}"));
+        }
+        let entry = fingerprint::catalog::entry_for_version(library, version);
+        Ok(serde_json::json!({
+            "library": library,
+            "version": version,
+            "name": entry.map(|entry| entry.name()),
+            "covering_versions": fingerprint::catalog::covering_versions(library, version),
+        })
+        .to_string())
+    }));
+    into_c_string(text)
+}
+
+/// ABI 12, added 2026-12-28.
+/// A client built from a library's version pool, under one of the four rules.
+#[no_mangle]
+pub extern "C" fn rci_client_new_from_pool(
+    library: *const c_char,
+    rule: *const c_char,
+    min_version: *const c_char,
+    max_version: *const c_char,
+) -> *mut RciClient {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Box<RciClient>, String> {
+        let library = unsafe { opt_str(library) }?;
+        let rule = unsafe { opt_str(rule) }?;
+        let rule = match rule.trim().to_ascii_lowercase().as_str() {
+            "newest" => fingerprint::catalog::PoolRule::Newest,
+            "random_shape" => fingerprint::catalog::PoolRule::RandomShape,
+            "random_version" => fingerprint::catalog::PoolRule::RandomVersion,
+            "fixed" => fingerprint::catalog::PoolRule::Fixed,
+            other => {
+                return Err(format!(
+                    "unknown_rule: {other:?} is not a rule, use newest, random_shape, random_version or fixed"
+                ))
+            }
+        };
+        let mut pool = fingerprint::catalog::VersionPool::for_library(library).with_rule(rule);
+        if let Some(minimum) = unsafe { opt_str_optional(min_version) } {
+            pool = pool.at_least(minimum?);
+        }
+        if let Some(maximum) = unsafe { opt_str_optional(max_version) } {
+            pool = pool.at_most(maximum?);
+        }
+        let candidates = pool.candidates();
+        if candidates.is_empty() {
+            return Err(format!("no candidates: the pool over {library} is empty under this rule and range"));
+        }
+        // `from_pool` picks the entry and builds its client; the error it
+        // raises for an empty pool is the text `rci_last_error` reports.
+        let client = rust_curl_impersonate::Client::from_pool(&pool).map_err(|error| error.to_string())?;
+        // The handle records the profile `from_pool` actually picked, so
+        // `rci_client_profile` answers the selected name, not the library.
+        let picked = pool.pick().map(|entry| entry.name().to_string()).ok_or_else(|| "no candidates: the pool is empty".to_string())?;
+        wrap_handle(client, &picked, Options::default())
+    }));
+    match result {
+        Ok(Ok(handle)) => Box::into_raw(handle),
+        Ok(Err(message)) => {
+            set_last_error(message);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in rust-curl-impersonate".to_string());
+            std::ptr::null_mut()
+        }
+    }
 }
 
 thread_local! {

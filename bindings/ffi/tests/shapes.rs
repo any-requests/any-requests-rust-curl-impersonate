@@ -236,6 +236,16 @@ fn the_compile_time_guard_pins_every_exported_function() {
         "rci_form_boundary",
         // ABI 11
         "rci_option_keys",
+        // ABI 12
+        "rci_provider_list",
+        "rci_provider_remove",
+        "rci_provider_refresh",
+        "rci_provider_of",
+        "rci_libraries",
+        "rci_library_records",
+        "rci_library_version",
+        "rci_client_direct_queries",
+        "rci_client_new_from_pool",
     ];
     for name in exports {
         assert!(pinned.contains(&name), "build.rs did not pin `{name}`; the guard is incomplete");
@@ -262,6 +272,62 @@ fn the_detailed_response_shape_is_held() {
         assert!(fits(kind.as_str().unwrap(), &sample[key]), "rci_request_with_options.{key}");
     }
     assert_eq!(sample.as_object().unwrap().len(), expected.as_object().unwrap().len());
+}
+
+#[test]
+fn the_provider_list_shape_is_held() {
+    let sample = serde_json::json!({"providers":[
+        {"id":"builtin","description":"","priority":0,"records":312,"overrides":[]}
+    ]});
+    assert_shape("rci_provider_list", &sample);
+}
+
+#[test]
+fn a_removed_provider_answers_an_empty_object() {
+    let sample = serde_json::json!({});
+    assert_shape("rci_provider_remove", &sample);
+}
+
+#[test]
+fn a_provider_refresh_reports_what_reloaded() {
+    let sample = serde_json::json!({"refreshed":[],"errors":[]});
+    assert_shape("rci_provider_refresh", &sample);
+}
+
+#[test]
+fn a_provider_owner_reports_where_a_name_came_from() {
+    let sample = serde_json::json!({"id":"builtin","description":"","priority":0,"records":312,"overrides":[]});
+    assert_shape("rci_provider_of", &sample);
+}
+
+#[test]
+fn the_library_catalogue_shapes_are_held() {
+    let libraries = serde_json::json!({"libraries":["webkit","webkit-macos"]});
+    assert_shape("rci_libraries", &libraries);
+
+    let records = serde_json::json!({
+        "library": "webkit",
+        "versions": ["27.0", "26.0"],
+        "entries": [
+            {"name":"safari270","version":"27.0","library":"webkit","preset":true},
+            {"name":"webkit-macos-18.4","version":"18.4","library":"webkit","preset":false}
+        ]
+    });
+    assert_shape("rci_library_records", &records);
+
+    let version = serde_json::json!({
+        "library": "webkit", "version": "17.5", "name": "tlsclient_ios_safari18",
+        "covering_versions": ["15.5", "18.0"]
+    });
+    assert_shape("rci_library_version", &version);
+}
+
+#[test]
+fn direct_queries_and_a_loaded_provider_shape_are_held() {
+    let queries = serde_json::json!({"names":["example.com"]});
+    assert_shape("rci_client_direct_queries", &queries);
+    let loaded = serde_json::json!({"provider":"user-1","records":1,"names":["abi_test_record"]});
+    assert_shape("rci_load_fingerprints", &loaded);
 }
 
 #[test]

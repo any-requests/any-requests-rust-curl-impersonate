@@ -30,8 +30,8 @@ unsafe fn take_raw(pointer: *mut i8) -> String {
 }
 
 #[test]
-fn abi_version_is_eleven() {
-    assert_eq!(rci_version(), 11);
+fn abi_version_is_twelve() {
+    assert_eq!(rci_version(), 12);
 }
 
 #[test]
@@ -185,11 +185,15 @@ fn loading_a_document_registers_a_record() {
     // so reading past its end would hand the parser trailing garbage.
     let document = CString::new(document).expect("no NUL in the document");
     let reply = unsafe { take(rci_load_fingerprints(document.as_ptr())) };
-    assert_eq!(
-        reply.as_object().map(|object| object.len()),
-        Some(0),
-        "empty object on success: {reply}"
+    // ABI 12: the reply names the provider the document landed in and the
+    // records it contributed, so a caller can undo exactly this registration
+    // (`rci_provider_remove`) instead of guessing an id from a list.
+    assert!(
+        reply["provider"].as_str().is_some_and(|id| id.starts_with("user-")),
+        "provider id: {reply}"
     );
+    assert_eq!(reply["records"], 1, "one record was added: {reply}");
+    assert_eq!(reply["names"], serde_json::json!(["abi_test_record"]), "names: {reply}");
 
     let info = unsafe { take(rci_profile_info(c"abi_test_record".as_ptr())) };
     assert_eq!(info["wire"], "chrome150");
@@ -11022,4 +11026,179 @@ fn http3_binds_the_udp_socket_to_the_handle_local_address() {
         std::net::IpAddr::from([127, 0, 0, 4]),
         "the HTTP/3 UDP socket left from {peer}, not the handle's local_address"
     );
+}
+
+// ---------------------------------------------------------------------------
+// ABI 12: provider lifecycle, library catalogue, session evidence, pools
+// ---------------------------------------------------------------------------
+
+/// The provider the embedded library registered, plus a user one: the list is
+/// the only way a caller learns an id to pass to `rci_provider_remove`.
+#[test]
+fn the_provider_list_names_the_builtin_and_user_providers() {
+    let list = unsafe { take(rci_provider_list()) };
+    let providers = list["providers"].as_array().expect("providers is an array");
+    let builtin = providers.iter().find(|entry| entry["id"] == "builtin").expect("the built-in provider is listed");
+    assert_eq!(builtin["priority"], 0, "the built-in provider has its own priority: {builtin}");
+    assert!(
+        builtin["records"].as_u64().unwrap() > 0,
+        "the built-in provider supplies records: {builtin}"
+    );
+    assert!(builtin["overrides"].as_array().is_some(), "overrides is a list even when empty");
+    for entry in providers {
+        assert!(entry["id"].as_str().is_some(), "every provider has an id: {entry}");
+        assert!(entry["priority"].is_i64(), "every provider has a priority: {entry}");
+        assert!(entry["records"].is_u64(), "every provider has a record count: {entry}");
+    }
+}
+
+#[test]
+fn a_loaded_provider_can_be_found_and_removed() {
+    let document = cstr(
+        r#"{"fingerprints":[{"name":"abi_provider_test","family":"test","platform":"linux","extends":"chrome150","source":"abi test"}]}"#,
+    );
+    let loaded = unsafe { take(rci_load_fingerprints(document.as_ptr())) };
+    let id = loaded["provider"].as_str().expect("the load reply names its provider").to_string();
+
+    // `rci_provider_of` names the provider that now supplies the record: a
+    // user provider outranks the embedded library.
+    let owner = unsafe { take(rci_provider_of(c"abi_provider_test".as_ptr())) };
+    assert_eq!(owner["id"], id, "the record resolves to the provider that just added it: {owner}");
+
+    // Removing it takes the name back out of the merged view.
+    let removed = unsafe { take(rci_provider_remove(cstr(&id).as_ptr())) };
+    assert_eq!(
+        removed.as_object().map(|object| object.len()),
+        Some(0),
+        "empty object on success: {removed}"
+    );
+    assert!(
+        unsafe { take(rci_provider_of(c"abi_provider_test".as_ptr())) }["error"].is_string(),
+        "the name no longer resolves"
+    );
+
+    // A second removal, or the embedded library, is an error that says which.
+    let gone = unsafe { take(rci_provider_remove(cstr(&id).as_ptr())) };
+    assert_eq!(gone["kind"], "unknown_provider", "removing an unknown provider: {gone}");
+    let builtin = unsafe { take(rci_provider_remove(c"builtin".as_ptr())) };
+    assert_eq!(
+        builtin["kind"], "builtin_locked",
+        "the embedded library cannot be removed: {builtin}"
+    );
+}
+
+#[test]
+fn refreshing_providers_reports_each_one() {
+    let reply = unsafe { take(rci_provider_refresh()) };
+    let refreshed = reply["refreshed"].as_array().expect("refreshed is a list");
+    assert!(
+        !refreshed.iter().any(|id| id == "builtin"),
+        "the embedded library is not reloaded: {reply}"
+    );
+    for id in refreshed {
+        assert!(
+            id.as_str().is_some_and(|id| id.starts_with("user-")),
+            "only user providers reload: {reply}"
+        );
+    }
+    assert_eq!(
+        reply["errors"].as_array().map(|list| list.len()),
+        Some(0),
+        "nothing failed: {reply}"
+    );
+}
+
+#[test]
+fn rci_libraries_names_every_request_library() {
+    let libraries = unsafe { take(rci_libraries()) };
+    let names = libraries["libraries"].as_array().expect("libraries is an array");
+    assert!(names.iter().any(|name| name == "webkit"), "webkit is a library: {libraries}");
+    assert!(
+        names.iter().any(|name| name == "webkit-macos"),
+        "webkit-macos is a library: {libraries}"
+    );
+    // A record without a `library` field is not a library name.
+    assert!(
+        !names.iter().any(|name| name.as_str() == Some("")),
+        "no empty library name: {libraries}"
+    );
+}
+
+#[test]
+fn a_library_lists_its_versions_entries_and_bounds() {
+    let records = unsafe { take(rci_library_records(c"webkit".as_ptr())) };
+    assert_eq!(records["library"], "webkit", "the reply echoes the library: {records}");
+    let versions = records["versions"].as_array().expect("versions is an array");
+    assert!(!versions.is_empty(), "webkit has captures: {records}");
+    // Captures only: `versions` lists the captures' versions, so it starts at
+    // the newest capture (26.0); newer presets (`safari270_ios` at 27.0)
+    // appear in `entries`, which carries the presets too.
+    assert_eq!(versions[0], "26.0", "the newest webkit capture is 26.0: {records}");
+    let entries = records["entries"].as_array().expect("entries is an array");
+    assert!(
+        entries.iter().any(|entry| entry["name"] == "safari270_ios" && entry["preset"] == true && entry["version"] == "27.0"),
+        "the newest Safari preset is listed: {records}"
+    );
+    assert!(
+        entries.iter().any(|entry| entry["preset"] == false && entry["version"] == "16.0"),
+        "a capture entry: {records}"
+    );
+
+    // A version between two captures of the same shape resolves to the newer
+    // capture, and `covering_versions` says which captures share its ClientHello.
+    let version = unsafe { take(rci_library_version(c"webkit".as_ptr(), c"17.5".as_ptr())) };
+    assert!(version["name"].as_str().is_some(), "17.5 is covered: {version}");
+    assert!(!version["covering_versions"].as_array().unwrap().is_empty(), "{version}");
+
+    // A version nothing covers names no record, and says so without an error.
+    let missing = unsafe { take(rci_library_version(c"webkit".as_ptr(), c"99.0".as_ptr())) };
+    assert!(
+        missing["covering_versions"].as_array().is_some(),
+        "an uncovered version is not an error: {missing}"
+    );
+
+    // An unknown library is an error the binding can raise.
+    let unknown = unsafe { take(rci_library_records(c"nope".as_ptr())) };
+    assert!(unknown["error"].as_str().is_some(), "{unknown}");
+}
+
+#[test]
+fn a_client_can_be_built_from_a_version_pool() {
+    // `newest` picks the newest entry; `webkit`'s newest is the Safari 27.0 preset.
+    let client = rci_client_new_from_pool(c"webkit".as_ptr(), c"newest".as_ptr(), std::ptr::null(), std::ptr::null());
+    assert!(
+        !client.is_null(),
+        "{}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    let profile = unsafe { take_raw(rci_client_profile(client)) };
+    assert!(!profile.is_empty(), "the pool client reports its profile");
+    rci_client_free(client);
+
+    // A range no entry can satisfy is a construction failure, not a panic.
+    let none = rci_client_new_from_pool(c"webkit".as_ptr(), c"newest".as_ptr(), c"90.0".as_ptr(), std::ptr::null());
+    assert!(none.is_null(), "an empty pool returns NULL");
+    unsafe {
+        let error = CStr::from_ptr(rci_last_error()).to_string_lossy();
+        assert!(error.contains("no candidates"), "{error}");
+        // A rule the ABI does not know is rejected before a client is built.
+        let bad = rci_client_new_from_pool(c"webkit".as_ptr(), c"sideways".as_ptr(), std::ptr::null(), std::ptr::null());
+        assert!(bad.is_null());
+        let error = CStr::from_ptr(rci_last_error()).to_string_lossy();
+        assert!(error.contains("rule"), "{error}");
+    }
+}
+
+#[test]
+fn direct_queries_reports_what_the_system_resolver_saw() {
+    // A handle that never resolved anything has an empty list, not null.
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    assert!(!handle.is_null());
+    let queries = unsafe { take(rci_client_direct_queries(handle)) };
+    assert_eq!(
+        queries["names"],
+        serde_json::json!([]),
+        "a fresh handle resolved nothing: {queries}"
+    );
+    rci_client_free(handle);
 }

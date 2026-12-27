@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "abi": 11,
+  "abi": 12,
   "functions": {
     "rci_client_activity": {
       "returns": "char *",
@@ -27,6 +27,14 @@
       "since": 5,
       "added": "2026-12-04"
     },
+    "rci_client_direct_queries": {
+      "returns": "char *",
+      "params": [
+        "RciClient *"
+      ],
+      "since": 12,
+      "added": "2026-12-28"
+    },
     "rci_client_free": {
       "returns": "void",
       "params": [
@@ -50,6 +58,17 @@
       ],
       "since": 1,
       "added": "2026-11-12"
+    },
+    "rci_client_new_from_pool": {
+      "returns": "RciClient *",
+      "params": [
+        "const char *",
+        "const char *",
+        "const char *",
+        "const char *"
+      ],
+      "since": 12,
+      "added": "2026-12-28"
     },
     "rci_client_new_with_options": {
       "returns": "RciClient *",
@@ -175,6 +194,29 @@
       "since": 1,
       "added": "2026-11-12"
     },
+    "rci_libraries": {
+      "returns": "char *",
+      "params": [],
+      "since": 12,
+      "added": "2026-12-28"
+    },
+    "rci_library_records": {
+      "returns": "char *",
+      "params": [
+        "const char *"
+      ],
+      "since": 12,
+      "added": "2026-12-28"
+    },
+    "rci_library_version": {
+      "returns": "char *",
+      "params": [
+        "const char *",
+        "const char *"
+      ],
+      "since": 12,
+      "added": "2026-12-28"
+    },
     "rci_load_fingerprints": {
       "returns": "char *",
       "params": [
@@ -213,6 +255,34 @@
       ],
       "since": 6,
       "added": "2026-12-04"
+    },
+    "rci_provider_list": {
+      "returns": "char *",
+      "params": [],
+      "since": 12,
+      "added": "2026-12-28"
+    },
+    "rci_provider_of": {
+      "returns": "char *",
+      "params": [
+        "const char *"
+      ],
+      "since": 12,
+      "added": "2026-12-28"
+    },
+    "rci_provider_refresh": {
+      "returns": "char *",
+      "params": [],
+      "since": 12,
+      "added": "2026-12-28"
+    },
+    "rci_provider_remove": {
+      "returns": "char *",
+      "params": [
+        "const char *"
+      ],
+      "since": 12,
+      "added": "2026-12-28"
     },
     "rci_request": {
       "returns": "char *",

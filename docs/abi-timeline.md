@@ -4,8 +4,8 @@
 `bindings/ffi/abi-lock.json` 生成，**不要手改**；CI 会对照锁文件检查它是否过期。
 它记录每个 `rci_*` 导出函数是在哪个 ABI 版本、哪一天进入公共契约的。
 
-- 当前 ABI 版本：**11**
-- 已冻结函数：**52** 个
+- 当前 ABI 版本：**12**
+- 已冻结函数：**61** 个
 - 规则：已发布的函数签名与返回 JSON 形状不可变更；新能力只能以新函数加入。
 
 ## ABI 1 — 2026-11-12（7 个函数）
@@ -119,3 +119,17 @@
 | 函数 | 返回值 | 参数 |
 |---|---|---|
 | `rci_option_keys` | `char *` | `void` |
+
+## ABI 12 — 2026-12-28（9 个函数）
+
+| 函数 | 返回值 | 参数 |
+|---|---|---|
+| `rci_client_direct_queries` | `char *` | `RciClient *` |
+| `rci_client_new_from_pool` | `RciClient *` | `const char *, const char *, const char *, const char *` |
+| `rci_libraries` | `char *` | `void` |
+| `rci_library_records` | `char *` | `const char *` |
+| `rci_library_version` | `char *` | `const char *, const char *` |
+| `rci_provider_list` | `char *` | `void` |
+| `rci_provider_of` | `char *` | `const char *` |
+| `rci_provider_refresh` | `char *` | `void` |
+| `rci_provider_remove` | `char *` | `const char *` |
