@@ -509,8 +509,8 @@ fn parse_client_hello(record: &[u8]) -> ClientHello {
     let size = u16::from_be_bytes([hello[pos], hello[pos + 1]]) as usize;
     pos += 2;
     let mut ciphers = Vec::new();
-    for chunk in hello[pos..pos + size].chunks_exact(2) {
-        ciphers.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+    for chunk in hello[pos..pos + size].as_chunks::<2>().0 {
+        ciphers.push(u16::from_be_bytes(*chunk));
     }
     pos += size;
     pos += 1 + hello[pos] as usize; // compression methods
@@ -526,8 +526,8 @@ fn parse_client_hello(record: &[u8]) -> ClientHello {
         extensions.push(kind);
         if kind == 13 && payload.len() >= 2 {
             let size = u16::from_be_bytes([payload[0], payload[1]]) as usize;
-            for chunk in payload[2..2 + size].chunks_exact(2) {
-                sigalgs.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+            for chunk in payload[2..2 + size].as_chunks::<2>().0 {
+                sigalgs.push(u16::from_be_bytes(*chunk));
             }
         }
         pos += 4 + len;
