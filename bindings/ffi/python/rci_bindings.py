@@ -2531,8 +2531,9 @@ class Response:
 
     @property
     def elapsed(self) -> Any:
-        """curl_cffi's `Response.elapsed`: a `timedelta`, 0 when the call did
-        not report one (only `rci_request_with_options` reports `elapsed_ms`)."""
+        """curl_cffi's `Response.elapsed`: a `timedelta`. Every buffered entry
+        reports `elapsed_ms` since ABI 13, so this is never a stand-in zero
+        for a completed response."""
         import datetime
 
         return datetime.timedelta(milliseconds=int(self.raw.get("elapsed_ms", 0)))
