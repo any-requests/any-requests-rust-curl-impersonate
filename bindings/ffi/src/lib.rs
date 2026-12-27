@@ -32,7 +32,7 @@ use rust_curl_impersonate::{redirect, Method, Profile, Version};
 
 /// ABI version reported by [`rci_version`]. Bump when a signature or an
 /// ownership rule changes.
-const ABI_VERSION: u32 = 12;
+const ABI_VERSION: u32 = 13;
 
 // The C ABI is append-only, and these pins make that a compile-time fact.
 //
@@ -588,6 +588,29 @@ fn call_head_callback(
     let url_c = CString::new(url).unwrap_or_default();
     let headers_c = CString::new(serde_json::to_string(headers).unwrap_or_else(|_| "[]".to_string())).unwrap_or_default();
     head(userdata, status, version_c.as_ptr(), url_c.as_ptr(), headers_c.as_ptr());
+}
+
+/// The statistics a streamed reply reports (ABI 13): the same six keys the
+/// buffered entries carry, counted while the body is handed to the caller
+/// instead of after it has been buffered.
+///
+/// `response_size` is curl_cffi's `header_size + download_size`, and
+/// `redirect_count` counts the hops this exchange followed, not the handle's
+/// cumulative log.
+fn stream_statistics(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    started: &std::time::Instant,
+    header_size: usize,
+    download_size: usize,
+    upload_size: usize,
+    redirect_count: usize,
+) {
+    object.insert("elapsed_ms".to_string(), (started.elapsed().as_millis() as u64).into());
+    object.insert("download_size".to_string(), download_size.into());
+    object.insert("upload_size".to_string(), upload_size.into());
+    object.insert("header_size".to_string(), header_size.into());
+    object.insert("response_size".to_string(), (header_size + download_size).into());
+    object.insert("redirect_count".to_string(), redirect_count.into());
 }
 
 /// The fields a finished response contributes to the JSON object, read off a
@@ -2303,9 +2326,17 @@ pub extern "C" fn rci_request_stream(
                 if let Some((user, password)) = &auth {
                     request = request.basic_auth(user, Some(password));
                 }
+                // Sized before `body(payload)` moves the bytes away (ABI 13
+                // reports it in the streamed reply).
+                let upload_size = payload.len();
                 if !payload.is_empty() {
                     request = request.body(payload);
                 }
+                // ABI 13: the streamed reply reports the same statistics the
+                // buffered entries do, so the exchange is timed and its
+                // redirects counted from the point the request went out.
+                let redirects_before = handle.client.redirect_history().len();
+                let started = std::time::Instant::now();
                 // The guard covers the head and every chunk: a terminate while
                 // the body is arriving stops the stream, as curl's write
                 // callback returning non-zero does.
@@ -2317,6 +2348,7 @@ pub extern "C" fn rci_request_stream(
                 let status = response.status().as_u16();
                 let version = version_name(response.version());
                 let final_url = response.uri().to_string();
+                let header_size = header_bytes(status, version, response.headers());
                 let headers = collect_headers(response.headers());
                 *handle.last_headers.lock().expect("last headers") = headers.clone();
                 // ABI 11: the response's `Set-Cookie` fields, parsed by the
@@ -2325,11 +2357,13 @@ pub extern "C" fn rci_request_stream(
                 // attribute rows instead of re-splitting the header in its own
                 // language. Computed before the body is drained.
                 let cookies = response_cookies(&final_url, &headers);
+                let redirect_count = handle.client.redirect_history().len().saturating_sub(redirects_before);
                 if let Some(head) = head {
                     call_head_callback(head, userdata as *mut std::ffi::c_void, status, version, &final_url, &headers);
                 }
                 let mut body = response.bytes_stream();
                 use futures_util::StreamExt;
+                let mut received = 0usize;
                 loop {
                     // `terminate_guard` already selects on the notify latch,
                     // so each chunk read is itself an abort point.
@@ -2339,13 +2373,25 @@ pub extern "C" fn rci_request_stream(
                     };
                     let Some(next) = next else { break };
                     let bytes = next.map_err(|error| error.to_string())?;
+                    received += bytes.len();
                     if let Some(chunk) = chunk {
                         if chunk(userdata as *mut std::ffi::c_void, bytes.as_ptr(), bytes.len()) != 0 {
-                            return Ok(serde_json::json!({ "aborted": true }).to_string());
+                            // ABI 13: an aborted read still reports what it
+                            // transferred, so a caller can tell a stop after
+                            // 4 KB from one after 40.
+                            let mut object = serde_json::json!({ "aborted": true });
+                            if let Some(object) = object.as_object_mut() {
+                                stream_statistics(object, &started, header_size, received, upload_size, redirect_count);
+                            }
+                            return Ok(object.to_string());
                         }
                     }
                 }
-                Ok(serde_json::json!({ "cookies": cookies }).to_string())
+                let mut object = serde_json::json!({ "cookies": cookies });
+                if let Some(object) = object.as_object_mut() {
+                    stream_statistics(object, &started, header_size, received, upload_size, redirect_count);
+                }
+                Ok(object.to_string())
             })
         })
     }));
@@ -2749,6 +2795,11 @@ struct FetchedResponse {
     request_size: usize,
     /// The `Location` target a response that was not followed would take.
     redirect_url: Option<String>,
+    /// The peer's trailer fields. Only the HTTP/3 endpoint decodes a second
+    /// HEADERS block; the HTTP/1.1-or-2 transport hands back body bytes and
+    /// never exposes `Frame::trailers`, so that path reports an empty list
+    /// rather than a key a caller cannot trust.
+    trailers: Vec<(String, String)>,
     /// The verbose trace when the caller asked for one (`debug=True`).
     debug: Vec<String>,
 }
@@ -2863,6 +2914,9 @@ impl FetchedResponse {
                 object.insert("primary_port".to_string(), self.remote.map(|addr| addr.port()).into());
                 object.insert("local_ip".to_string(), self.local.map(|addr| addr.ip().to_string()).into());
                 object.insert("local_port".to_string(), self.local.map(|addr| addr.port()).into());
+                // ABI 13: the same key `rci_request_with_options` already
+                // reports, so the two response shapes are one key set.
+                object.insert("trailers".to_string(), serde_json::Value::Array(pair_rows(&self.trailers)));
             }
         }
         if let (Some(object), Some(fields)) = (object.as_object_mut(), body_fields(&self.bytes).as_object()) {
@@ -2893,13 +2947,16 @@ pub fn response_json(status: u16, version: Version, final_url: &str, headers: &[
         request: None,
         request_size: 0,
         redirect_url: None,
+        trailers: Vec::new(),
         debug: Vec::new(),
     }
     .json(&ResponseMeta {
         default_encoding: None,
         curl_infos: &[],
         used_proxy: false,
-        detailed: false,
+        // ABI 13: one response shape, so this sample carries the statistics
+        // too (all zero, which is what the shape test needs from it).
+        detailed: true,
         cached: false,
     })
 }
@@ -3415,6 +3472,9 @@ fn request_core(
                     request: sent,
                     request_size,
                     redirect_url,
+                    // The HTTP/1.1-or-2 transport never exposes the peer's
+                    // trailer block; see `FetchedResponse::trailers`.
+                    trailers: Vec::new(),
                     debug,
                     bytes: bytes.to_vec(),
                 };
@@ -3422,7 +3482,10 @@ fn request_core(
                     default_encoding: default_encoding.as_deref(),
                     curl_infos: &[],
                     used_proxy,
-                    detailed: false,
+                    // ABI 13: `rci_request` reports the same statistics
+                    // `rci_request_with_options` does, so a binding has one
+                    // response shape instead of two.
+                    detailed: true,
                     cached: false,
                 });
                 if let Some(key) = cache_key {
@@ -6921,6 +6984,9 @@ pub extern "C" fn rci_request_upload(
                     request: sent,
                     request_size,
                     redirect_url,
+                    // The HTTP/1.1-or-2 transport never exposes the peer's
+                    // trailer block; see `FetchedResponse::trailers`.
+                    trailers: Vec::new(),
                     debug,
                     bytes: bytes.to_vec(),
                 };
@@ -7121,6 +7187,9 @@ pub extern "C" fn rci_request_stream_with_options(
                 if let Some(referer) = &options.referer {
                     request = request.header(rust_curl_impersonate::header::REFERER, referer);
                 }
+                // Sized before `body(body)` moves the bytes away (ABI 13 reports
+                // it in the streamed reply).
+                let upload_size = body.len();
                 if !body.is_empty() {
                     request = request.body(body);
                 }
@@ -7128,6 +7197,10 @@ pub extern "C" fn rci_request_stream_with_options(
                     request = request.timeout(Duration::from_millis(ms));
                 }
                 let connect_bound = options.connect_timeout_ms.map(Duration::from_millis);
+                // ABI 13: the streamed reply reports the same statistics the
+                // buffered entries do (see `rci_request_stream`).
+                let redirects_before = client.redirect_history().len();
+                let started = std::time::Instant::now();
                 // The guard covers the head and every chunk: a terminate while
                 // the body is arriving stops the stream.
                 let guarded_send = terminate_guard(handle, async {
@@ -7147,11 +7220,13 @@ pub extern "C" fn rci_request_stream_with_options(
                 let status = response.status().as_u16();
                 let version = version_name(response.version());
                 let final_url = response.uri().to_string();
+                let header_size = header_bytes(status, version, response.headers());
                 let headers = collect_headers(response.headers());
                 *handle.last_headers.lock().expect("last headers") = headers.clone();
                 // ABI 11: the parsed `Set-Cookie` rows, as the buffered entry
                 // reports them (see `rci_request_stream`).
                 let cookies = response_cookies(&final_url, &headers);
+                let redirect_count = client.redirect_history().len().saturating_sub(redirects_before);
                 if let Some(head) = head {
                     call_head_callback(head, userdata as *mut std::ffi::c_void, status, version, &final_url, &headers);
                 }
@@ -7169,16 +7244,17 @@ pub extern "C" fn rci_request_stream_with_options(
                     };
                     let Some(next) = next else { break };
                     let bytes = next.map_err(|error| transport_error(&error))?;
+                    // The body arrived, so it counts toward the statistics and
+                    // whatever cap is about to be consulted.
+                    received += bytes.len() as u64;
                     // `max_filesize` in the streaming model: stop as soon as the
                     // cap is crossed, so a huge body never reaches the caller.
                     if let Some(cap) = options.max_filesize.or(snapshot.max_filesize).filter(|cap| *cap > 0) {
-                        received += bytes.len() as u64;
                         if received > cap {
                             return Err(format!("response body exceeds max_filesize ({cap})"));
                         }
                     }
                     if let Some(limit) = options.max_recv_speed.filter(|limit| *limit > 0) {
-                        received += bytes.len() as u64;
                         let owed = std::time::Duration::from_millis(received * 1000 / limit);
                         let took = rate_deadline.elapsed();
                         if owed > took {
@@ -7187,11 +7263,19 @@ pub extern "C" fn rci_request_stream_with_options(
                     }
                     if let Some(chunk) = chunk {
                         if chunk(userdata as *mut std::ffi::c_void, bytes.as_ptr(), bytes.len()) != 0 {
-                            return Ok(serde_json::json!({ "aborted": true }).to_string());
+                            let mut object = serde_json::json!({ "aborted": true });
+                            if let Some(object) = object.as_object_mut() {
+                                stream_statistics(object, &started, header_size, received as usize, upload_size, redirect_count);
+                            }
+                            return Ok(object.to_string());
                         }
                     }
                 }
-                Ok(serde_json::json!({ "cookies": cookies }).to_string())
+                let mut object = serde_json::json!({ "cookies": cookies });
+                if let Some(object) = object.as_object_mut() {
+                    stream_statistics(object, &started, header_size, received as usize, upload_size, redirect_count);
+                }
+                Ok(object.to_string())
             })
         })
     }));
@@ -7633,6 +7717,7 @@ fn request_with_options_inner(
                                     request: None,
                                     request_size: 0,
                                     redirect_url: history.first().map(|hop| hop["url"].as_str().unwrap_or_default().to_string()),
+                                    trailers: response.trailers.clone(),
                                     debug: Vec::new(),
                                 },
                                 used_proxy,
@@ -7867,6 +7952,9 @@ fn request_with_options_inner(
                     request: sent,
                     request_size,
                     redirect_url,
+                    // The HTTP/1.1-or-2 transport never exposes the peer's
+                    // trailer block; see `FetchedResponse::trailers`.
+                    trailers: Vec::new(),
                     debug,
                     bytes: bytes.to_vec(),
                 };
@@ -9491,6 +9579,7 @@ mod helper_tests {
             request: None,
             request_size: 40,
             redirect_url: Some("https://example.com/next".to_string()),
+            trailers: Vec::new(),
             debug: Vec::new(),
         }
     }

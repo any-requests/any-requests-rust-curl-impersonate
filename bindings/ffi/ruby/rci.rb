@@ -20,7 +20,7 @@ require 'fiddle/import'
 require 'json'
 
 module RciSupport
-  ABI_VERSION = 11
+  ABI_VERSION = 13
 
   # A failure reported by the library: a NULL handle or an {"error": ...} reply.
   class Error < StandardError; end

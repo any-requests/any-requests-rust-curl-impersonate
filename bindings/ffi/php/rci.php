@@ -15,7 +15,7 @@
  * point: PHP is the one language where the declarations are hand-held.
  */
 
-const RCI_ABI_VERSION = 11;
+const RCI_ABI_VERSION = 13;
 
 class RciError extends RuntimeException {}
 

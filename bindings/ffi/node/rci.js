@@ -23,7 +23,7 @@ const LIB_NAMES = {
   win32: 'rust_curl_impersonate_ffi.dll',
   linux: 'librust_curl_impersonate_ffi.so',
 };
-const ABI_VERSION = 11;
+const ABI_VERSION = 13;
 
 function libraryName() {
   return LIB_NAMES[process.platform] || LIB_NAMES.linux;

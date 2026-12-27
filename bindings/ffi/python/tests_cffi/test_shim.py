@@ -161,6 +161,26 @@ def test_stream_true_yields_the_body(session):
     assert b"".join(reply.iter_content()) == b"hello from rust-curl-impersonate"
 
 
+def test_the_statistics_are_the_same_whether_streamed_or_buffered(session):
+    """ABI 13: `elapsed_ms`/`response_size` on both `stream=True` and `False`.
+
+    Before ABI 13 a streamed reply reported only cookies/aborted, so a
+    `stream=True` caller's `response.elapsed` was zero and `response_size`
+    under-reported the header block. Both paths now report the same six
+    counters.
+    """
+    buffered = session.get(BASE + "/index.html")
+    streamed = session.get(BASE + "/index.html", stream=True)
+    for reply in (buffered, streamed):
+        assert reply.elapsed_ms >= 0
+        assert reply.download_size == len(b"hello from rust-curl-impersonate")
+        assert reply.header_size > 0
+        # curl_cffi's spelling: the header block plus the body.
+        assert reply.response_size == reply.header_size + reply.download_size
+        assert reply.elapsed.total_seconds() >= 0
+    assert streamed.download_size == buffered.download_size
+
+
 def test_the_module_level_helpers():
     reply = requests.get(BASE + "/index.html", impersonate="chrome150")
     assert reply.status_code == 200

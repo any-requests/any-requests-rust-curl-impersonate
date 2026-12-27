@@ -131,7 +131,7 @@ def expect(label, value):
 
 
 print("abi version:", lib.rci_version())
-check("abi version is 11", lib.rci_version() == 11)
+check("abi version is 13", lib.rci_version() == 13)
 
 targets = take(lib.rci_targets())
 expect("48 targets", len(targets) == 48)
@@ -363,7 +363,7 @@ document = json.dumps(
     }
 )
 registry = take(lib.rci_load_fingerprints(document.encode()))
-check("load_fingerprints ok", registry == {})
+check("load_fingerprints names the provider", isinstance(registry.get("provider"), str) and registry.get("records") == 1)
 info = take(lib.rci_profile_info(b"rci_smoke"))
 check("loaded record resolves", info.get("wire") == "chrome150")
 bad = take(lib.rci_load_fingerprints(b'[{"name":""}]'))
@@ -374,4 +374,4 @@ if failures:
     for label in failures:
         print(" -", label)
     sys.exit(1)
-print("\nall C ABI v11 checks passed")
+print("\nall C ABI v13 checks passed")

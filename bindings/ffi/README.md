@@ -92,7 +92,7 @@ member of the top-level module and of `Session`/`Response`/`WebSocket`/
 raise `NotImplementedError` (this project does not link libcurl) rather than
 pretending; `CurlOpt`/`CurlInfo`/`CurlECode` enumerate the codes the ABI accepts.
 
-## API (version 12, 61 functions)
+## API (version 13, 61 functions)
 
 The complete per-function reference — prototype, ownership, `options_json`
 keys, callback typedefs, and the JSON keys each call returns — is
@@ -112,12 +112,12 @@ kept current by CI. This table is the one-line summary.
 | `rci_profile_info(profile)` | family/platform/fidelity/http1_only/has_http3/deviation for one name |
 | `rci_client_new(profile)` | create a handle (runtime + client, 30 s timeout) |
 | `rci_client_new_with_options(profile, json)` | same, with timeout/proxy/headers/redirect/split-cookie/`insecure` settings |
-| `rci_request(handle, method, url, body, len)` | send one request |
-| `rci_request_with(handle, method, url, headers_json, body)` | send one request with per-request headers |
+| `rci_request(handle, method, url, body, body_len)` | one buffered request; since ABI 13 the reply carries the same `ok`/`reason`/`elapsed_ms`/sizes/peer address as `rci_request_with_options` |
+| `rci_request_with(handle, method, url, headers_json, body)` | send one request with per-request headers; the reply is the same document `rci_request` returns |
 | `rci_request_with_options(handle, method, url, options_json)` | one request with query params, JSON/form bodies, Basic auth, timeout, redirect override or HTTP/3, and `ok`/`reason`/`elapsed_ms`/sizes in the response |
 | `rci_get(profile, url)` | one-shot GET |
 | `rci_http3_get(profile, addr, host, path)` | GET over HTTP/3 with a profile that carries an H3 record |
-| `rci_request_stream(handle, method, url, headers_json, body, head, chunk, userdata)` | send one request, report the head once and the body per 64 KiB chunk |
+| `rci_request_stream(handle, method, url, headers_json, body, head, chunk, userdata)` | send one request, report the head once and the body per 64 KiB chunk; the reply carries `elapsed_ms`/`download_size`/`upload_size`/`header_size`/`response_size`/`redirect_count` (ABI 13) |
 | `rci_request_stream_with_options(handle, method, url, options_json, head, chunk, userdata)` | the same streaming model, carrying `rci_request_with_options`'s per-request options (ABI 7) |
 | `rci_cookie_header(handle, url, options_json)` | the `Cookie` header values curl_cffi would send (jar scoped, request cookies laid over, last-in-first-out wire order; ABI 8) |
 | `rci_form_boundary(profile, style)` | the multipart boundary the profile's browser would use (`------WebKitFormBoundary…` or `------geckoformboundary…`), so a binding that encodes a multipart body itself does not invent one; ABI 9 |

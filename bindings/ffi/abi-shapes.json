@@ -32,7 +32,18 @@
       "history": "array",
       "cookies": "array",
       "decoded_text": "string",
-      "body_base64": "string"
+      "body_base64": "string",
+      "elapsed_ms": "number",
+      "download_size": "number",
+      "upload_size": "number",
+      "header_size": "number",
+      "response_size": "number",
+      "redirect_count": "number",
+      "primary_ip": "string|null",
+      "primary_port": "number|null",
+      "local_ip": "string|null",
+      "local_port": "number|null",
+      "trailers": "array"
     },
     "rci_http3_get": {
       "status": "number",
@@ -52,7 +63,13 @@
     },
     "rci_request_stream": {
       "aborted": "boolean",
-      "cookies": "array"
+      "cookies": "array",
+      "elapsed_ms": "number",
+      "download_size": "number",
+      "upload_size": "number",
+      "header_size": "number",
+      "response_size": "number",
+      "redirect_count": "number"
     },
     "rci_websocket_recv": {
       "kind": "string",
@@ -130,7 +147,8 @@
       "debug": "array",
       "cookies": "array",
       "decoded_text": "string",
-      "body_base64": "string"
+      "body_base64": "string",
+      "trailers": "array"
     },
     "rci_request_upload": {
       "status": "number",
@@ -162,7 +180,8 @@
       "debug": "array",
       "cookies": "array",
       "decoded_text": "string",
-      "body_base64": "string"
+      "body_base64": "string",
+      "trailers": "array"
     },
     "rci_client_set_cookie": {},
     "rci_client_delete_cookies": {
@@ -170,7 +189,13 @@
     },
     "rci_request_stream_with_options": {
       "aborted": "boolean",
-      "cookies": "array"
+      "cookies": "array",
+      "elapsed_ms": "number",
+      "download_size": "number",
+      "upload_size": "number",
+      "header_size": "number",
+      "response_size": "number",
+      "redirect_count": "number"
     },
     "rci_cookie_header": {
       "headers": "array"

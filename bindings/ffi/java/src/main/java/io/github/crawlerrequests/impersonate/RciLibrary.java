@@ -25,7 +25,7 @@ import com.sun.jna.Pointer;
 public interface RciLibrary extends Library {
 
     /** ABI version reported by {@link #rci_version()}. */
-    int ABI_VERSION = 12;
+    int ABI_VERSION = 13;
 
     // -- version and library ------------------------------------------------
 

@@ -427,7 +427,11 @@ class Response:
         self.header_size = int(reply.get("header_size", 0) or 0)
         self.request_size = int(reply.get("request_size", 0) or 0)
         self.response_size = self.download_size + self.header_size
-        self.elapsed = timedelta(milliseconds=int(reply.get("elapsed_ms", 0) or 0))
+        # libcurl's `CURLINFO_TOTAL_TIME_T` in milliseconds; `elapsed` below is
+        # the same number as the `timedelta` curl_cffi reports. ABI 13 makes
+        # both available on every entry point, streamed or buffered.
+        self.elapsed_ms = int(reply.get("elapsed_ms", 0) or 0)
+        self.elapsed = timedelta(milliseconds=self.elapsed_ms)
         self.infos = dict(reply.get("infos") or {})
         self.default_encoding = encoding
         sent = reply.get("request")
@@ -900,6 +904,13 @@ class Session(_BaseSession):
                     # the response's jar is those rows rather than a re-split.
                     "cookies": streamed.raw.get("cookies"),
                 }
+                # ABI 13: the streamed reply reports the same size and timing
+                # counters the buffered one does, so `response.elapsed_ms` and
+                # `response_size` are populated under `stream=True` too.
+                for key in ("elapsed_ms", "download_size", "upload_size",
+                            "header_size", "response_size", "redirect_count"):
+                    if key in streamed.raw:
+                        reply[key] = streamed.raw[key]
                 response = self._response_class(reply, self._encoding())
                 response._chunks = chunks  # type: ignore[attr-defined]
                 response.iter_content = lambda chunk_size=None, decode_unicode=False: _iter_chunks(chunks, chunk_size)

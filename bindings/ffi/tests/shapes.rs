@@ -253,9 +253,11 @@ fn the_compile_time_guard_pins_every_exported_function() {
     assert_eq!(pinned.len(), exports.len(), "the guard pins a function rci.h does not export");
 }
 
-#[test]
-fn the_detailed_response_shape_is_held() {
-    let sample = serde_json::json!({
+/// The buffered entries' one response document: `rci_request`,
+/// `rci_request_with`, `rci_request_with_options`, `rci_request_poll` and
+/// `rci_request_upload` all report it (ABI 13 unified them).
+fn detailed_sample() -> Value {
+    serde_json::json!({
         "status": 200, "version": "HTTP/2.0", "url": "https://example.com/",
         "headers": [], "body": "ok", "body_is_text": true, "body_base64": "b2k=",
         "decoded_text": "ok",
@@ -266,12 +268,27 @@ fn the_detailed_response_shape_is_held() {
         "request": null, "request_size": 0, "redirect_url": null,
         "history": [], "text": null, "encoding": "utf-8", "cached": false,
         "infos": {}, "debug": [], "cookies": [], "trailers": []
-    });
+    })
+}
+
+#[test]
+fn the_detailed_response_shape_is_held() {
+    let sample = detailed_sample();
     let expected = &abi_shapes()["responses"]["rci_request_with_options"];
     for (key, kind) in expected.as_object().expect("a shape") {
         assert!(fits(kind.as_str().unwrap(), &sample[key]), "rci_request_with_options.{key}");
     }
     assert_eq!(sample.as_object().unwrap().len(), expected.as_object().unwrap().len());
+}
+
+/// ABI 13: the two buffered entries that used to report fewer keys now report
+/// the same document as `rci_request_with_options`, so a binding decodes one
+/// shape and not five.
+#[test]
+fn the_polled_and_uploaded_entries_share_the_detailed_shape() {
+    for function in ["rci_request_poll", "rci_request_upload", "rci_request"] {
+        assert_shape(function, &detailed_sample());
+    }
 }
 
 #[test]
@@ -369,12 +386,15 @@ fn the_websocket_frame_shape_is_held() {
 
 #[test]
 fn the_stream_abort_shape_is_held() {
-    // A completion is `{"cookies":[...]}` (ABI 11); an abort is
+    // A completion carries `{"cookies":[...]}`; an abort carries
     // `{"aborted":true}`. Both share the frozen shape, so the sample carries
-    // both keys.
-    let sample = serde_json::json!({"aborted": true, "cookies": []});
-    let expected = &abi_shapes()["responses"]["rci_request_stream"];
-    for (key, kind) in expected.as_object().expect("a shape") {
-        assert!(fits(kind.as_str().unwrap(), &sample[key]), "rci_request_stream.{key}");
+    // both keys, plus the six ABI 13 statistics each reply reports.
+    let sample = serde_json::json!({
+        "aborted": true, "cookies": [],
+        "elapsed_ms": 5, "download_size": 2, "upload_size": 0,
+        "header_size": 100, "response_size": 102, "redirect_count": 0
+    });
+    for function in ["rci_request_stream", "rci_request_stream_with_options"] {
+        assert_shape(function, &sample);
     }
 }

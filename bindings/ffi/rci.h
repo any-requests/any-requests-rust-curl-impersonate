@@ -5,9 +5,26 @@
  * response arrives. Strings returned by this library are owned by it and must
  * be released with rci_string_free.
  *
- * ABI version 12. `rci_version()` returns it. Every function present in
- * versions 1 to 11 keeps its signature and its JSON shape, so an older
- * caller keeps working. ABI 12 adds nine functions and widens one reply:
+ * ABI version 13. `rci_version()` returns it. Every function present in
+ * versions 1 to 12 keeps its signature and its JSON shape, so an older
+ * caller keeps working. ABI 13 adds no function and changes no prototype;
+ * it makes the response shape one shape:
+ *   - `rci_request` and `rci_request_with` report the same eleven statistics
+ *     `rci_request_with_options` does — `elapsed_ms`, `download_size`,
+ *     `upload_size`, `header_size`, `response_size`, `redirect_count`,
+ *     `primary_ip`, `primary_port`, `local_ip`, `local_port` and `trailers`.
+ *     A binding used to branch on which entry point it called to know whether
+ *     `response.elapsed_ms` existed; now every buffered entry carries it.
+ *   - the streamed entries (`rci_request_stream`,
+ *     `rci_request_stream_with_options`, `rci_http3_stream`) report the six
+ *     counters a streaming caller needs — `elapsed_ms`, `download_size`,
+ *     `upload_size`, `header_size`, `response_size` and `redirect_count` —
+ *     beside whatever else their reply already carried (`cookies`, or
+ *     `aborted`).
+ * Keys are added, never renamed or removed, so a caller that ignored them
+ * before is unaffected.
+ *
+ * ABI version 12 details:
  *   - `rci_libraries`, `rci_library_records`, `rci_library_version` and
  *     `rci_client_new_from_pool` expose the catalogue the Rust side already
  *     has: which request libraries exist, the versions each was captured at,
@@ -442,7 +459,21 @@ char *rci_client_reset_terminate(RciClient *handle);
  *    "encoding":"utf-8",   charset used for "text",
  *    "cached":false,       true when served from the handle's "cache",
  *    "infos":{},           values for the CURLINFO_* codes a request asked for,
- *    "debug":[]}           verbose trace when "debug" is on
+ *    "debug":[],           verbose trace when "debug" is on,
+ *    "elapsed_ms":120,     ABI 13: wall time from send to the last body byte,
+ *    "download_size":538,  body bytes received,
+ *    "upload_size":0,      request body bytes sent,
+ *    "header_size":182,    response head bytes (curl's CURLINFO_HEADER_SIZE),
+ *    "response_size":720,  "header_size"+"download_size" (curl_cffi's spelling),
+ *    "redirect_count":0,   the redirects this request followed,
+ *    "primary_ip":null,    peer address, "ip:port"'s parts (null when unknown),
+ *    "primary_port":null,
+ *    "local_ip":null,      local socket address, same rule,
+ *    "local_port":null,
+ *    "trailers":[]}        peer trailers; non-empty only over HTTP/3, whose
+ *                          endpoint decodes a second HEADERS block
+ *   (the last eleven are ABI 13 and are the same keys
+ *    rci_request_with_options reports, so a binding has one response shape).
  * A body that is not valid UTF-8 is returned as lowercase hex with
  * "body_is_text":false. On failure the object is {"error":"..."}.
  * Free the returned string with rci_string_free. */
@@ -455,7 +486,8 @@ char *rci_request(RciClient *handle,
 
 /* Like rci_request, with extra headers for this one request.
  * `headers_json` is a JSON array of [name, value] pairs, NULL or "" for none.
- * `body` is a NUL-terminated UTF-8 string, NULL for no body. */
+ * `body` is a NUL-terminated UTF-8 string, NULL for no body. The reply is the
+ * same document rci_request returns, statistics included. */
 /* @since ABI 2 (2026-11-25) */
 char *rci_request_with(RciClient *handle,
                        const char *method,
@@ -473,7 +505,10 @@ char *rci_request_with(RciClient *handle,
  * Returns {"cookies":[...]} when the response completed (the response's
  * Set-Cookie fields parsed by the library's RFC 6265 code, the same objects
  * rci_request_with_options reports), {"aborted":true} when the chunk
- * callback asked to stop, or {"error":"..."}. Redirects are followed before
+ * callback asked to stop, or {"error":"..."}. Either way the object also
+ * carries the six statistics a streaming caller needs (ABI 13):
+ * "elapsed_ms", "download_size", "upload_size", "header_size",
+ * "response_size" and "redirect_count". Redirects are followed before
  * `head` runs, so the reported status and URL are those of the final
  * response. Free the returned string with rci_string_free. */
 /* @since ABI 3 (2026-12-03) */
@@ -495,7 +530,8 @@ char *rci_request_stream(RciClient *handle, const char *method, const char *url,
  *
  * Returns {"cookies":[...]} when the response completed (the parsed
  * Set-Cookie rows, as above), {"aborted":true} when `chunk` asked to stop (its
- * `head` already ran), or {"error":"..."}. */
+ * `head` already ran), or {"error":"..."}; each of the first two also carries
+ * the same six ABI 13 statistics rci_request_stream reports. */
 /* @since ABI 7 (2026-12-06) */
 char *rci_request_stream_with_options(RciClient *handle, const char *method,
                                       const char *url, const char *options_json,
@@ -531,7 +567,9 @@ char *rci_http3_get(const char *profile,
  * `headers_json` ([[name,value],...] or NULL) and `body` (NUL-terminated, or
  * NULL) are the request. Returns the ordinary response JSON after the stream
  * finishes (including the response's parsed `cookies`, which also reach the
- * handle's jar); a non-zero `chunk` return aborts the read as an error. */
+ * handle's jar, and the ABI 13 statistics
+ * `elapsed_ms`/`download_size`/`upload_size`/`header_size`/`response_size`/
+ * `redirect_count`); a non-zero `chunk` return aborts the read as an error. */
 /* @since ABI 5 (2026-12-04) */
 char *rci_http3_stream(RciClient *handle,
                        const char *addr,

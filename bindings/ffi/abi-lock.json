@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "abi": 12,
+  "abi": 13,
   "functions": {
     "rci_client_activity": {
       "returns": "char *",

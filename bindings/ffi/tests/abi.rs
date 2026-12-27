@@ -30,8 +30,8 @@ unsafe fn take_raw(pointer: *mut i8) -> String {
 }
 
 #[test]
-fn abi_version_is_twelve() {
-    assert_eq!(rci_version(), 12);
+fn abi_version_is_thirteen() {
+    assert_eq!(rci_version(), 13);
 }
 
 #[test]
@@ -2212,6 +2212,12 @@ fn the_per_request_redirect_switch_and_safe_mode() {
     let detailed = unsafe { take(rci_request_with_options(handle, c"GET".as_ptr(), url.as_ptr(), c"{}".as_ptr())) };
     assert_eq!(detailed["redirect_count"], 1, "{detailed}");
     assert_eq!(detailed["history"].as_array().unwrap().len(), 1, "{detailed}");
+    // ABI 13: rci_request reports the same statistics, so its own redirect
+    // count agrees with `history` without a second call.
+    assert_eq!(reply["redirect_count"], 1, "{reply}");
+    assert_eq!(reply["trailers"], serde_json::json!([]), "{reply}");
+    assert!(reply["header_size"].as_u64().is_some_and(|size| size > 0), "{reply}");
+    assert!(reply["response_size"].as_u64().is_some_and(|size| size > 0), "{reply}");
     // And a second request on the same handle starts with an empty history.
     let plain = unsafe {
         take(rci_request_with_options(
@@ -2414,6 +2420,25 @@ fn stream_reports_the_head_then_every_chunk() {
     assert_eq!(capture.heads[0].0, 200);
     assert!(capture.heads[0].3.contains("content-type"), "{}", capture.heads[0].3);
     assert!(!capture.chunks.is_empty(), "the chunk callback ran");
+    // ABI 13: a streamed reply reports the same size and timing counters the
+    // buffered entries do, so `stream=True` no longer loses them.
+    for key in [
+        "elapsed_ms",
+        "download_size",
+        "upload_size",
+        "header_size",
+        "response_size",
+        "redirect_count",
+    ] {
+        assert!(result[key].is_u64(), "a completed stream reports `{key}`: {result}");
+    }
+    assert_eq!(result["download_size"].as_u64(), Some(capture.chunks.len() as u64), "{result}");
+    assert_eq!(result["upload_size"].as_u64(), Some(0), "{result}");
+    assert_eq!(result["redirect_count"].as_u64(), Some(0), "{result}");
+    assert!(
+        result["response_size"].as_u64().unwrap() >= result["download_size"].as_u64().unwrap(),
+        "{result}"
+    );
     rci_client_free(handle);
 }
 
@@ -2438,6 +2463,22 @@ fn a_chunk_callback_can_abort_the_transfer() {
         ))
     };
     assert_eq!(reply["aborted"], true, "{reply}");
+    // An aborted read still reports how much arrived before the stop, so a
+    // binding can tell a partial download from nothing at all.
+    for key in [
+        "elapsed_ms",
+        "download_size",
+        "upload_size",
+        "header_size",
+        "response_size",
+        "redirect_count",
+    ] {
+        assert!(reply[key].is_u64(), "an aborted stream reports `{key}`: {reply}");
+    }
+    assert!(
+        reply["response_size"].as_u64().unwrap() >= reply["download_size"].as_u64().unwrap(),
+        "{reply}"
+    );
     rci_client_free(handle);
 }
 
