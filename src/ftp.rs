@@ -136,6 +136,11 @@ impl FtpClient {
             .await
             .map_err(|_| wreq::Error::builder("FTP control connect timed out"))?
             .map_err(|error| wreq::Error::builder(format!("FTP control connect: {error}")))?;
+        // The control peer is the host EPSV names a port for. Re-using it
+        // keeps the data connection on the same address family the control
+        // channel reached (a host that resolves to both ::1 and 127.0.0.1
+        // must not silently move the transfer to the other one).
+        let control_peer = tcp.peer_addr().ok();
 
         let mut control = Channel::new(Box::new(tcp));
 
@@ -184,7 +189,7 @@ impl FtpClient {
         // with 150. Only after that does the server accept the data connection
         // (and, for FTPS, its TLS handshake), so the handshake waits for the
         // 150 rather than blocking the server.
-        let data = open_data(&mut control, &self).await?;
+        let data = open_data(&mut control, &self, control_peer).await?;
         let retr = control.command(&format!("RETR {}", file_name(&self.path))).await?;
         if retr.code != 150 && retr.code != 125 {
             return Err(wreq::Error::builder(format!("RETR was not accepted: {}", retr.text)));
@@ -269,12 +274,17 @@ fn take_stream(channel: Channel) -> Box<dyn AsyncReadWrite> {
 }
 
 /// Ask for passive mode (`EPSV`, falling back to `PASV`), then connect.
-async fn open_data(control: &mut Channel, config: &FtpClient) -> crate::Result<DataChannel> {
-    let (address, extended) = match control.command("EPSV").await {
+async fn open_data(control: &mut Channel, config: &FtpClient, control_peer: Option<SocketAddr>) -> crate::Result<DataChannel> {
+    let (address, _extended) = match control.command("EPSV").await {
         Ok(reply) if reply.code == 229 => {
-            // EPSV gives the port only; the address is the control host.
+            // EPSV gives the port only; the address is the control host's, and
+            // the control peer pins which of that host's addresses to use.
             let port = parse_epsv(&reply.text)?;
-            (resolve_data_addr(&config.host, port).await?, true)
+            let address = match control_peer {
+                Some(peer) => SocketAddr::new(peer.ip(), port),
+                None => resolve_data_addr(&config.host, port).await?,
+            };
+            (address, true)
         }
         _ => match control.command("PASV").await {
             Ok(reply) if reply.code == 227 => (parse_pasv(&reply.text, &config.host)?, false),
@@ -291,7 +301,6 @@ async fn open_data(control: &mut Channel, config: &FtpClient) -> crate::Result<D
         .await
         .map_err(|_| wreq::Error::builder("FTP data connect timed out"))?
         .map_err(|error| wreq::Error::builder(format!("FTP data connect on {address}: {error}")))?;
-    let _ = extended;
     Ok(DataChannel::Pending(tcp))
 }
 
