@@ -70,7 +70,7 @@ python3 bindings/ffi/python/demo.py chrome150 https://tls.peet.ws/api/all
 ```
 
 Python `ctypes` demo 返回 HTTP 200、`h2`、`Chrome/150.0.0.0` 的 UA 与 JA4。
-`rci.h` 是契约；C ABI 版本为 11，所有 v1 调用方保持可用。
+`rci.h` 是契约；C ABI 版本为 13，所有 v1 调用方保持可用。
 
 ## 用法
 
@@ -526,25 +526,32 @@ btls-sys 会读取，本 crate 的 `build.rs` 再从生成的 bindings 里探测
 ## 其他语言
 
 仓库内的 `bindings/ffi` 把本 crate 暴露成 C ABI 共享库（`cdylib` + `rci.h`），
-Python/Node/Go/Java/C++ 等都可以直接链接。ABI 版本为 **11**，共 **52 个函数**——
+Python/Node/Go/Java/C++ 等都可以直接链接。ABI 版本为 **13**，共 **61 个函数**——
 封装作者按图索骥的逐函数完整参考是 [docs/native-api.md](docs/native-api.md)，
 它由 `rci.h`、`abi-lock.json`、`abi-shapes.json` 与 Rust 文档注释生成，CI 保证不落后。
 
 | 分组 | 函数 |
 |---|---|
-| 库信息 | `rci_version()`、`rci_targets()`、`rci_profiles()`、`rci_profile_info(profile)` |
+| 库信息 | `rci_version()`、`rci_targets()`、`rci_profiles()`、`rci_profile_info(profile)`、`rci_option_keys()` |
+| 库目录（ABI 12） | `rci_libraries()`、`rci_library_records(library)`、`rci_library_version(library, version)`、`rci_client_new_from_pool(library, rule, min_version, max_version)` |
+| provider（ABI 12） | `rci_provider_list()`、`rci_provider_remove(id)`、`rci_provider_refresh()`、`rci_provider_of(name)` |
 | 句柄 | `rci_client_new(profile)`、`rci_client_new_with_options(profile, json)`、`rci_client_free(handle)`、`rci_client_profile(handle)`、`rci_last_error()` |
 | 请求 | `rci_request(handle, method, url, body, len)`、`rci_request_with(...)`、`rci_request_with_options(...)`、`rci_request_stream(...)`、`rci_get(profile, url)`、`rci_http3_get(profile, addr, host, path)` |
 | 流式上传、后台任务 | `rci_request_upload(handle, method, url, options_json, read, userdata)`、`rci_request_start(...)`、`rci_request_poll(job)`、`rci_request_job_free(job)` |
 | 写 cookie jar | `rci_client_set_cookie(handle, cookie_json)`、`rci_client_delete_cookies(handle, selector_json)`、`rci_cookie_header(handle, url, options_json)` |
 | WebSocket 帧 | `rci_websocket_send_kind(handle, payload, len, kind_json)`、`rci_websocket_close_with(handle, code, reason)`；`rci_websocket_recv` 现在带回 close code/reason |
 | WebSocket | `rci_websocket_open(handle, url, headers_json)`、`rci_websocket_send(handle, payload, len, binary)`、`rci_websocket_recv(handle)`、`rci_websocket_close(handle)` |
-| 内省 | `rci_client_last_headers(handle)`、`rci_client_activity(handle)`、`rci_client_cookies(handle)`、`rci_client_options(handle)` |
+| 内省 | `rci_client_last_headers(handle)`、`rci_client_activity(handle)`、`rci_client_cookies(handle)`、`rci_client_options(handle)`、`rci_client_direct_queries(handle)` |
 | FTP / FTPS | `rci_ftp_get(profile, url, user, password, ca_pem)`——用该预置的 ClientHello 在控制通道与数据通道上下载文件（`ftp://` 明文、`ftps://` 隐式 TLS、`ftpes://` 显式 TLS） |
 | 非 HTTP 协议 | `rci_protocol_run(profile, url, action_json, ca_pem)`——`smtp(s)://`、`imap(s)://`、`pop3(s)://`、`ldap(s)://`、`mqtt(s)://`、`rtsp(s)://`（STARTTLS 或隐式 TLS）；以及 `rci_tls_connect`/`_read`/`_write`/`_shutdown`/`_free` 供自定义协议 |
 | 注册与内存 | `rci_load_fingerprints(json)`、`rci_string_free(text)` |
 
-响应是 JSON 对象（`status`、`version`、`url`、`headers`、`body`、`body_is_text`）。
+响应是 JSON 对象（`status`、`version`、`url`、`headers`、`body`、`body_is_text`）。ABI 13 让
+`rci_request`、`rci_request_with`、`rci_request_upload` 也带回
+`rci_request_with_options` 早已有的统计键（`ok`、`reason`、`elapsed_ms`、
+`download_size`、`upload_size`、`header_size`、`response_size`、
+`redirect_count`、对端/本机地址、`trailers`），流式入口也带
+`elapsed_ms`/尺寸/`redirect_count` 六个键，所有入口共用一个响应形状。
 非 UTF-8 的 body 以**小写十六进制**返回、`body_is_text: false`，保证二进制字节不丢。
 错误是 `{"error":"..."}`。所有调用阻塞；一个线程复用一个句柄，别在热循环里用
 `rci_get`。返回的字符串归库所有，必须 `rci_string_free`；句柄用 `rci_client_free`。
@@ -622,7 +629,7 @@ C 编译器与 cmake，耗时几分钟。
   armeabi-v7a、x86_64、x86）与 iOS（arm64、模拟器 arm64/x86_64）——打成
   `rust-curl-impersonate-ffi-<version>-<target>.tar.gz`（Windows 为 `.zip`，
   内含 `lib/`、`include/rci.h`、`bin/echo`、LICENSE 与绑定 README），汇总
-  `SHA256SUMS` 后发布；所有目标都构建成功才发布。最新为 `v0.5.0`：
+  `SHA256SUMS` 后发布；所有目标都构建成功才发布。最新为 `v0.6.0`：
   <https://github.com/any-requests/any-requests-rust-curl-impersonate/releases>。
 
 本地复现某个平台的产物：
@@ -630,7 +637,7 @@ C 编译器与 cmake，耗时几分钟。
 ```bash
 cargo build --release -p any-requests-rust-curl-impersonate --example echo --target <triple>
 cargo build --release -p rust-curl-impersonate-ffi --target <triple>
-python3 -I scripts/package_artifact.py --target <triple> --version 0.5.0 --out dist
+python3 -I scripts/package_artifact.py --target <triple> --version 0.6.0 --out dist
 ```
 
 BoringSSL 由 `btls-sys` 在编译期用 CMake 构建，因此每个目标都需要对应的

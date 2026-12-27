@@ -63,7 +63,7 @@ export function HomePage() {
             <div className="stat__label">{h.stats.platforms}</div>
           </div>
           <div>
-            <div className="stat__value">17</div>
+            <div className="stat__value">61</div>
             <div className="stat__label">{h.stats.abi}</div>
           </div>
         </div>

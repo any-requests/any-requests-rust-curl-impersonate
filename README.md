@@ -594,27 +594,34 @@ JA4 and nothing else, so the gates now sweep the whole library:
 ## Other languages
 
 `bindings/ffi` exposes the crate as a C ABI shared library (`cdylib` + `rci.h`),
-which Python/Node/Go/Java/C++ and others link directly. The ABI is version 11,
-**52 functions** — the complete, per-function reference a wrapper implements
+which Python/Node/Go/Java/C++ and others link directly. The ABI is version 13,
+**61 functions** — the complete, per-function reference a wrapper implements
 against is [docs/native-api.md](docs/native-api.md), generated from `rci.h`,
 `abi-lock.json`, `abi-shapes.json` and the Rust docs and kept current by CI.
 
 | Group | Functions |
 |---|---|
-| library | `rci_version()`, `rci_targets()`, `rci_profiles()`, `rci_profile_info(profile)` |
+| library | `rci_version()`, `rci_targets()`, `rci_profiles()`, `rci_profile_info(profile)`, `rci_option_keys()` |
+| library catalogue (ABI 12) | `rci_libraries()`, `rci_library_records(library)`, `rci_library_version(library, version)`, `rci_client_new_from_pool(library, rule, min_version, max_version)` |
+| providers (ABI 12) | `rci_provider_list()`, `rci_provider_remove(id)`, `rci_provider_refresh()`, `rci_provider_of(name)` |
 | handle | `rci_client_new(profile)`, `rci_client_new_with_options(profile, json)`, `rci_client_free(handle)`, `rci_client_profile(handle)`, `rci_last_error()` |
 | requests | `rci_request(handle, method, url, body, len)`, `rci_request_with(...)`, `rci_request_with_options(...)`, `rci_request_stream(...)`, `rci_get(profile, url)`, `rci_http3_get(profile, addr, host, path)` |
 | upload, background jobs | `rci_request_upload(handle, method, url, options_json, read, userdata)`, `rci_request_start(...)`, `rci_request_poll(job)`, `rci_request_job_free(job)` |
 | cookie jar writes | `rci_client_set_cookie(handle, cookie_json)`, `rci_client_delete_cookies(handle, selector_json)`, `rci_cookie_header(handle, url, options_json)` |
 | WebSocket frames | `rci_websocket_send_kind(handle, payload, len, kind_json)`, `rci_websocket_close_with(handle, code, reason)`; `rci_websocket_recv` now reports the close code and reason |
 | WebSocket | `rci_websocket_open(handle, url, headers_json)`, `rci_websocket_send(handle, payload, len, binary)`, `rci_websocket_recv(handle)`, `rci_websocket_close(handle)` |
-| introspection | `rci_client_last_headers(handle)`, `rci_client_activity(handle)`, `rci_client_cookies(handle)`, `rci_client_options(handle)` |
+| introspection | `rci_client_last_headers(handle)`, `rci_client_activity(handle)`, `rci_client_cookies(handle)`, `rci_client_options(handle)`, `rci_client_direct_queries(handle)` |
 | FTP / FTPS | `rci_ftp_get(profile, url, user, password, ca_pem)` — download over FTP (`ftp://`), implicit TLS (`ftps://`) or explicit TLS (`ftpes://`), with the profile's ClientHello on both channels |
 | non-HTTP protocols | `rci_protocol_run(profile, url, action_json, ca_pem)` — `smtp(s)://`, `imap(s)://`, `pop3(s)://`, `ldap(s)://`, `mqtt(s)://`, `rtsp(s)://` (STARTTLS or implicit TLS), plus `rci_tls_connect`/`_read`/`_write`/`_shutdown`/`_free` for a protocol of your own |
 | registration, memory | `rci_load_fingerprints(json)`, `rci_string_free(text)` |
 
 Responses are JSON objects (`status`, `version`, `url`, `headers`, `body`,
-`body_is_text`). A body that is not valid UTF-8 comes back as lowercase **hex**
+`body_is_text`). ABI 13 gave `rci_request`, `rci_request_with` and
+`rci_request_upload` the same statistics keys `rci_request_with_options`
+already reported (`ok`, `reason`, `elapsed_ms`, `download_size`, `upload_size`,
+`header_size`, `response_size`, `redirect_count`, peer/local addresses,
+`trailers`), and the streaming entries the six `elapsed_ms`/sizes/
+`redirect_count` keys, so every entry point has one response shape. A body that is not valid UTF-8 comes back as lowercase **hex**
 with `body_is_text: false`, so no byte is lost through a `char *`. Errors are
 `{"error":"..."}`. Every call blocks; reuse one handle per thread and do not
 call `rci_get` in a hot loop. All returned strings are owned by the library and
@@ -709,7 +716,7 @@ The repository has two GitHub Actions workflows:
   `rust-curl-impersonate-ffi-<version>-<target>.tar.gz` (`.zip` for Windows,
   containing `lib/`, `include/rci.h`, `bin/echo`, LICENSE and the binding
   README), and publishes with `SHA256SUMS` only when every target builds. The
-  latest is `v0.5.0`:
+  latest is `v0.6.0`:
   <https://github.com/any-requests/any-requests-rust-curl-impersonate/releases>.
 
 Reproduce one platform's artefact locally:
@@ -717,7 +724,7 @@ Reproduce one platform's artefact locally:
 ```bash
 cargo build --release -p any-requests-rust-curl-impersonate --example echo --target <triple>
 cargo build --release -p rust-curl-impersonate-ffi --target <triple>
-python3 -I scripts/package_artifact.py --target <triple> --version 0.5.0 --out dist
+python3 -I scripts/package_artifact.py --target <triple> --version 0.6.0 --out dist
 ```
 
 `btls-sys` builds BoringSSL with CMake at compile time, so every target needs a
