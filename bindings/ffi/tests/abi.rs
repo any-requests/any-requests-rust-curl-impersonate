@@ -8374,9 +8374,16 @@ fn an_http3_v3_request_derives_the_peer_from_the_url() {
         testserver::clear_test_roots();
         let (address, running) = testserver::serve_once("v3 body").await.unwrap();
         let port = address.port();
+        // The QUIC peer comes from the URL's host, resolved through the
+        // handle's own resolver. A DNS option pins `localhost` to 127.0.0.1,
+        // so this test checks the derivation rather than whatever the
+        // system resolver answers (`localhost` can be `::1`, where the
+        // 127.0.0.1 listener would never see a packet).
+        let dns = dns_server([127, 0, 0, 1]);
         let url = format!("https://localhost:{port}/x");
         let reply = tokio::task::spawn_blocking(move || unsafe {
-            let handle = rci_client_new(c"chrome150".as_ptr());
+            let options = cstr(&format!(r#"{{"dns":"127.0.0.1:{dns}"}}"#));
+            let handle = rci_client_new_with_options(c"chrome150".as_ptr(), options.as_ptr());
             let options = cstr(r#"{"http_version":"v3"}"#);
             let reply = take(rci_request_with_options(
                 handle,
