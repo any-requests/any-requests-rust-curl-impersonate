@@ -11401,7 +11401,7 @@ fn pem_sha256(pem: &str) -> String {
     let cert = btls::x509::X509::from_pem(pem.as_bytes()).expect("the server pem parses");
     let der = cert.to_der().expect("the certificate re-encodes to DER");
     let digest = btls::hash::hash(btls::hash::MessageDigest::sha256(), &der).expect("sha256");
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    rust_curl_impersonate::raw_tls::hex_lower(&digest)
 }
 
 /// The same digest computed by the `openssl` command line, so the test
@@ -11418,7 +11418,7 @@ fn openssl_sha256(pem: &str) -> Option<String> {
         return None;
     }
     let digest = btls::hash::hash(btls::hash::MessageDigest::sha256(), &output.stdout).ok()?;
-    Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    Some(rust_curl_impersonate::raw_tls::hex_lower(&digest))
 }
 
 /// A TLS server whose context offers ALPN `h2`, so the profile's own list

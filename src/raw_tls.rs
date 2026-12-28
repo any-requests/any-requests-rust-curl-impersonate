@@ -163,10 +163,14 @@ pub fn negotiated<S>(stream: &RawTlsStream<S>, sni: &str) -> TlsNegotiated {
     }
 }
 
+/// `bytes` as lowercase hex, the spelling every digest in the ABI uses.
+pub fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// A certificate's SHA-256 digest as lowercase hex.
 fn x509_sha256(cert: &btls::x509::X509Ref) -> Option<String> {
-    let digest = cert.digest(btls::hash::MessageDigest::sha256()).ok()?;
-    Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    cert.digest(btls::hash::MessageDigest::sha256()).ok().map(|digest| hex_lower(&digest))
 }
 
 #[cfg(test)]
