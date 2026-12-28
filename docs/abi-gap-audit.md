@@ -38,7 +38,7 @@ python3 -I -c "import json;d=json.load(open('bindings/ffi/abi-lock.json'));print
 | G | TLS/QUIC 协商结果不可观测 | `src/prepare.rs` 的 `Prepared` getter | `rci_tls_info`（7 键）与 `rci_profile_headers_after_negotiation` | ✅ ABI 14（HTTP/3 协商证据仍是记录项） |
 | H | 协议客户端连着就丢 | `src/protocol/{smtp,mail,ldap,mqtt,rtsp}.rs`、`src/ftp.rs` | `rci_session_open`/`send`/`send_nl`/`recv`/`take`/`take_line`/`starttls`/`close` | ✅ ABI 14 |
 | I | 各语言绑定具名 API 面不一致 | `bindings/ffi/{csharp,node,php,ruby,dart,go}` | 全部补齐具名面 + 启动读 `rci_option_keys` 校验；README 绑定矩阵 | ✅ ABI 14（仅 C++ 便捷层停在 ABI 11） |
-| J | 发布面（版本号、文档数字） | `Cargo.toml:13`、`README.md` | 0.6.0 已发布；0.7.0 是本轮 | 发布 |
+| J | 发布面（版本号、文档数字） | `Cargo.toml:13`、`README.md` | 0.7.0（ABI 14，73 个函数） | ✅ 本轮 |
 
 下面逐条给出证据、现状和已落地的签名；每条末尾注明落地版本。ABI 12 是 A–D（纯增量），
 ABI 13 是 E–F（追加返回键，`abi-shapes.json` 同步），ABI 14 是 D 的 `ProfileSpec`
@@ -476,11 +476,11 @@ java 9/73（左为具名、右为反射）；C++ 便捷层仍停在 ABI 11（`bi
 
 | 项 | 现状（2026-12-29） | 位置 |
 |---|---|---|
-| crate 版本 | `0.6.0`（本轮发布 0.7.0） | `Cargo.toml:13`、`bindings/ffi/Cargo.toml:3` |
-| README "latest is" | `v0.6.0`（随本轮改 `v0.7.0`） | `README.md:719` |
-| README 打包示例 | `--version 0.6.0`（随本轮改 `0.7.0`） | `README.md:727` |
-| 技能仓库 marketplace 版本 | `0.4.0` | `../any-requests-rust-curl-impersonate-skills/.claude-plugin/marketplace.json:14` |
-| 最高 tag | `v0.6.0` | `git tag` |
+| crate 版本 | `0.7.0` | `Cargo.toml:13`、`bindings/ffi/Cargo.toml:3` |
+| README "latest is" | `v0.7.0` | `README.md:722` |
+| README 打包示例 | `--version 0.7.0` | `README.md:730` |
+| 技能仓库 marketplace 版本 | `0.5.0` | `../any-requests-rust-curl-impersonate-skills/.claude-plugin/marketplace.json:14` |
+| 最高 tag | `v0.7.0`（本轮） | `git tag` |
 
 **状态：** 0.6.0（ABI 12 + 13，61 个函数）已于本轮之前发布；0.7.0 把 ABI 14 的 12 个函数
 一起带上（73 个函数），是 T6 的范围。旧记录的教训仍然有效——`v0.5.0` tag 上的

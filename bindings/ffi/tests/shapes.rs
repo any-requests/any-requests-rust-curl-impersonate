@@ -546,6 +546,12 @@ fn the_session_shapes_are_held() {
             c"NOOP".as_ptr(),
         )));
         assert_shape("rci_session_send_nl", &only);
+        // The reply to NOOP comes later, so it is read here: `take_line`
+        // never reads the socket, and STARTTLS would otherwise consume it
+        // and report the upgrade as refused.
+        let late = parse(&take_owned(rust_curl_impersonate_ffi::rci_session_recv(session, -1)));
+        assert_shape("rci_session_recv", &late);
+        assert_eq!(late["text"], serde_json::json!("250 ok\r\n"), "{late}");
         let reply = parse(&take_owned(rust_curl_impersonate_ffi::rci_session_take_line(session)));
         assert_shape("rci_session_take_line", &reply);
         let frame = parse(&take_owned(rust_curl_impersonate_ffi::rci_session_take(session, 0)));
