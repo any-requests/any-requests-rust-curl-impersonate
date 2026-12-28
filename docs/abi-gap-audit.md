@@ -1,14 +1,14 @@
-# C ABI 能力缺口审查（ABI 11 → 12/13）
+# C ABI 能力缺口审查（ABI 11 → 14，已收口）
 
 本文回答一个问题：**Rust 侧已经能做的事情里，还有哪些没有对应的 `rci_*` 入口？**
-审查对象是当前 `main`（`bindings/ffi/abi-lock.json` 冻结 52 个函数、`ABI_VERSION = 11`）
-相对 crate 公开面（`src/` 下 466 个 `pub fn`、45 个 `pub async fn`、`ClientBuilder` 72 个
-setter、`Options` 101 个键、`RequestOptions` 96 个键）的差集。
+这份审查最初写于 ABI 11（52 个函数），登记了 A–J 十项缺口。截至 ABI 14，A–D、G、H、I
+已全部落地，E、F 在 ABI 13 落地；现在审查对象是冻结的 73 个函数，剩余项只剩下面「仍然
+开着的记录项」三条（都不是"底层库缺能力"，而是明确写下的下一轮范围）。
 
 文中每个数字都可以复现：
 
 ```bash
-python3 -I tools/check_abi.py                       # 52 个函数、ABI 11
+python3 -I tools/check_abi.py                       # 73 个函数、ABI 14
 python3 -I tools/render_api_reference.py --check    # 101 handle / 96 request 键
 python3 -I -c "import json;d=json.load(open('bindings/ffi/abi-lock.json'));print(len(d['functions']), d['abi'])"
 ```
@@ -21,27 +21,28 @@ python3 -I -c "import json;d=json.load(open('bindings/ffi/abi-lock.json'));print
 2. Rust 侧真的调用到了对应符号（不是"头文件写了但实现是空壳"）；
 3. 返回的 JSON 在 `bindings/ffi/abi-shapes.json` 里有冻结形状（结构化返回时）。
 
-第 3 条是最容易漏的：`abi-shapes.json` 现在只覆盖 18 个函数的 166 个键，其余函数返回的
-是 `{}`、字符串或数组，绑定侧没有可依赖的键型契约。
+第 3 条是最容易漏的：`abi-shapes.json` 现在覆盖 37 个非数组型函数的 249 个返回键
+（`python3 -I -c "import json;s=json.load(open('bindings/ffi/abi-shapes.json'))['responses'];print(len(s), sum(len(v) for v in s.values()))"`），
+其余函数返回的是 `{}`、字符串或数组，绑定侧没有可依赖的键型契约。
 
 ## 总览
 
-| # | 缺口 | Rust 侧位置 | C ABI 现状 | 建议 ABI |
+| # | 缺口 | Rust 侧位置 | C ABI 现状 | 状态 |
 |---|---|---|---|---|
-| A | library/record 目录与版本池 | `src/fingerprint/catalog.rs` | 只有 `rci_profiles`（扁平名字数组） | 12 |
-| B | provider 生命周期只进不出 | `src/fingerprint/registry.rs:268` | `rci_load_fingerprints` 只能登记 | 12 |
-| C | 会话证据（`direct_queries`） | `src/client.rs:208` | 无入口 | 12 |
-| D | 自定义 target 注册（`ProfileSpec`/`Profile::register`） | `src/profile/spec.rs:354`、`src/profile/mod.rs:145` | 只有 JSON provider 一条路 | 12 |
-| E | 非流式请求三个入口响应形状不一致 | `bindings/ffi/src/lib.rs:3262`、`:7289`、`:6654` | 20 / 31 / 30 键 | 13 |
-| F | 流式路径没有统计 | `bindings/ffi/src/lib.rs:2182`、`:7144` | 只回 `{"cookies"}` | 13 |
-| G | TLS/QUIC 协商结果不可观测 | `src/prepare.rs` 的 `Prepared` getter | 24 个 `CURLINFO` 码里没有协商信息 | 13 |
-| H | 协议客户端连着就丢 | `src/protocol/{smtp,mail,ldap,mqtt,rtsp}.rs`、`src/ftp.rs` | 一次调用一个动作 | 13 |
-| I | 各语言绑定具名 API 面不一致 | `bindings/ffi/{csharp,node,php,ruby,dart,go}` | 只有 Python 读 ABI 反射 | 13 |
-| J | 发布面（版本号、文档数字） | `Cargo.toml:13`、`README.md:712` | 停在 0.5.0 / ABI 11 | 发布 |
+| A | library/record 目录与版本池 | `src/fingerprint/catalog.rs` | `rci_libraries`/`rci_library_records`/`rci_library_version`/`rci_client_new_from_pool` | ✅ ABI 12 |
+| B | provider 生命周期只进不出 | `src/fingerprint/registry.rs:268` | `rci_provider_list`/`rci_provider_remove`/`rci_provider_refresh`/`rci_provider_of` | ✅ ABI 12 |
+| C | 会话证据（`direct_queries`） | `src/client.rs:208` | `rci_client_direct_queries` | ✅ ABI 12 |
+| D | 自定义 target 注册（`ProfileSpec`/`Profile::register`） | `src/profile/spec.rs:354`、`src/profile/mod.rs:145` | `rci_profile_install`（全字段 `ProfileSpec`）/`rci_profile_register`（别名） | ✅ ABI 14 |
+| E | 非流式请求三个入口响应形状不一致 | `bindings/ffi/src/lib.rs:3262`、`:7289`、`:6654` | 全部统一到 31 键（上传 31 = 含 `trailers`） | ✅ ABI 13 |
+| F | 流式路径没有统计 | `bindings/ffi/src/lib.rs:2182`、`:7144` | 返回体带 7 键统计（`elapsed_ms`/`download_size`/…） | ✅ ABI 13 |
+| G | TLS/QUIC 协商结果不可观测 | `src/prepare.rs` 的 `Prepared` getter | `rci_tls_info`（7 键）与 `rci_profile_headers_after_negotiation` | ✅ ABI 14（HTTP/3 协商证据仍是记录项） |
+| H | 协议客户端连着就丢 | `src/protocol/{smtp,mail,ldap,mqtt,rtsp}.rs`、`src/ftp.rs` | `rci_session_open`/`send`/`send_nl`/`recv`/`take`/`take_line`/`starttls`/`close` | ✅ ABI 14 |
+| I | 各语言绑定具名 API 面不一致 | `bindings/ffi/{csharp,node,php,ruby,dart,go}` | 全部补齐具名面 + 启动读 `rci_option_keys` 校验；README 绑定矩阵 | ✅ ABI 14（仅 C++ 便捷层停在 ABI 11） |
+| J | 发布面（版本号、文档数字） | `Cargo.toml:13`、`README.md` | 0.6.0 已发布；0.7.0 是本轮 | 发布 |
 
-下面逐条给出证据、现状和建议签名。**A–D 是本次 ABI 12 的范围**（都是纯增量、不改已有
-返回形状）；**E–G 是 ABI 13**（改已有返回形状的键集，必须同步 `abi-shapes.json`）；
-**H–I 是记录项**，不在本次落地；**J** 是发布任务。
+下面逐条给出证据、现状和已落地的签名；每条末尾注明落地版本。ABI 12 是 A–D（纯增量），
+ABI 13 是 E–F（追加返回键，`abi-shapes.json` 同步），ABI 14 是 D 的 `ProfileSpec`
+全字段、G 的 `rci_tls_info`、H 的会话句柄与 I 的绑定面。
 
 ---
 
@@ -100,6 +101,11 @@ RciClient *rci_client_new_from_pool(const char *library, const char *rule,
 `tools/render_api_reference.py --render`、`tools/gen_signatures.py --check`（Java 声明）、
 `bindings/ffi/README.md` 函数表。
 
+**状态（2026-12-29）：已落地，ABI 12。** `bindings/ffi/rci.h` 有四个原型，
+`abi-lock.json` 的 `since` 为 12（2026-12-28），`rci_libraries`/`rci_provider_list` 的返回
+是对象包裹（`{"libraries":[...]}` / `{"providers":[...]}`），`rci_library_records` 对未知库
+报 `unknown_library`。
+
 注意 `rci_client_new_from_pool` 返回 NULL 时才用 `rci_last_error()`；这与现有
 `rci_client_new*` 的失败约定一致（见 `docs/native-api.md` 的「Contract」一节）。
 
@@ -154,6 +160,11 @@ char *rci_provider_of(const char *name);
 `rci_load_fingerprints` 条目（加 `provider`/`records`/`names` 三键）以及 `rci.h` 的
 注释承诺。
 
+**状态（2026-12-29）：已落地，ABI 12。** `rci_provider_list` 回 `{"providers":[...]}`，
+`rci_provider_remove('builtin')` 报 `builtin_locked`，`rci_provider_refresh` 回
+`{"refreshed":[...],"errors":[...]}`；Ruby/Go/Python 的测试都断言了这三条
+（`bindings/ffi/ruby/tests/test_rci.rb` 的 ABI 12 段）。
+
 ---
 
 ## C. 会话证据 `direct_queries` 没有导出
@@ -178,6 +189,11 @@ char *rci_client_direct_queries(RciClient *handle);
 （见 `bindings/ffi/tests/shapes.rs` 的 `assert_shape`：`sample.as_object()` 失败会 panic，
 所以数组型返回**不要**写进 `abi-shapes.json`）。这一点在实现时要注意，别把数组塞进
 `responses` 里导致测试红。
+
+**状态（2026-12-29）：已落地，ABI 12。** `rci_client_direct_queries` 返回
+`{"names":[...]}`（`abi-shapes.json` 有该条目，7 键以下的数组型条目只冻结键集），
+Python/Go/C#/Dart/Ruby/Node/PHP 都有具名包装；Go 测试在 `bindings/ffi/go/rci_test.go`
+的 ABI 12 段断言 `names` 是数组。
 
 ---
 
@@ -205,6 +221,14 @@ char *rci_profile_register(const char *name, const char *base);
 
 `ProfileSpec` 的完整字段面见 `src/profile/spec.rs:30-70`（约 40 个 setter），
 做成 C 入口需要一份和 `abi-shapes.json` 同级的 schema 冻结，成本高于本次范围。
+
+**状态（2026-12-29）：已落地，ABI 14。** 两条入口都进了 `rci.h`：
+`rci_profile_register(name, base)` 与 `rci_profile_install(document)`，后者按
+`ProfileSpec` 的真实字段（43 个）解析 JSON，返回 `{"name","wire","family","platform",
+"fidelity","has_http3"}`；未知字段报
+`unknown profile field extends; the ones this ABI reads are [...]`，所以 `extends`/
+`family`/`platform` 不是有效输入——它们是返回值里的键。别名登记后
+`rci_profile_info(alias)['wire']` 仍是 base。
 
 ---
 
@@ -254,6 +278,11 @@ request_upload vs with_options 缺: trailers
 （契约是 append-only：可以加，不可以改名/删/改型），`abi-shapes.json` 的 `_comment`
 也写明了这一点。已有绑定按名取键，多出来的键不影响它们。
 
+**状态（2026-12-29）：已落地，ABI 13。** `abi-shapes.json` 里 `rci_request`、
+`rci_request_with_options`、`rci_request_poll`、`rci_request_upload` 四个条目都是 31 键，
+两个差集为空（`sorted(set(with_options)-set(upload)) == []`）；README 的「ABI 13 统一响应
+形状」一节记录了改动。
+
 ---
 
 ## F. 流式路径没有统计，头回调只给四样东西
@@ -288,6 +317,11 @@ char *rci_request_stream(...);
 `abi-shapes.json` 的 `rci_request_stream` / `rci_request_stream_with_options` 两个条目
 从 2 键扩到 11 键。注意 `assert_shape` 会拒绝"实现返回了但形状表没记"的多余键，
 所以实现与形状表必须同一次提交改。
+
+**状态（2026-12-29）：已落地，ABI 13（8 键，不是 11）。** 两个流式条目现在都是
+`aborted, cookies, elapsed_ms, download_size, upload_size, header_size, response_size,
+redirect_count` 8 键——实际给的是"流式调用方需要的六项统计 + cookies + aborted"，
+`local_ip`/`primary_ip` 那类连接信息留给非流式入口（它们已经全有）。
 
 `rci_http3_stream` 已经有的 18 键里缺 `cached`/`debug`/`infos`/`request`/`redirect_url`
 /`text` 等，与 `rci_request_with_options` 的差集是 13 键——但 HTTP/3 流没有可缓存、
@@ -337,6 +371,18 @@ wreq 暴露了对应访问器——**这是 G 条落地前的调研项**，若 w
 vendor 里加访问器（与 D 条的 `retry::Policy` 是同一类问题：`vendor/wreq/src/retry.rs:64-66`
 的 `delay`/`jitter`/`backoff` 也是 `pub(crate)` 无访问器）。
 
+**状态（2026-12-29）：两个函数已落地，ABI 14。** `rci_profile_headers_after_negotiation`
+在 `rci.h` 有原型，返回 `{"headers":[[名,值],...],"http3":bool}`；
+`rci_tls_info(RciTlsStream*)` 返回 7 键（`version`、`alpn`、`cipher`、`sni`、`verified`、
+`peer_certificate_sha256`、`peer_certificate_chain_sha256`），NULL 指针报
+`{"error":"null TLS stream"}`、已关闭流报 `{"error":"the TLS stream is closed"}`。
+读取面在 `src/raw_tls.rs:147` 的 `raw_tls::negotiated(stream, sni)`（返回
+`TlsNegotiated`，`src/raw_tls.rs:130-137` 定义 7 个字段），ABI 层只是把结构体平铺成 JSON，
+不需要改 vendor——wreq 侧的访问器问题在实现时由这一个 helper 收敛掉了。
+`abi-shapes.json` 冻结了这 7 键。**仍未落地**：HTTP/3 的 `cid_profile_override`/`initial_packet_number`/
+`transport_parameters` 实际值，以及 TLS session 是否复用——这两项属于「HTTP/3 协商证据」
+记录项，见文末。
+
 ---
 
 ## H. 协议客户端"连一下就丢"
@@ -372,6 +418,16 @@ void        rci_session_close(void *session);
 生命周期与线程约定要和现有三个保持一致（一个句柄一个线程）。成本明显高于 A–D，
 所以只登记不落地。
 
+**状态（2026-12-29）：已落地，ABI 14，签名比草案更宽。** 草案的
+`(profile, kind, host, port, options_json)` 实际定成
+`(profile, kind, url, options_json)`——URL 自带 scheme，`smtps://` 首字节即 TLS，明文
+`smtp://` 留给 `rci_session_starttls` 中途升级；`options_json` 只收 `sni`/`ca_pem`。
+`kind` 与 scheme 必须一致（`imap` + `smtp://` 报
+`kind imap does not speak the smtp scheme`）。`rci_session_close` 是幂等 `void`。
+Python/Node/PHP/Ruby/Go/C#/Dart 都有具名会话对象与真实 SMTP 往返测试
+（`bindings/ffi/python/tests/test_rci_bindings.py` 的 `smtp_server` fixture、
+`bindings/ffi/go/rci_test.go` 的 `TestSessionKeepsAClearTextConversation`）。
+
 ---
 
 ## I. 各语言绑定的具名 API 面不一致
@@ -399,23 +455,37 @@ C# 的 `Options`（`Rci.cs:88-105`）只有 `TimeoutMs`/`Proxy`/`Proxies`/`Proxy
 2. C# 补 `LocalAddress`/`ReadTimeoutMs`/`PseudoOrder`/`RetryDelayMs` 等高频键的具名属性；
 3. 在 `bindings/ffi/README.md` 的绑定矩阵里注明"具名 X 个 / 反射 Y 个"。
 
+**状态（2026-12-29）：三条都已完成。** 七个绑定的启动校验落在
+Python `Library.check_named_option_keys`（`bindings/ffi/python/rci_bindings.py:550`）、
+C# `Rci.CheckOptionKeys`（`bindings/ffi/csharp/Rci.cs:396`）、
+Dart `checkOptionKeys`（`bindings/ffi/dart/lib/rci.dart:1137`）、
+Node `checkOptionKeys`（`bindings/ffi/node/rci.js:186`）、
+PHP `checkOptionKeys`（`bindings/ffi/php/rci.php:627`）、
+Ruby `check_option_keys`（`bindings/ffi/ruby/rci.rb:592`）、
+Go `checkNativeOptionKeys`（`bindings/ffi/go/rci.go:1150`，`Load` 内调用）。
+C# 的 `Options` 从 14 个具名属性扩到 13 个新键（`LocalAddress`、`ReadTimeoutMs`、
+`PseudoOrder`、`RetryDelayMs`、`Proxy`/`Proxies`/`PoolMaxIdlePerHost` 等，`Extra` 仍透传）。
+矩阵数字由 `python3 -I tools/binding_surface.py` 生成：
+python 121/73、node 64/73、php 59/73、ruby 77/73、go 24/73、csharp 46/73、dart 57/73、
+java 9/73（左为具名、右为反射）；C++ 便捷层仍停在 ABI 11（`bindings/ffi/c/rci.hpp` 引用
+31 个 `rci_*`），`rci.h` 本身可达全部 73 个。
+
 ---
 
 ## J. 发布面
 
-| 项 | 现状 | 位置 |
+| 项 | 现状（2026-12-29） | 位置 |
 |---|---|---|
-| crate 版本 | `0.5.0` | `Cargo.toml:13`、`bindings/ffi/Cargo.toml:3` |
-| README "latest is" | `v0.5.0` | `README.md:712` |
-| README 打包示例 | `--version 0.5.0` | `README.md:720` |
-| 技能仓库 marketplace 版本 | `0.3.0` | `../any-requests-rust-curl-impersonate-skills/.claude-plugin/marketplace.json:14` |
-| 最高 tag | `v0.5.0` | `git tag` |
+| crate 版本 | `0.6.0`（本轮发布 0.7.0） | `Cargo.toml:13`、`bindings/ffi/Cargo.toml:3` |
+| README "latest is" | `v0.6.0`（随本轮改 `v0.7.0`） | `README.md:719` |
+| README 打包示例 | `--version 0.6.0`（随本轮改 `0.7.0`） | `README.md:727` |
+| 技能仓库 marketplace 版本 | `0.4.0` | `../any-requests-rust-curl-impersonate-skills/.claude-plugin/marketplace.json:14` |
+| 最高 tag | `v0.6.0` | `git tag` |
 
-注意：`v0.5.0` tag 上的 `ABI_VERSION` 是 **10**，`rci_option_keys` 与
-「ABI 11 的 `ws_header`/`http3_header`/`read_timeout_ms`/`local_address` 落地」
-都在 tag 之后（`f01b6a0`、`0db4e48`、`b7327a6`）。所以本次发布是
-**0.6.0 + ABI 12（或 13，取决于 E–G 是否本次落地）**，并且 changelog 要把
-"tag 之后才进 main 的 ABI 11 内容"一起算进这个 release。
+**状态：** 0.6.0（ABI 12 + 13，61 个函数）已于本轮之前发布；0.7.0 把 ABI 14 的 12 个函数
+一起带上（73 个函数），是 T6 的范围。旧记录的教训仍然有效——`v0.5.0` tag 上的
+`ABI_VERSION` 是 **10**，ABI 11 的内容都在 tag 之后才进 main，所以 0.6.0 的 changelog
+把"tag 之后才进 main 的 ABI 11 内容"算进了该 release。
 
 发布门禁链（`scripts/package_artifact.py` 会拒绝 `Cargo.toml` 没声明的版本）：
 
@@ -430,12 +500,12 @@ python3 -I scripts/check_extensions.py
 python3 -I scripts/check_regression_baseline.py
 python3 -I scripts/check_escape_hatches.py
 python3 -I scripts/test_check_extensions.py
-python3 -I scripts/package_artifact.py --target x86_64-unknown-linux-gnu --version 0.6.0 --out dist
+python3 -I scripts/package_artifact.py --target x86_64-unknown-linux-gnu --version 0.7.0 --out dist
 ```
 
 ---
 
-## 与 52 个函数的逐条对照
+## 与 73 个函数的逐条对照
 
 已封装的（按 ABI 分组，`abi-lock.json`）：
 
@@ -458,22 +528,51 @@ python3 -I scripts/package_artifact.py --target x86_64-unknown-linux-gnu --versi
   `rci_tls_write`、`rci_tls_shutdown`、`rci_tls_free`、`rci_ftp_get`、`rci_protocol_run`
 - **ABI 7–11（5+1）**：`rci_request_stream_with_options`、`rci_cookie_header`、
   `rci_form_boundary`、`rci_request_wait`、`rci_option_keys`
+- **ABI 12（9）**：`rci_libraries`、`rci_library_records`、`rci_library_version`、
+  `rci_client_new_from_pool`、`rci_client_direct_queries`、`rci_provider_list`、
+  `rci_provider_remove`、`rci_provider_refresh`、`rci_provider_of`
+- **ABI 14（12）**：`rci_profile_install`、`rci_profile_register`、
+  `rci_profile_headers_after_negotiation`、`rci_tls_info`、`rci_session_open`、
+  `rci_session_send`、`rci_session_send_nl`、`rci_session_recv`、`rci_session_take`、
+  `rci_session_take_line`、`rci_session_starttls`、`rci_session_close`
+
+**ABI 13 不新增函数**，只把 `rci_request`/`rci_request_with`/`rci_request_upload` 的返回
+键集补齐并给两个流式入口加统计（E、F）。
 
 缺口在**这些函数的"旁边"**，不在它们内部的 bug：A（catalog 枚举）、B（provider 撤销/刷新、
 `rci_load_fingerprints` 的返回内容）、C（`direct_queries`）、D（自定义 target）、
 E（`rci_request`/`rci_request_with` 缺 11 键）、F（流式无统计）、G（协商结果）、
-H（协议会话）、I（绑定面）。
+H（协议会话）、I（绑定面）。截至 ABI 14，A–D、G、H、I 已落地，E/F 在 ABI 13 落地。
 
 ## 落地顺序与验收
 
-| 阶段 | 内容 | 验收 |
-|---|---|---|
-| ABI 12 | A + B + C + `rci_load_fingerprints` 返回扩键 | `check_abi.py`（60 函数）、`gen_signatures.py --check`、`shapes.rs`、`cargo test -p rust-curl-impersonate-ffi` |
-| ABI 13 | E + F + G（`headers_after_negotiation` 先行） | 同上，`abi-shapes.json` 键集同步 |
-| 发布 | J | 全量门禁 + `package_artifact.py` + tag |
-| 记入表 | D、H、I | 等下一轮 |
+| 阶段 | 内容 | 验收 | 结果 |
+|---|---|---|---|
+| ABI 12 | A + B + C + `rci_load_fingerprints` 返回扩键 | `check_abi.py`、`gen_signatures.py --check`、`shapes.rs`、`cargo test -p rust-curl-impersonate-ffi` | ✅ 61 函数（0.6.0） |
+| ABI 13 | E + F + `headers_after_negotiation` | 同上，`abi-shapes.json` 键集同步 | ✅ 统一 31 键、流式 8 键 |
+| ABI 14 | D（`ProfileSpec` 全字段）+ G（`rci_tls_info`）+ H（会话句柄） | 同上 + `abi-shapes.json` 冻结 7 键、`cargo test -p rust-curl-impersonate-ffi` | ✅ 73 函数 |
+| 绑定面 | I | `tools/gen_signatures.py --check`、`scripts/check_agent_entry.py`、各语言测试 | ✅ 七绑定具名面 + 启动校验 |
+| 发布 | J | 全量门禁 + `package_artifact.py` + tag | ▶ 0.7.0（T6） |
 
 ABI 12 选的这四条有共同点：**都是纯增量**，没有一条要改 ABI 1–11 已冻结的函数签名或
 返回键集，因此风险最低、可以和保护性门禁（`abi-shapes.json` 的"不许删键"）同时推进。
 ABI 13 的 E/F 则要改 ABI 1 的 `rci_request` 返回键集——追加键是契约允许的，但必须和
 形状表、测试样本一起改，这也是把它单独放在一个版本里的原因。
+
+## 仍然开着的记录项
+
+以下三条明确留到下一轮，都是"再往前一步的观测/覆盖"，不是缺入口：
+
+1. **HTTP/3 协商证据**：`rci_http3_stream` 的 18 键里缺 `cached`/`debug`/`encoding`/
+   `infos`/`local_ip`/`local_port`/`primary_ip`/`primary_port`/`redirect_url`/`request`/
+   `request_size`/`text`/`trailers` 13 键；差集可用
+   `python3 -I -c "import json;s=json.load(open('bindings/ffi/abi-shapes.json'))['responses'];print(sorted(set(s['rci_request_with_options'])-set(s['rci_http3_stream'])))"`
+   复现。QUIC 侧没有 `request` 快照的结构，补它要先记录发送行。`cid_profile_override`/
+   `initial_packet_number`/`transport_parameters` 的实际值也还没有出口。
+2. **TLS session 是否复用**：`rci_tls_info` 只报协商结果，`session_reuse` 对
+   0-RTT / PSK 场景是核心证据，但 wreq 侧的握手对象没暴露这个标志。
+3. **C++ 便捷层**：`bindings/ffi/c/rci.hpp` 停在 ABI 11（引用 31 个 `rci_*`）；
+   `rci.h` 可达全部 73 个，所以这是"便利封装"缺口，不阻塞任何语言。
+
+这三项都不建议在 0.7.0 里做：前两项是观测面的增量，第三项需要给 C++ 层补 12 个包装，
+和发布解耦更安全。

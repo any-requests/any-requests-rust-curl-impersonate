@@ -702,3 +702,217 @@ def test_module_level_request_sends_every_key_to_the_right_layer(lib):
     assert "key_usage_no_check" in seen["handle"], seen
     assert "json" in seen["request"], seen
     assert "key_usage_no_check" not in seen["request"], seen
+
+
+# ---------------------------------------------------------------------------
+# ABI 12: the library catalogue, the provider registry, a pool client
+# ---------------------------------------------------------------------------
+
+
+def test_bindings_are_declared_with_the_header_count(lib):
+    """The binding's own named surface is what the ABI 12/14 entries need."""
+    for name in (
+        "libraries", "library_records", "library_version", "client_from_pool",
+        "providers", "provider_of", "remove_provider", "refresh_providers",
+        "install_profile", "register_profile", "profile_headers_after_negotiation",
+        "session_open", "check_named_option_keys",
+    ):
+        assert callable(getattr(lib, name)), name
+    assert callable(getattr(rci_bindings.Client, "direct_queries"))
+
+
+def test_named_option_keys_are_the_ones_the_library_accepts(lib):
+    """The startup gate: every key this binding spells is in the ABI's list."""
+    known = set(lib.option_keys()["handle"])
+    for key in rci_bindings.NAMED_OPTION_KEYS:
+        assert key in known, f"{key} is stale"
+    # The constructor already ran the check once; calling it again proves the
+    # gate is live rather than an unused helper.
+    lib.check_named_option_keys()
+
+
+def test_the_library_catalogue_resolves_a_version_to_its_entry(lib):
+    libraries = lib.libraries()
+    assert "webkit" in libraries, libraries
+    records = lib.library_records("webkit")
+    assert records["library"] == "webkit"
+    assert len(records["versions"]) > 1, "a library with one version proves nothing"
+    cover = lib.library_version("webkit", records["versions"][0])
+    assert cover["name"], records["versions"][0]
+    assert isinstance(cover["covering_versions"], list)
+    with pytest.raises(rci_bindings.RciError) as refused:
+        lib.library_records("no-such-library")
+    assert refused.value.kind == "unknown_library"
+
+
+def test_the_provider_registry_names_the_embedded_library_and_a_run_time_one(lib):
+    providers = lib.providers()
+    assert any(p["id"] == "builtin" for p in providers), providers
+    # rci_provider_of takes a record *family* or a record a provider supplied
+    # itself; a preset name like chrome150 is not a record in any registry.
+    assert lib.provider_of("chrome")["id"] == "builtin"
+    before = {p["id"] for p in lib.providers()}
+    lib.load_fingerprints(
+        [{"name": "py_pool_record", "extends": "chrome150", "family": "chrome", "platform": "linux"}]
+    )
+    # The id is assigned in order, so it is the one the before-set did not hold.
+    added = [p["id"] for p in lib.providers() if p["id"] not in before]
+    assert len(added) == 1, added
+    assert lib.provider_of("py_pool_record")["id"] == added[0]
+    assert added[0] in lib.refresh_providers()["refreshed"]
+    # Removing the run-time provider undoes the registration.
+    lib.remove_provider(added[0])
+    with pytest.raises(rci_bindings.RciError):
+        lib.provider_of("py_pool_record")
+    assert not any(p["id"] == added[0] for p in lib.providers())
+    with pytest.raises(rci_bindings.RciError) as locked:
+        lib.remove_provider("builtin")
+    assert locked.value.kind == "builtin_locked"
+
+
+def test_a_client_from_a_library_pool_is_a_full_client(lib):
+    client = lib.client_from_pool("webkit", "newest")
+    try:
+        assert client.profile == "webkit"
+        assert client.wire_profile()
+        assert isinstance(client.direct_queries(), list)
+        assert client.request_options("GET", BASE + "/index.html").status_code == 200
+        with pytest.raises(rci_bindings.RciError, match="rule|pool"):
+            lib.client_from_pool("webkit", "no-such-rule")
+        # A None bound is no bound; an empty string is a bound nothing meets.
+        with pytest.raises(rci_bindings.RciError, match="no candidates"):
+            lib.client_from_pool("webkit", "newest", "", "")
+    finally:
+        client.close()
+
+
+# ---------------------------------------------------------------------------
+# ABI 14: caller-written records, negotiated headers, sessions
+# ---------------------------------------------------------------------------
+
+
+def test_install_profile_and_register_profile_add_selectable_records(lib):
+    installed = lib.install_profile(
+        {"name": "py_installed", "cipher_list": "ECDHE-RSA-AES128-GCM-SHA256"}
+    )
+    assert installed["name"] == "py_installed"
+    assert installed["fidelity"] is None
+    # install_profile registers with rci_client_new, not with the profile list.
+    with lib.client("py_installed") as client:
+        assert client.profile == "py_installed"
+        assert lib.profile_info("py_installed")["wire"] == "py_installed"
+    with pytest.raises(rci_bindings.RciError, match="built-in"):
+        lib.install_profile({"name": "chrome150"})
+    registered = lib.register_profile("py_alias", "py_installed")
+    assert registered["name"] == "py_alias"
+    with lib.client("py_alias") as client:
+        assert client.profile == "py_alias"
+
+
+def test_the_negotiated_header_set_is_the_profiles_captured_order(lib):
+    regular = lib.profile_headers_after_negotiation("chrome150", False)
+    assert regular["http3"] is False
+    names = [name for name, _value in regular["headers"]]
+    assert "user-agent" in names, names
+    assert "sec-ch-ua" in names, names
+    h3 = lib.profile_headers_after_negotiation("chrome150", True)
+    assert h3["http3"] is True, "chrome150 carries a QUIC list"
+    assert len(h3["headers"]) > 0
+    with pytest.raises(rci_bindings.RciError, match="unknown profile"):
+        lib.profile_headers_after_negotiation("no-such-profile", False)
+
+
+@pytest.fixture(scope="module")
+def smtp_server():
+    """An SMTP line fixture in a thread, so session_open's block_on can connect."""
+    import socket
+    import threading
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+
+    def talk(socket):
+        socket.sendall(b"220 lab ESMTP\r\n")
+        buffer = b""
+        while True:
+            chunk = socket.recv(4096)
+            if not chunk:
+                return
+            buffer += chunk
+            while b"\r\n" in buffer:
+                line, _, buffer = buffer.partition(b"\r\n")
+                if line == b"EHLO localhost":
+                    # EHLO's reply is multi-line; a session reads one line per send.
+                    socket.sendall(b"250-lab\r\n250 OK\r\n")
+                elif line == b"QUIT":
+                    socket.sendall(b"221 bye\r\n")
+                    return
+                else:
+                    socket.sendall(b"250 ok\r\n")
+
+    def serve():
+        while True:
+            try:
+                connection, _addr = server.accept()
+            except OSError:
+                return
+            with connection:
+                try:
+                    talk(connection)
+                except OSError:
+                    pass
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    yield server.getsockname()[1]
+    server.close()
+
+
+def test_a_session_keeps_an_smtp_conversation_open_across_calls(lib, smtp_server):
+    with lib.session_open("chrome150", "smtp", f"smtp://127.0.0.1:{smtp_server}",
+                          sni="localhost") as session:
+        greeting = session.recv(-1)
+        assert greeting["text"] == "220 lab ESMTP\r\n", greeting
+        echoed = session.send("EHLO localhost")
+        assert echoed["line"].startswith("250-"), echoed
+        # The second line of the multi-line reply is buffered, not lost.
+        pushed = session.take_line()
+        assert pushed["text"] == "250 OK\r\n", pushed
+        # `send(line)` writes the command and reads exactly one reply line.
+        only = session.send("NOOP")
+        assert only["line"] == "250 ok", only
+        # Nothing buffered and nothing on the wire: recv(0) answers empty.
+        assert session.recv(0)["length"] == 0
+        assert session.take(0)["length"] == 0
+        session.send_line("QUIT")
+        assert session.recv(-1)["text"] == "221 bye\r\n"
+    # Usage after close is an error, and a second close is a no-op.
+    session.close()
+    with pytest.raises(rci_bindings.RciError, match="closed"):
+        session.recv(-1)
+
+
+def test_session_open_refuses_a_kind_the_scheme_does_not_speak_and_an_unknown_option(lib):
+    """Both are decided before a socket is opened, so no listener is needed."""
+    with pytest.raises(rci_bindings.RciError, match="does not speak"):
+        lib.session_open("chrome150", "imap", "smtp://127.0.0.1:1")
+    with pytest.raises(rci_bindings.RciError, match="unknown profile"):
+        lib.session_open("no-such-profile", "smtp", "smtp://127.0.0.1:1")
+
+
+@pytest.mark.skipif(os.environ.get("RCI_NETWORK") != "1", reason="needs outbound TCP; set RCI_NETWORK=1")
+def test_tls_info_reports_what_the_handshake_negotiated(lib):
+    stream = lib.tls_connect("chrome150", "example.com", 443, alpn=["h2", "http/1.1"])
+    try:
+        info = stream.info()
+        assert info["version"] in ("TLSv1.2", "TLSv1.3"), info["version"]
+        assert info["sni"] == "example.com"
+        assert info["verified"] is True
+        assert len(info["peer_certificate_sha256"]) == 64
+        assert isinstance(info["peer_certificate_chain_sha256"], list)
+    finally:
+        stream.close()
+    with pytest.raises(rci_bindings.RciError, match="closed"):
+        stream.info()

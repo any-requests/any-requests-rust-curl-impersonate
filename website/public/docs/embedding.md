@@ -9,7 +9,7 @@
 
 本文档回答三件事：**底层到底暴露了哪些函数和签名**、**这些函数返回的 JSON
 长什么样**，以及**每种语言怎么把库接进来**。文中「已实测」的说法，都在本机
-同一份 ABI 动态库上实际编译并运行过（ABI 11 时逐语言跑通，ABI 12/13 只追加函数与响应键、签名不变；Python 绑定与 curl_cffi 兼容层在 0.6.0 的 ABI 13 库上已重跑）：C（动态/静态）、C++、Python
+同一份 ABI 动态库上实际编译并运行过（ABI 11 时逐语言跑通，ABI 12/13 只追加函数与响应键、签名不变，ABI 14 再追加 12 个函数；Python 绑定与 curl_cffi 兼容层在 0.6.0 的 ABI 13 库上、以及本机构建的 ABI 14 库上都已重跑）：C（动态/静态）、C++、Python
 （ctypes 封装）、Java（JNA 封装，含 HTTP/3）、Node（koffi）、Go（cgo）、
 PHP（FFI）、Ruby（Fiddle）、C#（P/Invoke）、Dart（`dart:ffi`，SDK 3.14.2）。
 Swift 与 Android 本机没有对应工具链，那几节按标准写法给出、未实测。
@@ -142,7 +142,7 @@ cc main.c -L lib -l:librust_curl_impersonate_ffi.a -lstdc++ -lpthread -ldl -lm
 
 ## 2. native API 全表
 
-ABI 版本 **13**，`rci_version()` 返回它。共 **61 个函数**，全部 `extern "C"`，
+ABI 版本 **14**，`rci_version()` 返回它。共 **73 个函数**，全部 `extern "C"`，
 逐函数的完整参考（原型、所有权、`options_json` 键、回调 typedef、返回 JSON 键）
 见 [native-api.md](native-api.md)；下表是快速摘要，
 签名以 `rci.h` 为准。v1 的全部签名和 JSON 字段在 v2 里保持不变。
@@ -457,7 +457,7 @@ print(reply["status"], reply["version"])
 ## 4. Java / Kotlin
 
 归档里的 `java/` 是一份**可直接 `mvn package` 的 JNA 封装**：`RciLibrary`
-`RciLibrary` 接口声明 61 个函数，`RustCurlImpersonate` 门面类包出
+`RciLibrary` 接口声明 73 个函数，`RustCurlImpersonate` 门面类包出
 `Profile` / `Settings` / `Client` / `Response`，并带 23 个 JUnit 测试（对本地
 测试服务器跑 HTTP/1.x 与 HTTP/2 请求，另有一条真实 HTTP/3 用例）。
 
@@ -530,7 +530,7 @@ MethodHandle rciGet = linker.downcallHandle(
 - `.so` 放 `src/main/jniLibs/<abi>/librust_curl_impersonate_ffi.so`，
   JNA 在 Android 上同样可用（`Native.load` 会自动从 `jniLibs` 找）。
   Android 共享库运行时需要 NDK 的 `libc++_shared.so`。
-- 更常见的是走 NDK C++ + JNI：include `rci.h`，在 `.cpp` 里调 61 个函数，
+- 更常见的是走 NDK C++ + JNI：include `rci.h`，在 `.cpp` 里调 73 个函数，
   Kotlin 侧只面对你写的 `external fun`。静态库则不必带 `libc++_shared.so`。
 
 ---
@@ -996,7 +996,7 @@ akamai: 1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p
   6. 提交。CI 会再核对六处一致。
 
 当前的完整时间线见 [`abi-timeline.md`](abi-timeline.md)（ABI 1 的 7 个函数、
-ABI 2 的 10 个函数、ABI 3 的 5 个函数、ABI 4 的 5 个函数、ABI 5 的 12 个函数、ABI 6 的 8 个（raw TLS 6 个 + FTP 与 `rci_protocol_run`），ABI 7 的 1 个流式带选项请求（`rci_request_stream_with_options`）、ABI 8 的 `rci_cookie_header`、ABI 9 的 `rci_form_boundary`、ABI 10 的 `rci_request_wait`、ABI 11 的 `rci_option_keys`、ABI 12 的 9 个（库目录 `rci_libraries`/`rci_library_records`/`rci_library_version`/`rci_client_new_from_pool`、provider 生命周期 `rci_provider_*`、`rci_client_direct_queries`），共 61 个；ABI 13 不加函数，统一响应形状）。
+ABI 2 的 10 个函数、ABI 3 的 5 个函数、ABI 4 的 5 个函数、ABI 5 的 12 个函数、ABI 6 的 8 个（raw TLS 6 个 + FTP 与 `rci_protocol_run`），ABI 7 的 1 个流式带选项请求（`rci_request_stream_with_options`）、ABI 8 的 `rci_cookie_header`、ABI 9 的 `rci_form_boundary`、ABI 10 的 `rci_request_wait`、ABI 11 的 `rci_option_keys`、ABI 12 的 9 个（库目录 `rci_libraries`/`rci_library_records`/`rci_library_version`/`rci_client_new_from_pool`、provider 生命周期 `rci_provider_*`、`rci_client_direct_queries`）、ABI 14 的 12 个（`rci_profile_install`/`rci_profile_register`/`rci_profile_headers_after_negotiation`、`rci_tls_info`、会话句柄 `rci_session_open`/`send`/`send_nl`/`recv`/`take`/`take_line`/`starttls`/`close`），共 73 个；ABI 13 不加函数，统一响应形状）。
 
 ---
 
@@ -1016,7 +1016,7 @@ claude plugin install rust-curl-impersonate-native@any-requests-rust-curl-impers
 | 脚本 | 作用 |
 |---|---|
 | `fetch_library.py` | 按本机（含 musl/glibc 区分）或 `--target` 选 18 个目标之一，从 GitHub 下载（断点续传）、对 `SHA256SUMS` 校验、解包到 `rci/` |
-| `verify_abi.py` | 离线检查（ABI >= 3 且声明的导出一个不少——按库自己报告的版本检查到那一代：最新 ABI 12 要求 61 个，`v0.4.0` 的 ABI 3 按 22 个放行；48 预置、`NULL` 句柄/字符串、错误路径）；加 `--echo` 再断言 JA4 与 Akamai h2 与抓包一致 |
+| `verify_abi.py` | 离线检查（ABI >= 3 且声明的导出一个不少——按库自己报告的版本检查到那一代：最新 ABI 14 要求 73 个，`v0.4.0` 的 ABI 3 按 22 个放行；48 预置、`NULL` 句柄/字符串、错误路径）；加 `--echo` 再断言 JA4 与 Akamai h2 与抓包一致 |
 | `gen_declarations.py` | 从 `rci.h` 生成 Java 接口、可编译的 cgo 声明块、ctypes `argtypes/restype`，不靠手抄 |
 | `local_echo_server.py` | 离线回显服务，验证请求路径、头合并、重定向策略、二进制 body 解码 |
 
@@ -1024,11 +1024,12 @@ claude plugin install rust-curl-impersonate-native@any-requests-rust-curl-impers
 它们与本章源码同源。skill 的 `references/api.md` 就是 §2 的机器可读化版本，
 `references/troubleshooting.md` 把常见故障映射到原因。
 
-这个 skill 在 2026-12-28 更新到 **ABI 13**（skill 0.4.0）：`verify_abi.py` 现在按版本检查
-每一代新增的导出（ABI 3 的 22 个、直到 ABI 12 的库目录与 provider 九项；ABI 13 不加函数），
+这个 skill 在 2026-12-29 更新到 **ABI 14**（skill 0.5.0）：`verify_abi.py` 现在按版本检查
+每一代新增的导出（ABI 3 的 22 个、直到 ABI 12 的库目录与 provider 九项、ABI 14 的 12 个；ABI 13 不加函数），
 旧库按自己的版本只检查到那一代，所以 `v0.4.0` 的 ABI 3 库仍然可用。`rci_client_options`/
-`rci_client_cookies`/terminate 的检查都在里面。本机构建的 ABI 13 库上 18 项离线
-检查全过（0.6.0 的 `librust_curl_impersonate_ffi.so`，18 行 ok + `all checks passed`）；`v0.3.0` 发布归档在 2026-11-27
+`rci_client_cookies`/terminate 的检查都在里面。本机构建的 ABI 14 库上 18 项离线
+检查全过（`target/release/librust_curl_impersonate_ffi.so`，18 行 ok + `all checks passed`，
+含 `ok   every export of ABI 14 present`）；`v0.3.0` 发布归档在 2026-11-27
 实测过下载续传、`SHA256SUMS` 校验与 `--echo`（JA4
 `t13d1516h2_8daaf6152771_d8a2da3f94cd`），并从 GitHub 远程 `plugin
 marketplace add` + `plugin install` 走通。

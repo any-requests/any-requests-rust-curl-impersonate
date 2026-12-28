@@ -526,7 +526,7 @@ btls-sys 会读取，本 crate 的 `build.rs` 再从生成的 bindings 里探测
 ## 其他语言
 
 仓库内的 `bindings/ffi` 把本 crate 暴露成 C ABI 共享库（`cdylib` + `rci.h`），
-Python/Node/Go/Java/C++ 等都可以直接链接。ABI 版本为 **13**，共 **61 个函数**——
+Python/Node/Go/Java/C++ 等都可以直接链接。ABI 版本为 **14**，共 **73 个函数**——
 封装作者按图索骥的逐函数完整参考是 [docs/native-api.md](docs/native-api.md)，
 它由 `rci.h`、`abi-lock.json`、`abi-shapes.json` 与 Rust 文档注释生成，CI 保证不落后。
 
@@ -544,6 +544,9 @@ Python/Node/Go/Java/C++ 等都可以直接链接。ABI 版本为 **13**，共 **
 | 内省 | `rci_client_last_headers(handle)`、`rci_client_activity(handle)`、`rci_client_cookies(handle)`、`rci_client_options(handle)`、`rci_client_direct_queries(handle)` |
 | FTP / FTPS | `rci_ftp_get(profile, url, user, password, ca_pem)`——用该预置的 ClientHello 在控制通道与数据通道上下载文件（`ftp://` 明文、`ftps://` 隐式 TLS、`ftpes://` 显式 TLS） |
 | 非 HTTP 协议 | `rci_protocol_run(profile, url, action_json, ca_pem)`——`smtp(s)://`、`imap(s)://`、`pop3(s)://`、`ldap(s)://`、`mqtt(s)://`、`rtsp(s)://`（STARTTLS 或隐式 TLS）；以及 `rci_tls_connect`/`_read`/`_write`/`_shutdown`/`_free` 供自定义协议 |
+| 自定义 target（ABI 14） | `rci_profile_install(document)`、`rci_profile_register(name, base)`、`rci_profile_headers_after_negotiation(profile, http3)` |
+| 协议会话（ABI 14） | `rci_session_open(profile, kind, url, options_json)`、`rci_session_send`、`rci_session_send_nl`、`rci_session_recv`、`rci_session_take`、`rci_session_take_line`、`rci_session_starttls(session, sni)`、`rci_session_close(session)`——SMTP/IMAP/POP3/LDAP/MQTT/RTSP 跨调用保持连接，支持中途 STARTTLS |
+| 握手结果（ABI 14） | `rci_tls_info(stream)`——版本、ALPN、cipher、SNI、证书校验结果与对端证书/证书链 SHA-256 |
 | 注册与内存 | `rci_load_fingerprints(json)`、`rci_string_free(text)` |
 
 响应是 JSON 对象（`status`、`version`、`url`、`headers`、`body`、`body_is_text`）。ABI 13 让

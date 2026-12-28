@@ -7,7 +7,7 @@ description: Use when integrating rust-curl-impersonate as a native library from
 
 The fingerprint logic exists once, in Rust. Every other language talks to it
 through **one C ABI**: a shared library (`.so` / `.dylib` / `.dll`) or a static
-one (`.a` / `.lib`) plus `rci.h`, with **61 exported functions in ABI 13**.
+one (`.a` / `.lib`) plus `rci.h`, with **73 exported functions in ABI 14**.
 A library that reports ABI 3 (`v0.4.0`) has the first 22; ABI 4 adds five
 (`rci_request_with_options`, `rci_client_cookies`, `rci_client_options` and the
 two terminate calls), ABI 5 adds twelve (`rci_request_upload`, the
@@ -21,7 +21,11 @@ one each (`rci_request_stream_with_options`, `rci_cookie_header`,
 provider lifecycle and `rci_client_direct_queries`), and ABI 13 changes no
 signature: it gives `rci_request`, `rci_request_with` and `rci_request_upload`
 the same statistics keys `rci_request_with_options` already reported, and adds
-the six streaming statistics. An older library still works — the groups up to
+the six streaming statistics; ABI 14 adds twelve (`rci_profile_install` /
+`rci_profile_register` for custom targets, `rci_tls_info` and
+`rci_profile_headers_after_negotiation` for the handshake, and the eight
+`rci_session_*` calls that keep SMTP/IMAP/POP3/LDAP/MQTT/RTSP open across
+calls). An older library still works — the groups up to
 its version are checked, the newer ones skipped.
 
 This skill is the working procedure. It exists because a C ABI has no
@@ -89,7 +93,7 @@ python3 scripts/verify_abi.py --lib rci/lib --echo     # + a live request
 ```
 
 It proves what wrappers otherwise find out at runtime: every export up to the
-library's own ABI present (61 by ABI 12, unchanged at ABI 13),
+library's own ABI present (61 by ABI 12, 73 at ABI 14),
 `rci_version() >= 3`, 48 presets, `NULL` handle/string handling, unknown
 profile and unknown option errors, and — with `--echo` — that the JA4 and
 Akamai h2 fingerprints on `tls.peet.ws` match the `chrome150` capture. If the

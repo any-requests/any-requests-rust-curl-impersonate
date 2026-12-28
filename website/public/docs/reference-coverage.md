@@ -97,9 +97,9 @@ outer SNI 是配置里的 public name，服务端接受与否可用 `ech_accepte
 |---|---|---|
 | 库 | libcurl-impersonate（C ABI） | Rust crate（rlib） |
 | 命令行 | `curl-impersonate` + 各浏览器 wrapper 脚本 | 无 bin target；`examples/` 有 8 个演示程序 |
-| C ABI 共享库 | ✅ | ✅ `bindings/ffi`（cdylib + `rci.h`，ABI 13：61 个导出函数，覆盖 profile 查询、带选项建客户端、请求头、二进制响应、HTTP/3、活动记录、运行时指纹注册、上传、后台任务、WebSocket、FTP 与 SMTP/IMAP/POP3/LDAP/MQTT/RTSP 等非 HTTP 协议；CI 校验头文件与导出表一致） |
+| C ABI 共享库 | ✅ | ✅ `bindings/ffi`（cdylib + `rci.h`，ABI 14：73 个导出函数，覆盖 profile 查询、带选项建客户端、请求头、二进制响应、HTTP/3、活动记录、运行时指纹注册、上传、后台任务、WebSocket、FTP 与 SMTP/IMAP/POP3/LDAP/MQTT/RTSP 等非 HTTP 协议，以及 ABI 14 的自定义 target 注册、协商后头顺序、握手结果和协议长连接会话；CI 校验头文件与导出表一致） |
 | 预编译二进制 / CI | ✅ 多平台 release | ✅ `.github/workflows/release.yml`，`v*` tag 产出 18 个平台的 cdylib 与静态库（桌面/服务器目标另附 `echo`）与 `SHA256SUMS` |
-| 官方 Python/Node 绑定 | curl_cffi、impers | ✅ `bindings/ffi/python` 含 ctypes 绑定与 **curl_cffi 兼容层**（`from curl_cffi import requests` 一行切换，另一套 Node 绑定在 `bindings/ffi/node`）；ABI 13 是可直接封装的完整接口 |
+| 官方 Python/Node 绑定 | curl_cffi、impers | ✅ `bindings/ffi/python` 含 ctypes 绑定与 **curl_cffi 兼容层**（`from curl_cffi import requests` 一行切换，另一套 Node 绑定在 `bindings/ffi/node`）；ABI 14 是可直接封装的完整接口 |
 
 ## 5. 编译与封装状态（实测）
 

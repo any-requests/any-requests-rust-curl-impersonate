@@ -594,8 +594,8 @@ JA4 and nothing else, so the gates now sweep the whole library:
 ## Other languages
 
 `bindings/ffi` exposes the crate as a C ABI shared library (`cdylib` + `rci.h`),
-which Python/Node/Go/Java/C++ and others link directly. The ABI is version 13,
-**61 functions** — the complete, per-function reference a wrapper implements
+which Python/Node/Go/Java/C++ and others link directly. The ABI is version 14,
+**73 functions** — the complete, per-function reference a wrapper implements
 against is [docs/native-api.md](docs/native-api.md), generated from `rci.h`,
 `abi-lock.json`, `abi-shapes.json` and the Rust docs and kept current by CI.
 
@@ -613,6 +613,9 @@ against is [docs/native-api.md](docs/native-api.md), generated from `rci.h`,
 | introspection | `rci_client_last_headers(handle)`, `rci_client_activity(handle)`, `rci_client_cookies(handle)`, `rci_client_options(handle)`, `rci_client_direct_queries(handle)` |
 | FTP / FTPS | `rci_ftp_get(profile, url, user, password, ca_pem)` — download over FTP (`ftp://`), implicit TLS (`ftps://`) or explicit TLS (`ftpes://`), with the profile's ClientHello on both channels |
 | non-HTTP protocols | `rci_protocol_run(profile, url, action_json, ca_pem)` — `smtp(s)://`, `imap(s)://`, `pop3(s)://`, `ldap(s)://`, `mqtt(s)://`, `rtsp(s)://` (STARTTLS or implicit TLS), plus `rci_tls_connect`/`_read`/`_write`/`_shutdown`/`_free` for a protocol of your own |
+| custom targets (ABI 14) | `rci_profile_install(document)`, `rci_profile_register(name, base)`, `rci_profile_headers_after_negotiation(profile, http3)` |
+| protocol sessions (ABI 14) | `rci_session_open(profile, kind, url, options_json)`, `rci_session_send`, `rci_session_send_nl`, `rci_session_recv`, `rci_session_take`, `rci_session_take_line`, `rci_session_starttls(session, sni)`, `rci_session_close(session)` — SMTP/IMAP/POP3/LDAP/MQTT/RTSP kept open across calls, STARTTLS mid-stream |
+| handshake report (ABI 14) | `rci_tls_info(stream)` — version, ALPN, cipher, SNI, verified, peer certificate and chain SHA-256 |
 | registration, memory | `rci_load_fingerprints(json)`, `rci_string_free(text)` |
 
 Responses are JSON objects (`status`, `version`, `url`, `headers`, `body`,

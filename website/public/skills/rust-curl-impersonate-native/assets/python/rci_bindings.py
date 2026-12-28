@@ -1,4 +1,4 @@
-"""ctypes binding for the rust-curl-impersonate C ABI (ABI version 13).
+"""ctypes binding for the rust-curl-impersonate C ABI (ABI version 14).
 
 Copy this file into your project next to the library archive, or install it
 from the archive's ``python/`` directory. It has no third-party dependencies.
@@ -35,7 +35,18 @@ from urllib.parse import urljoin
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence, Optional
 
-ABI_VERSION = 13
+ABI_VERSION = 14
+
+# The `handle` option keys this binding spells by name (in `Client` and the
+# module helpers). `Library.check_named_option_keys()` proves each one is in
+# the library's own `rci_option_keys()` list at load, so a rename in the ABI
+# fails once at startup instead of as a silently ignored setting per call.
+NAMED_OPTION_KEYS = (
+    "timeout_ms", "read_timeout_ms", "local_address", "follow_redirects",
+    "follow_safe", "split_cookies", "http1_only", "no_system_proxy",
+    "default_headers", "base_headers", "ech_config", "pool_max_idle_per_host",
+    "http2_pseudo_order", "retry_delay_ms", "proxies", "proxy",
+)
 
 # File name of the shared library per platform.
 LIB_NAMES = {
@@ -342,6 +353,27 @@ _BUILTIN_SIGNATURES = {
         [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p],
         False,
     ),
+    # ABI 14
+    "rci_profile_install": (ctypes.c_void_p, [ctypes.c_char_p], True),
+    "rci_profile_register": (ctypes.c_void_p, [ctypes.c_char_p, ctypes.c_char_p], True),
+    "rci_session_open": (
+        ctypes.c_void_p,
+        [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p],
+        False,
+    ),
+    "rci_session_send": (ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_char_p], True),
+    "rci_session_send_nl": (ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_char_p], True),
+    "rci_session_recv": (ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_int64], True),
+    "rci_session_take": (ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_uint32], True),
+    "rci_session_take_line": (ctypes.c_void_p, [ctypes.c_void_p], True),
+    "rci_session_starttls": (ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_char_p], True),
+    "rci_session_close": (None, [ctypes.c_void_p], False),
+    "rci_tls_info": (ctypes.c_void_p, [ctypes.c_void_p], True),
+    "rci_profile_headers_after_negotiation": (
+        ctypes.c_void_p,
+        [ctypes.c_char_p, ctypes.c_int64],
+        True,
+    ),
 }
 
 
@@ -430,6 +462,7 @@ class Library:
             if header else dict(_BUILTIN_SIGNATURES)
         self._bind()
         self.check_abi()
+        self.check_named_option_keys()
 
     def _bind(self) -> None:
         """Apply a signature to every function the header declares.
@@ -513,6 +546,23 @@ class Library:
         this binding being updated.
         """
         return self._take(self.dll.rci_option_keys())
+
+    def check_named_option_keys(self) -> None:
+        """Refuse to run when the `handle` keys no longer include one this
+        binding names.
+
+        A rename in the ABI then fails here, at load, and not as a setting
+        that is silently ignored on every request. `NAMED_OPTION_KEYS` is the
+        set the constructor validates; `Client` and the module helpers spell
+        these names, so a stale one is caught once rather than per call.
+        """
+        known = set(self.option_keys().get("handle", []))
+        stale = [key for key in NAMED_OPTION_KEYS if key not in known]
+        if stale:
+            raise RciError(
+                f"this binding names {', '.join(stale)}, which the library "
+                f"(ABI {self.version}) does not accept"
+            )
 
     def form_boundary(self, profile: str, style: Optional[str] = None) -> str:
         """The multipart boundary the profile's browser would use (ABI 9).
@@ -620,6 +670,138 @@ class Library:
         reply = self._take(self.dll.rci_load_fingerprints(text.encode()))
         if "error" in reply:
             raise RciError(reply["error"])
+
+    # -- ABI 12: the fingerprint-library catalogue --------------------------
+    def libraries(self) -> list[str]:
+        """The fingerprint libraries this build embeds (`rci_libraries`, ABI 12)."""
+        reply = self._take(self.dll.rci_libraries())
+        return [str(name) for name in reply["libraries"]]
+
+    def library_records(self, library: str) -> dict[str, Any]:
+        """Every entry a library supplies, with the versions each one covers.
+
+        The reply is `{"library","versions":[names],"entries":[...]}`; an
+        unknown library is an error object with `kind == "unknown_library"`.
+        """
+        reply = self._take(self.dll.rci_library_records(library.encode()))
+        if "error" in reply:
+            _raise_error(reply)
+        return reply
+
+    def library_version(self, library: str, version: str) -> dict[str, Any]:
+        """The entry covering `version` (`rci_library_version`, ABI 12)."""
+        reply = self._take(self.dll.rci_library_version(library.encode(), version.encode()))
+        if "error" in reply:
+            _raise_error(reply)
+        return reply
+
+    # -- ABI 12: the provider registry ---------------------------------------
+    def providers(self) -> list[dict[str, Any]]:
+        """Every registered provider in priority order (`rci_provider_list`)."""
+        return list(self._take(self.dll.rci_provider_list())["providers"])
+
+    def provider_of(self, name: str) -> dict[str, Any]:
+        """The provider a name resolves through (`rci_provider_of`, ABI 12)."""
+        reply = self._take(self.dll.rci_provider_of(name.encode()))
+        if "error" in reply:
+            _raise_error(reply)
+        return reply
+
+    def remove_provider(self, provider_id: str) -> None:
+        """Drop a run-time provider; a built-in one is locked and refused."""
+        reply = self._take(self.dll.rci_provider_remove(provider_id.encode()))
+        if "error" in reply:
+            _raise_error(reply)
+
+    def refresh_providers(self) -> dict[str, Any]:
+        """Reload every run-time provider; the reply names what refreshed.
+
+        `{"refreshed":[...],"errors":[...]}`
+        """
+        return self._take(self.dll.rci_provider_refresh())
+
+    # -- ABI 12: a handle picked out of a version pool -----------------------
+    def client_from_pool(self, library: str, rule: str = "newest",
+                         min_version: Optional[str] = None,
+                         max_version: Optional[str] = None) -> "Client":
+        """A client whose profile is picked from `library`'s versions.
+
+        `rule` is `"newest"`, `"random_shape"`, `"random_version"` or
+        `"fixed"`. A None bound is "no bound"; an empty string is a bound no
+        version satisfies, exactly as `rci.h` reads a NULL.
+        """
+        handle = self.dll.rci_client_new_from_pool(
+            library.encode(), rule.encode(),
+            min_version.encode() if min_version is not None else None,
+            max_version.encode() if max_version is not None else None,
+        )
+        if not handle:
+            raise RciError(self._last_error() or "rci_client_new_from_pool returned NULL")
+        return Client.from_handle(self, handle, library)
+
+    # -- ABI 14: caller-written records --------------------------------------
+    def install_profile(self, document: Any) -> dict[str, Any]:
+        """Install a caller-written ProfileSpec document (`rci_profile_install`).
+
+        `document` is JSON text or a dict. The installed name is selectable
+        with `client()`, `profile_info()` and `load_fingerprints()`'s
+        `extends`. Returns the installed record.
+        """
+        text = json.dumps(document) if isinstance(document, Mapping) else str(document)
+        reply = self._take(self.dll.rci_profile_install(text.encode()))
+        if "error" in reply:
+            _raise_error(reply)
+        return reply
+
+    def register_profile(self, name: str, base: str) -> dict[str, Any]:
+        """Register `name` as another way to select `base` (`rci_profile_register`).
+
+        The wire settings stay `base`'s; a built-in name or a registered one
+        is refused.
+        """
+        reply = self._take(self.dll.rci_profile_register(name.encode(), base.encode()))
+        if "error" in reply:
+            _raise_error(reply)
+        return reply
+
+    def profile_headers_after_negotiation(self, profile: str,
+                                          http3: bool = False) -> dict[str, Any]:
+        """The header set a profile sends once a protocol is negotiated.
+
+        `http3=True` asks for the HTTP/3 list; the reply's `http3` field is
+        true only when one was actually returned. `{"http3":bool,
+        "headers":[[name,value],...]}`
+        """
+        reply = self._take(self.dll.rci_profile_headers_after_negotiation(
+            profile.encode(), 1 if http3 else 0))
+        if "error" in reply:
+            _raise_error(reply)
+        return reply
+
+    # -- ABI 14: a protocol session that stays open --------------------------
+    def session_open(self, profile: str, kind: str, url: str,
+                     sni: Optional[str] = None, ca_pem: Optional[str] = None) -> "ProtocolSession":
+        """An SMTP/IMAP/POP3/LDAP/MQTT/RTSP conversation kept open across calls.
+
+        Nothing is read at open: the server's greeting is the first `recv`.
+        `sni` is the name the certificate is checked against (the URL's host
+        otherwise); `ca_pem` adds trust roots on top of the system store.
+        `kind` must be one the URL's scheme speaks (`smtp`/`imaps`/`pop3s`/
+        `ldap`/`mqtts`/`rtsps` too), or the call is refused before a socket.
+        """
+        options: dict[str, Any] = {}
+        if sni is not None:
+            options["sni"] = sni
+        if ca_pem is not None:
+            options["ca_pem"] = ca_pem
+        encoded = json.dumps(options) if options else None
+        handle = self.dll.rci_session_open(
+            profile.encode(), kind.encode(), url.encode(),
+            encoded.encode() if encoded is not None else None,
+        )
+        if not handle:
+            raise RciError(self._last_error() or "rci_session_open returned NULL")
+        return ProtocolSession(self, handle, kind, url)
 
 
 # ---------------------------------------------------------------------------
@@ -1241,6 +1423,31 @@ class Client:
         """The preset whose bytes this handle sends."""
         self._check()
         return self._lib._take_text(self._lib.dll.rci_client_profile(self._handle))
+
+    def direct_queries(self) -> list[str]:
+        """The names this handle handed to the system resolver (`rci_client_direct_queries`).
+
+        A name here was resolved by the caller's own resolver, not through a
+        DoH endpoint, which is what a fingerprint-aware resolver reports.
+        """
+        self._check()
+        return list(self._lib._take(self._lib.dll.rci_client_direct_queries(self._handle))["names"])
+
+    @classmethod
+    def from_handle(cls, library: "Library", handle: Any, profile: str) -> "Client":
+        """Wrap a handle a library entry point returned (`rci_client_new_from_pool`).
+
+        The caller keeps every method; `profile` is the name the entry point
+        reported, which for a pool pick is the entry it chose.
+        """
+        client = cls.__new__(cls)
+        client._lib = library
+        client.profile = profile
+        client._raise_for_status = False
+        client._encoding = None
+        client._ca_pem = None
+        client._handle = handle
+        return client
 
     # -- lifecycle ------------------------------------------------------------
     def _response(self, response: "Response") -> "Response":
@@ -2251,6 +2458,20 @@ class TlsStream:
                 return
             yield line
 
+    def info(self) -> dict[str, Any]:
+        """What this handshake negotiated (`rci_tls_info`, ABI 14).
+
+        `{"version","alpn","cipher","sni","verified",
+        "peer_certificate_sha256","peer_certificate_chain_sha256"}`. A closed
+        stream answers the library's "the TLS stream is closed" error.
+        """
+        if self._closed:
+            raise RciError("the TLS stream is closed")
+        reply = self._lib._take(self._lib.dll.rci_tls_info(self._pointer))
+        if "error" in reply:
+            _raise_error(reply)
+        return reply
+
     def close(self) -> None:
         if not self._closed:
             self._closed = True
@@ -2269,6 +2490,124 @@ class TlsStream:
                 self._lib.dll.rci_tls_free(self._pointer)
         except Exception:  # noqa: BLE001 - interpreter shutdown is not worth crashing over
             pass
+
+
+# The protocols `rci_session_open` speaks. The URL's scheme picks the TLS
+# half: `smtp` is plain (upgraded with `starttls()`), `smtps` is TLS from the
+# first byte, and `imaps`/`pop3s`/`ldaps`/`mqtts`/`rtsps` likewise.
+SESSION_KINDS = ("smtp", "imap", "pop3", "ldap", "mqtt", "rtsp")
+
+
+class ProtocolSession:
+    """An SMTP/IMAP/POP3/LDAP/MQTT/RTSP conversation kept open across calls.
+
+    The counterpart of `rci_protocol_run`, which runs one action per
+    connection: this handle keeps the socket, the buffer and the TLS state,
+    so a caller can send the second command, a paginated search, a subscribe.
+    One handle, one thread. `close()` is idempotent.
+
+    `send`/`send_line` write a line (`CRLF` appended); `send(None)` reads the
+    reply to an earlier `send_line` without writing. `recv`/`take`/`take_line`
+    return the ABI's chunk object (`{"bytes","length","hex","text","is_text"}`);
+    `take_line` reads nothing from the socket, it reports what the server
+    pushed past the last consumed byte.
+    """
+
+    def __init__(self, library: "Library", pointer: Any, kind: str, url: str) -> None:
+        self._lib = library
+        self._pointer: Optional[int] = pointer
+        self.kind = kind
+        self.url = url
+
+    def _check(self) -> None:
+        if not self._pointer:
+            raise RciError("rci: session is closed")
+
+    def _take(self, pointer: Any, label: str) -> dict[str, Any]:
+        reply = self._lib._take(pointer)
+        if "error" in reply:
+            raise RciError(str(reply["error"]), reply.get("kind") if isinstance(reply.get("kind"), str) else None)
+        return reply
+
+    def send(self, line: Optional[str] = None) -> dict[str, Any]:
+        """Write one line and read exactly one reply line.
+
+        `{"line":..., "length":<bytes written>}`; a line that arrives
+        unasked (a multi-line reply) is buffered for `take_line`.
+        """
+        self._check()
+        return self._take(
+            self._lib.dll.rci_session_send(
+                self._pointer, line.encode() if line is not None else None),
+            "send")
+
+    def send_line(self, line: str) -> dict[str, Any]:
+        """Write one line without reading its reply (`rci_session_send_nl`).
+
+        `{"sent":..., "length":<bytes written>}`. Read the reply with
+        `send()` (no line) or `recv()`.
+        """
+        self._check()
+        return self._take(
+            self._lib.dll.rci_session_send_nl(self._pointer, line.encode()), "send_nl")
+
+    def recv(self, timeout_ms: int = -1) -> dict[str, Any]:
+        """The next bytes the server sends, whatever they are.
+
+        `-1` waits indefinitely, `0` returns only what is buffered (an empty
+        chunk when nothing is). The chunk is `{"bytes","length","hex","text",
+        "is_text"}`.
+        """
+        self._check()
+        return self._take(self._lib.dll.rci_session_recv(self._pointer, timeout_ms), "recv")
+
+    def take(self, length: int) -> dict[str, Any]:
+        """Exactly `length` bytes, waiting for the rest of the frame.
+
+        `0` answers with what the channel holds right now; a close mid-way is
+        an error that names how many bytes did arrive.
+        """
+        self._check()
+        return self._take(self._lib.dll.rci_session_take(self._pointer, length), "take")
+
+    def take_line(self) -> dict[str, Any]:
+        """What the server pushed past the last consumed byte; nothing is read."""
+        self._check()
+        return self._take(self._lib.dll.rci_session_take_line(self._pointer), "take_line")
+
+    def starttls(self, sni: Optional[str] = None) -> dict[str, Any]:
+        """Upgrade a plain session in place with the protocol's own ask.
+
+        SMTP sends `STARTTLS`, IMAP a tagged `STARTTLS`, POP3 `STLS`, LDAP a
+        BER `ExtendedRequest`. A refusal leaves the session plain and usable.
+        `{"tls":true,"sni":...}` once inside TLS.
+        """
+        self._check()
+        return self._take(
+            self._lib.dll.rci_session_starttls(
+                self._pointer, sni.encode() if sni is not None else None),
+            "starttls")
+
+    def tls_info(self) -> dict[str, Any]:
+        """`rci_tls_info` for this session's TLS channel, after `starttls()`."""
+        self._check()
+        return self._take(self._lib.dll.rci_tls_info(self._pointer), "tls_info")
+
+    def close(self) -> None:
+        """`close_notify` inside TLS, then the socket. A second call is a no-op."""
+        if self._pointer:
+            self._lib.dll.rci_session_close(self._pointer)
+            self._pointer = None
+
+    def __enter__(self) -> "ProtocolSession":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def __repr__(self) -> str:
+        state = "closed" if not self._pointer else "open"
+        return f"ProtocolSession({self.kind!r}, {self.url!r}, {state})"
 
 
 class Profile:

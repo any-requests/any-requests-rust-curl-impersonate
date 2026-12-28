@@ -30,10 +30,10 @@
 
 ## 2. C ABI 能给你什么，不能给你什么
 
-ABI 13 有 61 个函数（逐函数参考见 `docs/native-api.md`，摘要见 `docs/embedding.md` §2）。封装的**能力边界**就在这张
+ABI 14 有 73 个函数（逐函数参考见 `docs/native-api.md`，摘要见 `docs/embedding.md` §2）。封装的**能力边界**就在这张
 表上，先看清再决定要不要自己加函数：
 
-**有：** 61 个函数中包含 `rci_cookie_header`（curl_cffi 的 `Cookie` 线上顺序与 scope 过滤，绑定不必再自己拼），48 个预置 + 库里全部记录的枚举与元数据、流式上传（`rci_request_upload` 从回调拉 body）、后台任务（`rci_request_start`/`poll`/`wait`/`job_free`，`wait` 在库里用条件变量阻塞，绑定不必自己写轮询+睡眠+截止）、带选项建句柄（超时/代理/默认头/
+**有：** 73 个函数中包含 `rci_cookie_header`（curl_cffi 的 `Cookie` 线上顺序与 scope 过滤，绑定不必再自己拼），48 个预置 + 库里全部记录的枚举与元数据、流式上传（`rci_request_upload` 从回调拉 body）、后台任务（`rci_request_start`/`poll`/`wait`/`job_free`，`wait` 在库里用条件变量阻塞，绑定不必自己写轮询+睡眠+截止）、带选项建句柄（超时/代理/默认头/
 重定向策略/cookie 拆分/http1_only）、带逐请求头与任意方法的请求、二进制安全响应
 （非 UTF-8 走十六进制）、一次性 GET、HTTP/3 GET、最近响应头、cookie 变更与
 重定向历史、运行时注册指纹记录、句柄释放、线程局部错误串。
@@ -44,9 +44,17 @@ ABI 13 有 61 个函数（逐函数参考见 `docs/native-api.md`，摘要见 `d
 `rci_provider_refresh`/`rci_provider_of`）、库目录枚举（`rci_libraries`）、会话证据
 （`rci_client_direct_queries` 报告交给系统解析器的域名）。
 
-**没有（要用 Rust API）：** 自定义 `target` 的注册（`ProfileSpec`/`Profile::register`，
-目前只有 JSON provider 一条路）、`rci_tls_*` 之外的自定义协议栈接线、协议客户端的长连接
-复用（`rci_protocol_run` 一次调用一个动作）。指纹旋钮（cipher/曲线/签名算法顺序、
+**有（ABI 14 补上）：** 自定义 target 注册（`rci_profile_install` 收整份
+`ProfileSpec` JSON、`rci_profile_register` 把新名字别名到已有 wire 设置）、协商
+后的抓取头顺序（`rci_profile_headers_after_negotiation`，含 HTTP/3 字段集）、
+握手结果可观测（`rci_tls_info` 给版本/ALPN/cipher/SNI/是否验过证书/叶子与链的
+SHA-256），以及协议长连接（`rci_session_open`/`send`/`send_nl`/`recv`/`take`/
+`take_line`/`starttls`/`close`，SMTP/IMAP/POP3/LDAP/MQTT/RTSP 一条连接跨多次调用，
+含 STARTTLS 中途升级）。
+
+**没有（要用 Rust API）：** `rci_tls_*` 之外的自定义协议栈接线、指纹旋钮与
+HTTP/3 传输层参数（QUIC 的 CID/transport 参数、TLS 会话复用计数）没有单独暴露。
+指纹旋钮（cipher/曲线/签名算法顺序、
 扩展顺序、GREASE、ALPS、ECH、证书压缩、HTTP/2 SETTINGS、HTTP/3 传输参数、multipart
 边界、WebSocket 某一路的头与 TLS）经 `options_json` 的键都能设；multipart、流式响应、
 自定义根证书、mTLS 客户端证书、WebSocket 升级也都有对应函数。

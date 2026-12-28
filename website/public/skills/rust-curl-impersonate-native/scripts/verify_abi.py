@@ -57,10 +57,17 @@ ABI12_EXPORTS = {
     "rci_provider_list", "rci_provider_remove", "rci_provider_refresh",
     "rci_provider_of",
 }
+ABI14_EXPORTS = {
+    "rci_profile_install", "rci_profile_register",
+    "rci_profile_headers_after_negotiation", "rci_tls_info",
+    "rci_session_open", "rci_session_send", "rci_session_send_nl",
+    "rci_session_recv", "rci_session_take", "rci_session_take_line",
+    "rci_session_starttls", "rci_session_close",
+}
 EXPECTED_EXPORTS = (
     ABI3_EXPORTS | ABI4_EXPORTS | ABI5_EXPORTS | ABI6_EXPORTS
     | ABI7_EXPORTS | ABI8_EXPORTS | ABI9_EXPORTS | ABI10_EXPORTS
-    | ABI11_EXPORTS | ABI12_EXPORTS
+    | ABI11_EXPORTS | ABI12_EXPORTS | ABI14_EXPORTS
 )
 
 # Reference fingerprints for chrome150, from a capture; a wrapper whose profile
@@ -188,6 +195,7 @@ def main():
         (3, ABI3_EXPORTS), (4, ABI4_EXPORTS), (5, ABI5_EXPORTS), (6, ABI6_EXPORTS),
         (7, ABI7_EXPORTS), (8, ABI8_EXPORTS), (9, ABI9_EXPORTS),
         (10, ABI10_EXPORTS), (11, ABI11_EXPORTS), (12, ABI12_EXPORTS),
+        (13, frozenset()), (14, ABI14_EXPORTS),
     )
     required = set()
     for introduced, exports in groups:

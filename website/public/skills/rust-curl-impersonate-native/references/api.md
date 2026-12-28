@@ -1,7 +1,7 @@
-# The C ABI — authoritative contract (ABI version 13)
+# The C ABI — authoritative contract (ABI version 14)
 
 Derived from `rci.h`; every statement here was verified against a built library.
-61 functions, all `extern "C"`. The ABI is append-only: every signature and
+73 functions, all `extern "C"`. The ABI is append-only: every signature and
 JSON shape that shipped in an earlier version is unchanged, and a new version
 only appends.
 
@@ -23,7 +23,7 @@ Consequences per language:
   may be `String` because it is borrowed.
 - Anything else: keep the raw pointer, read the bytes, then free.
 
-## The 61 functions
+## The 73 functions
 
 Every function below is one `extern "C"` symbol. Grouped by the ABI that
 introduced it; a library that reports ABI `N` exports every group up to `N`.
@@ -162,6 +162,54 @@ char        *rci_provider_remove(const char *id);                /* {"error":...
 char        *rci_provider_refresh(void);                         /* {"refreshed":[...],"errors":[...]} */
 char        *rci_provider_of(const char *name);                  /* the provider winning a name */
 ```
+
+#### ABI 14 — 12 functions
+
+```c
+char        *rci_profile_install(const char *document);          /* {"name","wire","family","platform","fidelity":null,"has_http3"} */
+char        *rci_profile_register(const char *name, const char *base); /* {"name","wire":"<base>'s wire"} */
+char        *rci_profile_headers_after_negotiation(const char *profile, int64_t http3);
+                                                                 /* {"http3":bool,"headers":[["name","value"],...]} */
+char        *rci_tls_info(RciTlsStream *stream);                 /* {"version","alpn","cipher","sni","verified","peer_certificate_sha256","peer_certificate_chain_sha256"} */
+RciSession  *rci_session_open(const char *profile, const char *kind,
+                              const char *url, const char *options_json);
+                                                                 /* NULL with rci_last_error() on failure */
+char        *rci_session_send(RciSession *session, const char *line);     /* {"line","length"} — NULL line = read only */
+char        *rci_session_send_nl(RciSession *session, const char *line);  /* {"sent","length"} */
+char        *rci_session_recv(RciSession *session, int64_t timeout_ms);   /* chunk: {"bytes","length","hex","text","is_text"} */
+char        *rci_session_take(RciSession *session, uint32_t length);      /* the same chunk, exactly length bytes */
+char        *rci_session_take_line(RciSession *session);                  /* the same chunk, pushed bytes only */
+char        *rci_session_starttls(RciSession *session, const char *sni);  /* {"tls":true,"sni":...} */
+void         rci_session_close(RciSession *session);                      /* idempotent, NULL safe */
+```
+
+ABI 13 ships no new symbol: it changes the response shape only.
+
+- `rci_profile_install` writes a captured-or-synthetic target. `family` names
+  the engine family, `platform` is "" when it applies everywhere, and
+  `fidelity` stays null. A built-in target name or an unknown key is an error.
+- `rci_profile_register` makes `name` resolve to `base`'s wire settings; a
+  built-in name or an already-registered name is refused.
+- `rci_profile_headers_after_negotiation` returns the captured header order;
+  `http3` in the reply is true only when an HTTP/3 list actually came back, so
+  a profile without QUIC configuration falls back to the regular list.
+- `rci_tls_info` reports the negotiated handshake: `version` is "TLSv1.2" /
+  "TLSv1.3", `alpn` is "" when the server selected none, and
+  `peer_certificate_chain_sha256` is the leaf followed by the intermediates the
+  server sent. A closed stream answers `{"error":"...","kind":"closed"}`.
+- The `rci_session_*` family keeps one connection open across calls for SMTP,
+  IMAP, POP3, LDAP, MQTT and RTSP. `kind` and the URL's scheme must agree
+  (`kind imap does not speak the smtp scheme`); `mqtt`/`rtsp` have no plain
+  form, so the URL must be `mqtts://` / `rtsps://`. `rci_session_recv` takes a
+  `timeout_ms` (-1 waits indefinitely, 0 returns only buffered bytes), and its
+  chunk object's `bytes`/`hex` are the same lowercase hex — `text` is the
+  UTF-8 view, empty when the chunk is not text. `rci_session_take_line` never
+  reads the socket: it returns only what the server pushed past the last
+  consumed byte. `rci_session_starttls` upgrades in place (SMTP STARTTLS,
+  IMAP/POP3 STARTTLS/STLS, LDAP's BER StartTLS ExtendedRequest) and leaves
+  the session plain and usable when the server refuses. `rci_session_close`
+  is idempotent, and every other call on a closed pointer answers
+  "null session".
 
 ## Errors, exactly as they come back
 
