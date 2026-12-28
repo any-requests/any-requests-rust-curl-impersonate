@@ -113,6 +113,62 @@ impl TlsProfile {
     }
 }
 
+/// What a completed handshake actually negotiated.
+///
+/// The ClientHello is the profile's; the version, ALPN protocol, cipher and
+/// certificate are the peer's pick. A caller that wants to prove the profile's
+/// fingerprint travelled on the wire reads these back from the live stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsNegotiated {
+    /// `"TLSv1.2"` or `"TLSv1.3"`: the version negotiated, not the range.
+    pub version: String,
+    /// The selected ALPN protocol; empty when the peer selected none.
+    pub alpn: String,
+    /// The negotiated cipher suite's name.
+    pub cipher: String,
+    /// The name the certificate was checked against (the SNI that was sent).
+    pub sni: String,
+    /// True when X.509 verification passed.
+    pub verified: bool,
+    /// The leaf certificate's SHA-256, lowercase hex; empty when the peer
+    /// presented no certificate.
+    pub peer_certificate_sha256: String,
+    /// The chain the peer sent, leaf first, each SHA-256 as lowercase hex.
+    /// Never empty when a certificate was presented: a peer that sent only
+    /// its leaf answers with that one certificate.
+    pub peer_certificate_chain_sha256: Vec<String>,
+}
+
+/// The parameters a completed handshake negotiated on `stream`.
+///
+/// `sni` is what the caller asked the certificate to be checked against (the
+/// record layer does not report it back), and the rest is read from the live
+/// TLS state.
+pub fn negotiated<S>(stream: &RawTlsStream<S>, sni: &str) -> TlsNegotiated {
+    let ssl = stream.inner().ssl();
+    let alpn = ssl.selected_alpn_protocol().map(|bytes| String::from_utf8_lossy(bytes).into_owned()).unwrap_or_default();
+    let leaf = ssl.peer_certificate().and_then(|cert| x509_sha256(&cert)).unwrap_or_default();
+    let mut chain: Vec<String> = ssl.peer_cert_chain().map(|chain| chain.iter().filter_map(x509_sha256).collect()).unwrap_or_default();
+    if chain.is_empty() && !leaf.is_empty() {
+        chain.push(leaf.clone());
+    }
+    TlsNegotiated {
+        version: ssl.version_str().to_string(),
+        alpn,
+        cipher: ssl.current_cipher().map(|cipher| cipher.name().to_string()).unwrap_or_default(),
+        sni: sni.to_string(),
+        verified: ssl.verify_result().is_ok(),
+        peer_certificate_sha256: leaf,
+        peer_certificate_chain_sha256: chain,
+    }
+}
+
+/// A certificate's SHA-256 digest as lowercase hex.
+fn x509_sha256(cert: &btls::x509::X509Ref) -> Option<String> {
+    let digest = cert.digest(btls::hash::MessageDigest::sha256()).ok()?;
+    Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

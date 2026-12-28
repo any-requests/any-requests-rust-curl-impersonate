@@ -398,6 +398,8 @@ fn classify_error_text(message: &str) -> &'static str {
         "proxy"
     } else if text.contains("dns") || text.contains("resolve") {
         "dns"
+    } else if text.contains("stream is closed") {
+        "closed"
     } else if text.contains("connect") || text.contains("connection reset") || text.contains("connection closed") {
         "connection"
     } else if text.contains("builder error") {
@@ -8756,6 +8758,8 @@ pub struct RciTlsStream {
     /// blocking forever.
     runtime: Option<tokio::runtime::Runtime>,
     stream: Option<rust_curl_impersonate::raw_tls::RawTlsStream<tokio::net::TcpStream>>,
+    /// The name the certificate was checked against, kept for `rci_tls_info`.
+    sni: Option<String>,
 }
 
 /// Connect a TCP socket to `host:port`, then drive the profile's TLS handshake
@@ -8874,6 +8878,7 @@ fn connect_tls_stream(
     Ok(Box::new(RciTlsStream {
         runtime: Some(runtime),
         stream: Some(stream),
+        sni: Some(sni.to_string()),
     }))
 }
 
@@ -8957,6 +8962,88 @@ pub extern "C" fn rci_tls_shutdown(stream: *mut RciTlsStream) {
         if let Some(mut tls) = stream.stream.take() {
             use tokio::io::AsyncWriteExt;
             let _ = runtime.block_on(async { tls.shutdown().await });
+        }
+    }
+}
+
+/// The parameters a handshake actually negotiated on an `RciTlsStream`.
+///
+/// The ClientHello is the profile's; the version, ALPN protocol, cipher and
+/// certificate are the peer's pick, so a caller that wants to prove the
+/// fingerprint travelled on the wire reads them back from the live stream.
+/// A stream that was shut down answers `{"error":...,"kind":"closed"}`; the
+/// caller frees the result with `rci_string_free`.
+///
+/// ABI 14, added 2026-12-28.
+#[no_mangle]
+pub extern "C" fn rci_tls_info(stream: *mut RciTlsStream) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<String, String> {
+        if stream.is_null() {
+            return Err("null TLS stream".to_string());
+        }
+        // SAFETY: the pointer is valid for the call by contract.
+        let stream = unsafe { &*stream };
+        let Some(tls) = stream.stream.as_ref() else {
+            return Err("the TLS stream is closed".to_string());
+        };
+        Ok(tls_info_json(tls, stream.sni.as_deref().unwrap_or_default()))
+    }))
+    .unwrap_or_else(|_| Err("panic in rust-curl-impersonate".to_string()));
+    match result {
+        Ok(answer) => into_c_string(answer),
+        Err(message) => {
+            set_last_error(message.clone());
+            into_c_string(error_json_for_test(&message))
+        }
+    }
+}
+
+/// The `rci_tls_info` object, from the core crate's reading of the handshake.
+fn tls_info_json(stream: &rust_curl_impersonate::raw_tls::RawTlsStream<tokio::net::TcpStream>, sni: &str) -> String {
+    let negotiated = rust_curl_impersonate::raw_tls::negotiated(stream, sni);
+    serde_json::json!({
+        "version": negotiated.version,
+        "alpn": negotiated.alpn,
+        "cipher": negotiated.cipher,
+        "sni": negotiated.sni,
+        "verified": negotiated.verified,
+        "peer_certificate_sha256": negotiated.peer_certificate_sha256,
+        "peer_certificate_chain_sha256": negotiated.peer_certificate_chain_sha256,
+    })
+    .to_string()
+}
+
+/// The header set a profile sends when a protocol is negotiated.
+///
+/// `http3` non-zero asks for the HTTP/3 field set (the captured QUIC list,
+/// when the record has one; the regular list otherwise), zero for the
+/// regular (HTTP/1.1/HTTP/2) list. `http3` in the reply is true only when
+/// an HTTP/3 list was actually returned. An unknown profile is an error
+/// object.
+///
+/// ABI 14, added 2026-12-28.
+#[no_mangle]
+pub extern "C" fn rci_profile_headers_after_negotiation(profile: *const c_char, http3: i64) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<String, String> {
+        let name = unsafe { opt_str(profile) }?;
+        let record = rust_curl_impersonate::Profile::find(name).ok_or_else(|| format!("unknown profile {name}"))?;
+        let prepared = rust_curl_impersonate::Prepared::prepare(record, &rust_curl_impersonate::Overrides::default())
+            .map_err(|error| error.to_string())?;
+        let wants_http3 = http3 != 0;
+        let answered_http3 = wants_http3 && prepared.http3().is_some();
+        let headers = prepared.headers_for(answered_http3);
+        let rows: Vec<serde_json::Value> = headers
+            .into_iter()
+            .map(|(name, value)| serde_json::Value::Array(vec![serde_json::Value::String(name), serde_json::Value::String(value)]))
+            .collect();
+        Ok(serde_json::json!({ "http3": answered_http3, "headers": rows }).to_string())
+    }))
+    .unwrap_or_else(|_| Err("panic in rust-curl-impersonate".to_string()));
+    match result {
+        Ok(answer) => into_c_string(answer),
+        Err(message) => {
+            set_last_error(message.clone());
+            into_c_string(error_json_for_test(&message))
         }
     }
 }

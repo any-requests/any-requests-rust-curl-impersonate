@@ -231,6 +231,15 @@
       "since": 11,
       "added": "2026-12-10"
     },
+    "rci_profile_headers_after_negotiation": {
+      "returns": "char *",
+      "params": [
+        "const char *",
+        "int64_t"
+      ],
+      "since": 14,
+      "added": "2026-12-28"
+    },
     "rci_profile_info": {
       "returns": "char *",
       "params": [
@@ -532,6 +541,14 @@
       ],
       "since": 6,
       "added": "2026-12-04"
+    },
+    "rci_tls_info": {
+      "returns": "char *",
+      "params": [
+        "RciTlsStream *"
+      ],
+      "since": 14,
+      "added": "2026-12-28"
     },
     "rci_tls_read": {
       "returns": "int64_t",

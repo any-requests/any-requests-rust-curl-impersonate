@@ -308,6 +308,19 @@
     "rci_session_starttls": {
       "tls": "boolean",
       "sni": "string"
+    },
+    "rci_tls_info": {
+      "version": "string",
+      "alpn": "string",
+      "cipher": "string",
+      "sni": "string",
+      "verified": "boolean",
+      "peer_certificate_sha256": "string",
+      "peer_certificate_chain_sha256": "array"
+    },
+    "rci_profile_headers_after_negotiation": {
+      "http3": "boolean",
+      "headers": "array"
     }
   },
   "error": {

@@ -332,5 +332,17 @@ public interface RciLibrary extends Library {
      *  same pointer is a no-op too. */
     void rci_session_close(Pointer session);
 
+    /** The parameters the handshake on a TLS stream negotiated:
+     *  {"version","alpn","cipher","sni","verified",
+     *  "peer_certificate_sha256","peer_certificate_chain_sha256"}. A closed
+     *  stream answers {"error":...,"kind":"closed"}. */
+    Pointer rci_tls_info(Pointer stream);
+
+    /** The header list the profile sends once a protocol is negotiated:
+     *  {"http3":bool,"headers":[[name,value],...]}. http3=1 asks for the
+     *  HTTP/3 list; a profile without one, or http3=0, answers the regular
+     *  list with http3=false. */
+    Pointer rci_profile_headers_after_negotiation(String profile, long http3);
+
     void rci_string_free(Pointer text);
 }

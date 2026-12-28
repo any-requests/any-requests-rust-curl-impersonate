@@ -11389,6 +11389,164 @@ fn an_installed_spec_builds_a_client() {
     assert_eq!(info["deviation"], serde_json::json!(null), "{info}");
 }
 
+// ---------------------------------------------------------------------------
+// ABI 14: the negotiated TLS parameters, and the header set a protocol gets
+// ---------------------------------------------------------------------------
+
+/// `sha256` of a PEM certificate, read back through the engine's own parser so
+/// the comparison does not need a second digest implementation.
+/// SHA-256 of a PEM certificate's DER bytes, lowercase hex: the digest
+/// `openssl x509 -outform der | sha256sum` reports for the same file.
+fn pem_sha256(pem: &str) -> String {
+    let cert = btls::x509::X509::from_pem(pem.as_bytes()).expect("the server pem parses");
+    let der = cert.to_der().expect("the certificate re-encodes to DER");
+    let digest = btls::hash::hash(btls::hash::MessageDigest::sha256(), &der).expect("sha256");
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The same digest computed by the `openssl` command line, so the test
+/// checks one independent implementation against another. A host without
+/// openssl cannot provide the second opinion, so it skips.
+fn openssl_sha256(pem: &str) -> Option<String> {
+    let dir = std::env::temp_dir().join(format!("rci-pem-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("leaf.pem");
+    std::fs::write(&path, pem).ok()?;
+    let output = std::process::Command::new("openssl").args(["x509", "-in", path.to_str()?, "-outform", "der"]).output().ok()?;
+    let _ = std::fs::remove_file(&path);
+    if !output.status.success() {
+        return None;
+    }
+    let digest = btls::hash::hash(btls::hash::MessageDigest::sha256(), &output.stdout).ok()?;
+    Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// A TLS server whose context offers ALPN `h2`, so the profile's own list
+/// (chrome150 names h2) negotiates it.
+fn alpn_tls_server() -> (u16, String, std::thread::JoinHandle<()>) {
+    let (cert, key) = self_signed_certificate();
+    let pem = String::from_utf8(cert.to_pem().expect("pem")).expect("utf-8 pem");
+    // `mozilla_intermediate_v5` keeps TLS 1.3 enabled (the v4 builder turns
+    // it off), so chrome150's TLS 1.3 offer is what negotiates.
+    let mut acceptor = btls::ssl::SslAcceptor::mozilla_intermediate_v5(btls::ssl::SslMethod::tls()).expect("acceptor");
+    acceptor.set_certificate(&cert).expect("certificate");
+    acceptor.set_private_key(&key).expect("key");
+    acceptor.check_private_key().expect("key pair");
+    acceptor.set_alpn_select_callback(|_ssl, client| {
+        btls::ssl::select_next_proto(b"\x02h2\x08http/1.1", client).ok_or(btls::ssl::AlpnError::NOACK)
+    });
+    let acceptor = std::sync::Arc::new(acceptor.build());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let Ok((socket, _)) = listener.accept() else { return };
+        let Ok(ssl) = btls::ssl::Ssl::new(acceptor.context()) else { return };
+        let Ok(mut stream) = ssl.accept(socket) else { return };
+        let mut request = [0u8; 1024];
+        let _ = stream.read(&mut request);
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+    });
+    (port, pem, handle)
+}
+
+#[test]
+fn rci_tls_info_reports_the_negotiated_parameters() {
+    let (port, pem, handle) = alpn_tls_server();
+    let stream = rci_tls_connect_with_ca(
+        c"chrome150".as_ptr(),
+        c"127.0.0.1".as_ptr(),
+        port,
+        c"127.0.0.1".as_ptr(),
+        std::ptr::null(),
+        cstr(&pem).as_ptr(),
+    );
+    assert!(
+        !stream.is_null(),
+        "handshake: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    let info = unsafe { take(rci_tls_info(stream)) };
+    assert_eq!(info["version"], "TLSv1.3", "{info}");
+    assert_eq!(info["alpn"], "h2", "{info}");
+    assert!(info["cipher"].is_string(), "{info}");
+    assert!(info["cipher"].as_str().unwrap().contains("AES"), "a TLS 1.3 suite: {info}");
+    assert_eq!(info["sni"], "127.0.0.1", "{info}");
+    let expected = pem_sha256(&pem);
+    assert_eq!(info["peer_certificate_sha256"], expected, "{info}");
+    // The same file through openssl, so the digest does not rest on one
+    // implementation alone.
+    if let Some(openssl) = openssl_sha256(&pem) {
+        assert_eq!(info["peer_certificate_sha256"], openssl, "openssl disagrees: {info}");
+        assert_eq!(expected, openssl, "{info}");
+    } else {
+        eprintln!("openssl is unavailable; the leaf-digest cross-check is skipped");
+    }
+    let chain = info["peer_certificate_chain_sha256"].as_array().expect("a chain array");
+    assert_eq!(chain.len(), 1, "a self-signed leaf is its own chain: {info}");
+    assert_eq!(chain[0], expected, "{info}");
+    assert_eq!(info["verified"], true, "{info}");
+    // The parameters stay readable while the stream is open, and repeat.
+    let again = unsafe { take(rci_tls_info(stream)) };
+    assert_eq!(again["cipher"], info["cipher"], "{again}");
+    rci_tls_shutdown(stream);
+    // A closed stream reports an error object instead of a panic.
+    let closed = unsafe { take(rci_tls_info(stream)) };
+    assert!(closed.get("error").is_some(), "a shutdown stream is an error: {closed}");
+    assert_eq!(closed["kind"], "closed", "{closed}");
+    rci_tls_free(stream);
+    handle.join().unwrap();
+}
+
+#[test]
+fn rci_tls_info_answers_a_null_stream_with_an_error() {
+    let null = unsafe { take(rci_tls_info(std::ptr::null_mut())) };
+    assert!(null.get("error").is_some(), "{null}");
+    assert!(null["error"].as_str().unwrap().contains("null"), "{null}");
+}
+
+#[test]
+fn rci_profile_headers_after_negotiation_splits_http3_from_http2() {
+    // chrome150 carries an HTTP/3 profile with its own header list.
+    let h3 = unsafe { take(rci_profile_headers_after_negotiation(c"chrome150".as_ptr(), 1)) };
+    assert_eq!(h3["http3"], true, "{h3}");
+    let headers = h3["headers"].as_array().expect("a header array");
+    let names: Vec<&str> = headers.iter().map(|row| row[0].as_str().unwrap()).collect();
+    assert_eq!(names.len(), 13, "chrome150's HTTP/3 list: {h3}");
+    // The HTTP/3 capture spells names as a browser sends them.
+    assert!(names.contains(&"Sec-Fetch-Mode"), "{h3}");
+    assert!(names.contains(&"Accept-Encoding"), "{h3}");
+    assert!(names.contains(&"User-Agent"), "{h3}");
+    assert_eq!(
+        h3["headers"][4][1],
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
+        "{h3}"
+    );
+    // http3=0 is the regular list: the spelled-down (lowercase) form the
+    // HTTP/2 path writes, with the same thirteen fields.
+    let h2 = unsafe { take(rci_profile_headers_after_negotiation(c"chrome150".as_ptr(), 0)) };
+    assert_eq!(h2["http3"], false, "{h2}");
+    let regular = h2["headers"].as_array().expect("a header array");
+    let regular_names: Vec<&str> = regular.iter().map(|row| row[0].as_str().unwrap()).collect();
+    assert_eq!(regular.len(), 13, "chrome150's regular list: {h2}");
+    assert!(regular_names.contains(&"accept-encoding"), "{h2}");
+    assert!(!regular_names.contains(&"Accept-Encoding"), "the regular list is lowercase: {h2}");
+    assert_eq!(
+        h2["headers"][4][1], h3["headers"][4][1],
+        "the two lists carry the same browser: {h2}"
+    );
+    // A profile without an HTTP/3 configuration reports false and the
+    // regular list, whichever the caller asked for.
+    let none = unsafe { take(rci_profile_headers_after_negotiation(c"firefox153".as_ptr(), 1)) };
+    assert_eq!(none["http3"], false, "{none}");
+    assert_eq!(none["headers"][0][0], "user-agent", "{none}");
+    let none_h2 = unsafe { take(rci_profile_headers_after_negotiation(c"firefox153".as_ptr(), 0)) };
+    assert_eq!(none_h2["http3"], false, "{none_h2}");
+    assert_eq!(none_h2["headers"], none["headers"], "{none_h2}");
+    // An unknown name is an error object.
+    let unknown = unsafe { take(rci_profile_headers_after_negotiation(c"no-such-profile".as_ptr(), 1)) };
+    assert!(unknown.get("error").is_some(), "{unknown}");
+}
+
 // ======================================================================
 // T2: the protocol session handle (rci_session_*)
 // ======================================================================

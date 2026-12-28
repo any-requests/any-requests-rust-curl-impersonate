@@ -104,6 +104,21 @@ KEY_MEANING = {
     "entries": "`rci_library_records`: every entry that names a profile, newest first, as `[{name, version, library, preset}, ...]`.",
     "preset": "true when the entry is a curl-impersonate preset rather than a capture record.",
     "covering_versions": "`rci_library_version`: the captures that share the shape of the entry covering `version`; `[]` when no capture covers it.",
+    # ABI 14
+    "line": "`rci_session_send`: the line it wrote, without the trailing CRLF.",
+    "sent": "`rci_session_send_nl`: the line it wrote, with the trailing CRLF.",
+    "length": "the byte count of the command line or the chunk just read.",
+    "bytes": "the chunk as text when `is_text` is true, lowercase hex otherwise.",
+    "hex": "the chunk as lowercase hex, independent of `is_text`.",
+    "is_text": "true when `bytes` is printable UTF-8; false means it is hex.",
+    "tls": "`rci_session_starttls`: true once the upgrade completed and the session speaks TLS.",
+    "sni": '`rci_session_starttls`: the name the upgraded certificate was checked against; `rci_tls_info`: the Server Name Indication the handshake actually sent (`""` when none was offered).',
+    "alpn": '`rci_tls_info`: the ALPN protocol the peer selected (`"h2"`, `"http/1.1"`); `""` when nothing was negotiated.',
+    "cipher": '`rci_tls_info`: the cipher suite name the handshake settled on (btls\'s spelling, such as `"TLS13_AES_128_GCM_SHA256"`).',
+    "verified": "`rci_tls_info`: true when the certificate chain verified against the trust anchors the connection was given.",
+    "peer_certificate_sha256": "`rci_tls_info`: lowercase hex SHA-256 of the peer's leaf certificate (DER); compare it with `openssl x509 -outform der | sha256sum`.",
+    "peer_certificate_chain_sha256": "`rci_tls_info`: the same digest for every certificate the peer sent, leaf first; always at least the leaf.",
+    "http3": "`rci_profile_headers_after_negotiation`: true when the profile carries an HTTP/3 header list and the caller asked for it; false means `headers` is the regular (HTTP/1.1 and HTTP/2) list.",
 }
 
 # Return-type ownership, which is the one rule a binding gets wrong first.

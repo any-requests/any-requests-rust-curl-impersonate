@@ -260,6 +260,9 @@ fn the_compile_time_guard_pins_every_exported_function() {
         "rci_session_take_line",
         "rci_session_starttls",
         "rci_session_close",
+        // ABI 14: the negotiated TLS parameters and the header split
+        "rci_tls_info",
+        "rci_profile_headers_after_negotiation",
     ];
     for name in exports {
         assert!(pinned.contains(&name), "build.rs did not pin `{name}`; the guard is incomplete");
@@ -437,6 +440,56 @@ fn the_registered_alias_shape_is_held() {
     let sample = parse(&profile_register_json("lab-shape-alias", "chrome152").expect("an alias registers"));
     assert_eq!(sample["wire"], "chrome152", "{sample}");
     assert_shape("rci_profile_register", &sample);
+}
+
+/// ABI 14: the negotiated TLS parameters and the HTTP/3 header split are
+/// objects a binding decodes, so both are held against their frozen shape.
+///
+/// The TLS sample comes from a real local handshake with a self-signed
+/// certificate the call trusts through `ca_pem`, so every key carries a
+/// non-empty value; the header sample is the function's own output for a
+/// preset with and without an HTTP/3 record.
+#[test]
+fn the_negotiated_tls_and_header_shapes_are_held() {
+    // The header split needs no server: chrome150 ships an HTTP/3 record.
+    let negotiated = unsafe {
+        parse(&take_owned(rust_curl_impersonate_ffi::rci_profile_headers_after_negotiation(
+            c"chrome150".as_ptr(),
+            1,
+        )))
+    };
+    assert_eq!(negotiated["http3"], serde_json::json!(true), "{negotiated}");
+    assert_shape("rci_profile_headers_after_negotiation", &negotiated);
+    let regular = unsafe {
+        parse(&take_owned(rust_curl_impersonate_ffi::rci_profile_headers_after_negotiation(
+            c"chrome150".as_ptr(),
+            0,
+        )))
+    };
+    assert_eq!(regular["http3"], serde_json::json!(false), "{regular}");
+
+    // A live handshake for the TLS entry.
+    use rust_curl_impersonate::quic::testserver;
+    let (port, pem, handle) = testserver::serve_tls(|server| {
+        server.write_all(b"x");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    });
+    let stream = rust_curl_impersonate_ffi::rci_tls_connect_with_ca(
+        c"chrome150".as_ptr(),
+        c"localhost".as_ptr(),
+        port,
+        c"localhost".as_ptr(),
+        std::ptr::null(),
+        std::ffi::CString::new(pem).expect("no NUL in the pem").as_ptr(),
+    );
+    assert!(!stream.is_null(), "handshake failed");
+    // SAFETY: the stream is open for this call, and freed below.
+    let info = unsafe { parse(&take_owned(rust_curl_impersonate_ffi::rci_tls_info(stream))) };
+    assert_shape("rci_tls_info", &info);
+    assert_eq!(info["version"], serde_json::json!("TLSv1.3"), "{info}");
+    assert_eq!(info["peer_certificate_chain_sha256"].as_array().map(Vec::len), Some(1), "{info}");
+    rust_curl_impersonate_ffi::rci_tls_free(stream);
+    handle.join().unwrap();
 }
 
 /// ABI 14: one live session exercises every `rci_session_*` entry that

@@ -1086,6 +1086,48 @@ void rci_tls_shutdown(RciTlsStream *stream);
 /* @since ABI 6 (2026-12-04) */
 void rci_tls_free(RciTlsStream *stream);
 
+/* What the handshake actually negotiated on a stream rci_tls_connect built.
+ *
+ * The ClientHello is the profile's, but the parameters are the server's
+ * pick, and a crawler that wants to prove the fingerprint travelled needs
+ * to read them back from the live connection:
+ *
+ *   {"version":"TLSv1.3","alpn":"h2","cipher":"TLS_AES_128_GCM_SHA256",
+ *    "sni":"example.com","verified":true,
+ *    "peer_certificate_sha256":"<leaf, lowercase hex>",
+ *    "peer_certificate_chain_sha256":["<leaf>","<intermediate>", ...]}
+ *
+ * `version` is "TLSv1.2" / "TLSv1.3" (the negotiated one, not the range),
+ * `alpn` is the selected protocol or "" when the server selected none,
+ * `cipher` is the negotiated suite's name, `sni` the name the certificate
+ * was checked against, `verified` true when X.509 verification passed,
+ * `peer_certificate_sha256` the leaf's SHA-256 digest, and
+ * `peer_certificate_chain_sha256` the leaf first, then the intermediates
+ * the server sent (each SHA-256, lowercase hex; the list is never empty —
+ * the leaf is at least in it).
+ *
+ * A stream that was shut down or freed answers {"error":"...","kind":"closed"};
+ * NULL answers a "null TLS stream" error. The caller frees the result with
+ * rci_string_free. */
+/* @since ABI 14 (2026-12-28) */
+char *rci_tls_info(RciTlsStream *stream);
+
+/* The header set a profile sends when a protocol is negotiated, before any
+ * per-request header is merged.
+ *
+ * `http3` non-zero asks for the HTTP/3 field set: a profile that carries a
+ * QUIC configuration uses that captured list, and one that does not falls
+ * back to the regular list. Zero asks for the regular (HTTP/1.1/HTTP/2)
+ * list. The reply is
+ *
+ *   {"http3":true,"headers":[["name","value"], ...]}
+ *
+ * where `http3` is true only when an HTTP/3 list was actually returned, so a
+ * binding can present both without re-deriving it. The header order is the
+ * profile's captured order. An unknown profile answers {"error":"..."}. */
+/* @since ABI 14 (2026-12-28) */
+char *rci_profile_headers_after_negotiation(const char *profile, int64_t http3);
+
 /* Download a file over FTP or FTPS, with the profile's fingerprint on both
  * the control and data channels. `url` is ftp://, ftps:// (implicit TLS),
  * ftpes:// or ftps-explicit:// (explicit TLS). `user`/`password` override the
