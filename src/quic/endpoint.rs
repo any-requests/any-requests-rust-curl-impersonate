@@ -237,7 +237,7 @@ impl H3Endpoint {
 
     /// Bind the endpoint's handshake verification mode: `insecure` skips chain
     /// and hostname checks, `ca_der` adds extra roots. Used by
-    /// [`crate::Client::http3_endpoint_from`], which rebuilds the endpoint for
+    /// [`crate::Client::http3_endpoint_with`], which rebuilds the endpoint for
     /// a per-request `verify`/`ca_pem` when the handle was built verifying.
     pub fn with_verification(mut self, insecure: bool, ca_der: Option<Vec<Vec<u8>>>) -> Result<Self, String> {
         let insecure = insecure || self.insecure;
