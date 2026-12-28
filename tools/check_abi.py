@@ -296,7 +296,7 @@ def rust_type(spelling):
             return "*const u8" if is_const else "*mut u8"
         # Every opaque handle type is declared by the crate under the same
         # name, so the guard compares against the real type, not `c_void`.
-        if pointee in ("RciClient", "RciRequestJob", "RciTlsStream"):
+        if pointee in ("RciClient", "RciRequestJob", "RciTlsStream", "RciSession"):
             return f"*mut crate::{pointee}"
         return "*mut std::ffi::c_void"
     # A typedef'd callback type may be passed NULL from C, which is Rust's

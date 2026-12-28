@@ -282,5 +282,55 @@ public interface RciLibrary extends Library {
      *  or kind "unknown_name". */
     Pointer rci_provider_of(String name);
 
+    // -- ABI 14: caller-written profiles, sessions, negotiation -----------------
+
+    /** Install a profile record from a JSON document; the name then selects it
+     *  through rci_client_new. {"name","wire","family","platform","fidelity",
+     *  "has_http3"}. A built-in name is refused (ABI 14). */
+    Pointer rci_profile_install(String document);
+
+    /** Register name as another way to select base; {"name","wire"}. */
+    Pointer rci_profile_register(String name, String base);
+
+    // -- ABI 14: an open protocol session ------------------------------------
+    //
+    // rci_protocol_run runs one action per connection. A session keeps the
+    // socket, its buffer and its TLS state across calls, so a caller speaks
+    // SMTP/IMAP/POP3/LDAP/MQTT/RTSP itself and can STARTTLS midway. One
+    // session per thread; close with `rci_session_close`, which is also the
+    // free. Every `Pointer` result is freed with `rci_string_free`.
+
+    /** Open a session; NULL when the profile, kind, URL or options are refused
+     *  (the reason is in `rci_last_error`). `options_json` is
+     *  {"sni","ca_pem"} or null. */
+    Pointer rci_session_open(String profile, String kind, String url,
+                             String options_json);
+
+    /** Write one line and read the next; {"line","length"}. A null line
+     *  reads the reply of an earlier `rci_session_send_nl`. */
+    Pointer rci_session_send(Pointer session, String line);
+
+    /** Write one line without reading; {"sent","length"}. */
+    Pointer rci_session_send_nl(Pointer session, String line);
+
+    /** The next bytes the server sends; {"bytes","length","hex","text"}.
+     *  timeout -1 waits forever, 0 answers only what is buffered. */
+    Pointer rci_session_recv(Pointer session, long timeout_ms);
+
+    /** Exactly `length` bytes, waiting for the rest of the frame. */
+    Pointer rci_session_take(Pointer session, int length);
+
+    /** What the server pushed past the last consumed byte, terminators
+     *  intact (an IMAP `* 1 EXISTS` before its tagged OK). */
+    Pointer rci_session_take_line(Pointer session);
+
+    /** Upgrade a plain session to TLS in place; {"tls":true,"sni":...}.
+     *  A refusal is an error and leaves the session plain and usable. */
+    Pointer rci_session_starttls(Pointer session, String sni);
+
+    /** Close and free a session. NULL is a no-op, and a second close of the
+     *  same pointer is a no-op too. */
+    void rci_session_close(Pointer session);
+
     void rci_string_free(Pointer text);
 }

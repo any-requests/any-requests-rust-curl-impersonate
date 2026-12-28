@@ -30,8 +30,8 @@ unsafe fn take_raw(pointer: *mut i8) -> String {
 }
 
 #[test]
-fn abi_version_is_thirteen() {
-    assert_eq!(rci_version(), 13);
+fn abi_version_is_fourteen() {
+    assert_eq!(rci_version(), 14);
 }
 
 #[test]
@@ -11256,6 +11256,504 @@ fn a_client_can_be_built_from_a_version_pool() {
         );
         rci_client_free(picked);
     }
+}
+
+#[test]
+fn a_profile_spec_installs_every_field() {
+    // The whole ABI 14 surface: every `ProfileSpec` field goes through the JSON
+    // document, the reply names the record, and the record is selectable.
+    let document = r#"{
+        "name": "lab-abi14-install",
+        "cipher_list": "TLS_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+        "curves": "X25519:P-256",
+        "sigalgs": "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256",
+        "grease": true,
+        "permute_extensions": true,
+        "session_ticket": true,
+        "ech_grease": true,
+        "alps": true,
+        "new_alps_codepoint": true,
+        "cert_compression": "zlib,zstd",
+        "extension_order": "0-5-10",
+        "record_size_limit": 16385,
+        "signed_cert_timestamps": true,
+        "ocsp_stapling": true,
+        "delegated_credentials": "ecdsa_secp256r1_sha256",
+        "preserve_tls13_cipher_list": true,
+        "http2_settings": "1:8192;2:0;3:7;4:8;5:9;6:10;8:1;9:1",
+        "http2_pseudo_order": "mpas",
+        "http2_window_update": 1000000,
+        "http2_initial_window_size": 999,
+        "http2_streams": 11,
+        "http2_no_priority": true,
+        "headers": [{"name": "x-lab", "value": "1"}],
+        "header_order": "x-lab",
+        "http3_curves": "X25519",
+        "http3_settings": "1:9;6:3;GREASE",
+        "initial_packet_number": 17,
+        "http3_sigalgs": "mldsa44:rsa_pss_rsae_sha256",
+        "http3_ciphers": "TLS_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+        "http3_transport_parameters": "1:30000",
+        "http3_pseudo_order": "m,a,s,p",
+        "http3_extension_order": "0-5-10",
+        "http3_grease": true,
+        "http3_session_ticket": true,
+        "http3_permute_extensions": true,
+        "http3_ech_grease": true,
+        "http3_signed_cert_timestamps": true,
+        "http3_new_alps": true,
+        "http3_delegated_credentials": "ecdsa_secp256r1_sha256",
+        "http3_record_size_limit": 16385,
+        "http3_cert_compression": "zlib"
+    }"#;
+    let text = CString::new(document).unwrap();
+    let reply = unsafe { take(rci_profile_install(text.as_ptr())) };
+    assert!(reply.get("error").is_none(), "install rejected the document: {reply}");
+    assert_eq!(reply["name"], "lab-abi14-install", "{reply}");
+    assert_eq!(reply["wire"], "lab-abi14-install", "{reply}");
+    assert_eq!(reply["platform"], "", "{reply}");
+    assert_eq!(reply["fidelity"], serde_json::json!(null), "{reply}");
+    assert!(reply["family"].is_string(), "{reply}");
+    assert_eq!(reply["has_http3"], true, "the document set HTTP/3 fields: {reply}");
+    // The record is what the caller asked for: the fields reach the handshake.
+    let info = unsafe { take(rci_profile_info(c"lab-abi14-install".as_ptr())) };
+    assert_eq!(info["wire"], "lab-abi14-install", "{info}");
+    assert_eq!(info["fidelity"], serde_json::json!(null), "{info}");
+    assert_eq!(info["has_http3"], true, "{info}");
+    // A built-in name is refused, so Chrome 150 keeps its captured settings.
+    let refused = unsafe { take(rci_profile_install(CString::new(r#"{"name":"chrome150"}"#).unwrap().as_ptr())) };
+    assert!(refused.get("error").is_some(), "{refused}");
+    // A missing name, an unknown key and a bad value are refused too.
+    let no_name = unsafe { take(rci_profile_install(CString::new("{}").unwrap().as_ptr())) };
+    assert!(no_name.get("error").is_some(), "{no_name}");
+    let typo = unsafe {
+        take(rci_profile_install(
+            CString::new(r#"{"name":"lab-abi14-typo","cipher_lsit":"x"}"#).unwrap().as_ptr(),
+        ))
+    };
+    assert!(typo.get("error").is_some(), "an unknown key must not be silently ignored: {typo}");
+    let bad_value = unsafe {
+        take(rci_profile_install(
+            CString::new(r#"{"name":"lab-abi14-bad","cipher_list":7}"#).unwrap().as_ptr(),
+        ))
+    };
+    assert!(bad_value.get("error").is_some(), "{bad_value}");
+}
+
+#[test]
+fn a_profile_register_makes_an_alias() {
+    let reply = unsafe { take(rci_profile_register(c"lab-abi14-alias".as_ptr(), c"chrome150".as_ptr())) };
+    assert!(reply.get("error").is_none(), "register rejected the alias: {reply}");
+    assert_eq!(reply["name"], "lab-abi14-alias", "{reply}");
+    assert_eq!(reply["wire"], "chrome150", "the wire name stays the base: {reply}");
+    // The alias selects the base's wire settings and its base's record.
+    let info = unsafe { take(rci_profile_info(c"lab-abi14-alias".as_ptr())) };
+    assert_eq!(info["wire"], "chrome150", "{info}");
+    assert_eq!(info["name"], "lab-abi14-alias", "{info}");
+    // A second registration of the same name is refused.
+    let again = unsafe { take(rci_profile_register(c"lab-abi14-alias".as_ptr(), c"chrome150".as_ptr())) };
+    assert!(again.get("error").is_some(), "{again}");
+    // A built-in name cannot be taken over, and an unknown base cannot back an alias.
+    let builtin = unsafe { take(rci_profile_register(c"chrome150".as_ptr(), c"chrome151".as_ptr())) };
+    assert!(builtin.get("error").is_some(), "{builtin}");
+    let unknown = unsafe { take(rci_profile_register(c"lab-abi14-orphan".as_ptr(), c"no-such-target".as_ptr())) };
+    assert!(unknown.get("error").is_some(), "{unknown}");
+}
+
+#[test]
+fn an_installed_spec_builds_a_client() {
+    // The name an installed record is selected by resolves through the same
+    // registry `Profile::find` uses, so `rci_client_new` can build a handle.
+    let document = CString::new(
+        r#"{"name":"lab-abi14-client",
+            "cipher_list":"TLS_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            "curves":"X25519"}"#,
+    )
+    .unwrap();
+    let reply = unsafe { take(rci_profile_install(document.as_ptr())) };
+    assert!(reply.get("error").is_none(), "install rejected the document: {reply}");
+    let handle = rci_client_new(c"lab-abi14-client".as_ptr());
+    assert!(
+        !handle.is_null(),
+        "{}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    let profile = unsafe { take_raw(rci_client_profile(handle)) };
+    assert_eq!(profile, "lab-abi14-client", "the handle reports the installed record");
+    rci_client_free(handle);
+    // The profile info of an installed record carries no capture metadata: it
+    // is a shape the caller wrote, not one this tree captured.
+    let info = unsafe { take(rci_profile_info(c"lab-abi14-client".as_ptr())) };
+    assert_eq!(info["fidelity"], serde_json::json!(null), "{info}");
+    assert_eq!(info["source"], "", "{info}");
+    assert_eq!(info["deviation"], serde_json::json!(null), "{info}");
+}
+
+// ======================================================================
+// T2: the protocol session handle (rci_session_*)
+// ======================================================================
+
+#[test]
+fn an_smtp_session_sends_two_rounds_of_commands() {
+    let port = plain_protocol_server(|socket| {
+        use std::io::Write;
+        let _ = socket.write_all(b"220 lab ESMTP\r\n");
+        assert_eq!(read_one_line(socket).as_deref(), Some("EHLO localhost"), "the first command");
+        let _ = socket.write_all(b"250-lab\r\n250 STARTTLS\r\n");
+        assert_eq!(read_one_line(socket).as_deref(), Some("HELP"), "the second command");
+        let _ = socket.write_all(b"214 help text\r\n");
+    });
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"smtp".as_ptr(),
+        cstr(&format!("smtp://127.0.0.1:{port}")).as_ptr(),
+        std::ptr::null(),
+    );
+    assert!(
+        !session.is_null(),
+        "open failed: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    let greeting = unsafe { take(rci_session_recv(session, -1)) };
+    assert_eq!(greeting["text"], "220 lab ESMTP\r\n", "{greeting}");
+    let ehlo = unsafe { take(rci_session_send(session, c"EHLO localhost".as_ptr())) };
+    assert_eq!(ehlo["line"], "250-lab", "{ehlo}");
+    // The buffered second line is still readable as bytes.
+    let buffered = unsafe { take(rci_session_take(session, 4096)) };
+    assert_eq!(buffered["length"], 14, "{buffered}");
+    assert_eq!(buffered["bytes"], "323530205354415254544c530d0a", "{buffered}");
+    let help = unsafe { take(rci_session_send(session, c"HELP".as_ptr())) };
+    assert_eq!(help["line"], "214 help text", "{help}");
+    rci_session_close(session);
+    rci_session_close(session);
+}
+
+#[test]
+fn a_session_takes_a_binary_frame_whole() {
+    // A 4-byte header then a 3-byte prefix of the payload: `take(7)` must
+    // wait for the rest instead of reporting what happened to be buffered.
+    let port = plain_protocol_server(|socket| {
+        use std::io::Write;
+        let _ = socket.write_all(&[0x00, 0x00, 0x00, 0x03, 0x10, 0x20, 0x30]);
+    });
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"mqtt".as_ptr(),
+        cstr(&format!("mqtt://127.0.0.1:{port}")).as_ptr(),
+        std::ptr::null(),
+    );
+    assert!(
+        !session.is_null(),
+        "open failed: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    let frame = unsafe { take(rci_session_take(session, 7)) };
+    assert_eq!(frame["length"], 7, "{frame}");
+    assert_eq!(frame["bytes"], "00000003102030", "{frame}");
+    rci_session_close(session);
+    rci_session_close(session);
+}
+
+#[test]
+fn a_starttls_upgrade_carries_the_profile_hello() {
+    let (port, pem, handle) = rust_curl_impersonate::quic::testserver::serve_starttls(
+        b"220 lab ESMTP\r\n",
+        |server| {
+            for expected in ["EHLO localhost", "STARTTLS"] {
+                let line = server.read_line().expect("command");
+                assert_eq!(line, expected);
+                let reply = if line.starts_with("EHLO") {
+                    "250 lab STARTTLS offered\r\n"
+                } else {
+                    "220 Go ahead\r\n"
+                };
+                server.write_all(reply.as_bytes());
+            }
+        },
+        b"",
+        |server| {
+            let line = server.read_line().expect("the post-upgrade EHLO");
+            assert_eq!(line, "EHLO localhost", "the profile hello is carried into TLS");
+            // A two-line reply: `rci_session_send` reads the first line, and
+            // the second stays buffered for `rci_session_take_line`.
+            server.write_all(b"250-lab\r\n250 HELP\r\n");
+        },
+    );
+    let options = serde_json::json!({ "sni": "localhost", "ca_pem": pem }).to_string();
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"smtp".as_ptr(),
+        cstr(&format!("smtp://localhost:{port}")).as_ptr(),
+        cstr(&options).as_ptr(),
+    );
+    assert!(
+        !session.is_null(),
+        "open failed: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    let greeting = unsafe { take(rci_session_recv(session, -1)) };
+    assert_eq!(greeting["text"], "220 lab ESMTP\r\n", "{greeting}");
+    let ehlo = unsafe { take(rci_session_send(session, c"EHLO localhost".as_ptr())) };
+    assert_eq!(ehlo["line"], "250 lab STARTTLS offered", "{ehlo}");
+    // `rci_session_starttls` sends the family's own command, so the caller
+    // names the upgrade and the reply the server sent is the one this reads.
+    let upgraded = unsafe { take(rci_session_starttls(session, c"localhost".as_ptr())) };
+    assert_eq!(
+        upgraded["tls"],
+        serde_json::json!(true),
+        "the session is inside TLS now: {upgraded}"
+    );
+    let post = unsafe { take(rci_session_send(session, c"EHLO localhost".as_ptr())) };
+    assert_eq!(post["line"], "250-lab", "{post}");
+    let rest = unsafe { take(rci_session_take_line(session)) };
+    assert_eq!(rest["text"], "250 HELP\r\n", "the reply's second line survives the upgrade: {rest}");
+    rci_session_close(session);
+    rci_session_close(session);
+    handle.join().unwrap();
+}
+
+/// Criterion 1's second half: an `s`-scheme session wraps the socket before
+/// the first byte, so the greeting arrives inside TLS — and a name the
+/// certificate does not cover is refused at `open`, before any protocol.
+#[test]
+fn an_implicit_tls_session_reads_its_greeting_inside_tls() {
+    let (port, pem, handle) = rust_curl_impersonate::quic::testserver::serve_tls(|server| {
+        server.write_all(b"* OK imap ready\r\n");
+        assert_eq!(server.read_line().as_deref(), Some("a000 LOGOUT"));
+        server.write_all(b"* BYE\r\na000 OK logout\r\n");
+    });
+    let options = serde_json::json!({ "sni": "localhost", "ca_pem": pem }).to_string();
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"imap".as_ptr(),
+        cstr(&format!("imaps://localhost:{port}")).as_ptr(),
+        cstr(&options).as_ptr(),
+    );
+    assert!(
+        !session.is_null(),
+        "open failed: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    let greeting = unsafe { take(rci_session_recv(session, -1)) };
+    assert_eq!(greeting["text"], "* OK imap ready\r\n", "the greeting came through TLS: {greeting}");
+    let bye = unsafe { take(rci_session_send(session, c"a000 LOGOUT".as_ptr())) };
+    assert_eq!(bye["line"], "* BYE", "{bye}");
+    rci_session_close(session);
+    rci_session_close(session);
+    handle.join().unwrap();
+}
+
+/// A name the certificate does not cover fails the handshake, and the
+/// failure is reported at `open` (the implicit form handshakes there) with
+/// NULL and `rci_last_error`, so no half-open handle ever escapes.
+#[test]
+fn an_implicit_tls_session_refuses_a_name_the_certificate_lacks() {
+    let (port, pem, handle) = rust_curl_impersonate::quic::testserver::serve_tls(|_server| {});
+    let options = serde_json::json!({ "sni": "not-localhost.example", "ca_pem": pem }).to_string();
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"imap".as_ptr(),
+        cstr(&format!("imaps://localhost:{port}")).as_ptr(),
+        cstr(&options).as_ptr(),
+    );
+    assert!(session.is_null(), "a certificate for another name must not open");
+    let error = unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy().to_string();
+    assert!(!error.is_empty(), "the refusal names itself in rci_last_error");
+    let _ = handle.join();
+}
+
+#[test]
+fn a_starttls_refusal_leaves_the_session_usable() {
+    let port = plain_protocol_server(|socket| {
+        use std::io::Write;
+        let _ = socket.write_all(b"* OK ready\r\n");
+        assert_eq!(read_one_line(socket).as_deref(), Some("a000 STARTTLS"), "the starttls command");
+        let _ = socket.write_all(b"a000 NO not now\r\n");
+        // The server refused: the socket stays plain, and this session can
+        // still say NOOP and read the goodbye.
+        assert_eq!(
+            read_one_line(socket).as_deref(),
+            Some("a000 NOOP"),
+            "the session survived the refusal"
+        );
+        let _ = socket.write_all(b"a000 OK still here\r\n");
+    });
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"imap".as_ptr(),
+        cstr(&format!("imap://127.0.0.1:{port}")).as_ptr(),
+        std::ptr::null(),
+    );
+    assert!(
+        !session.is_null(),
+        "open failed: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    let greeting = unsafe { take(rci_session_recv(session, -1)) };
+    assert_eq!(greeting["text"], "* OK ready\r\n", "{greeting}");
+    let refused = unsafe { take(rci_session_starttls(session, std::ptr::null())) };
+    assert!(refused["error"].is_string(), "the server refused: {refused}");
+    let noop = unsafe { take(rci_session_send(session, c"a000 NOOP".as_ptr())) };
+    assert_eq!(noop["line"], "a000 OK still here", "the plain session still works: {noop}");
+    rci_session_close(session);
+    rci_session_close(session);
+}
+
+/// Criterion 3's other failure: the server accepts STARTTLS but the
+/// handshake is refused (the certificate is not trusted), and the session
+/// survives that too — a second `starttls` answers an error instead of
+/// crashing, and `close` still works twice.
+#[test]
+fn a_starttls_handshake_failure_leaves_a_closable_session() {
+    let (port, _pem, handle) = rust_curl_impersonate::quic::testserver::serve_starttls(
+        b"* OK ready\r\n",
+        |server| {
+            assert_eq!(server.read_line().as_deref(), Some("a000 STARTTLS"));
+            // Accepted in the protocol, but the handshake below will not be.
+            server.write_all(b"a000 OK begin\r\n");
+        },
+        b"",
+        |_server| {},
+    );
+    // No `ca_pem`: the self-signed leaf is outside the system roots, so the
+    // record layer rejects it.
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"imap".as_ptr(),
+        cstr(&format!("imap://localhost:{port}")).as_ptr(),
+        std::ptr::null(),
+    );
+    assert!(
+        !session.is_null(),
+        "open failed: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    let greeting = unsafe { take(rci_session_recv(session, -1)) };
+    assert_eq!(greeting["text"], "* OK ready\r\n", "{greeting}");
+    let failed = unsafe { take(rci_session_starttls(session, std::ptr::null())) };
+    assert!(failed["error"].is_string(), "the handshake is refused: {failed}");
+    let again = unsafe { take(rci_session_starttls(session, std::ptr::null())) };
+    assert!(again["error"].is_string(), "the session answers, it does not crash: {again}");
+    rci_session_close(session);
+    rci_session_close(session);
+    handle.join().unwrap();
+}
+
+#[test]
+fn a_session_take_reports_what_the_peer_pushed() {
+    // MQTT: the server pushes CONNACK on its own, without a command.
+    let pushed = [0x20u8, 0x02, 0x00, 0x00];
+    let port = plain_protocol_server(move |socket| {
+        use std::io::Write;
+        let _ = socket.write_all(&pushed);
+    });
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"mqtt".as_ptr(),
+        cstr(&format!("mqtt://127.0.0.1:{port}")).as_ptr(),
+        std::ptr::null(),
+    );
+    assert!(
+        !session.is_null(),
+        "open failed: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    let connack = unsafe { take(rci_session_recv(session, -1)) };
+    assert_eq!(connack["length"], 4, "{connack}");
+    assert_eq!(connack["hex"], "20020000", "{connack}");
+    assert_eq!(connack["text"], "", "a binary frame has no text: {connack}");
+    assert_eq!(
+        connack["is_text"],
+        serde_json::json!(false),
+        "the chunk says it is not text: {connack}"
+    );
+    let second = unsafe { take(rci_session_recv(session, 1000)) };
+    assert!(second["error"].is_string(), "the peer closed: {second}");
+    rci_session_close(session);
+    rci_session_close(session);
+}
+
+#[test]
+fn a_session_take_line_drains_what_the_peer_pushed() {
+    let port = plain_protocol_server(|socket| {
+        use std::io::Write;
+        let _ = socket.write_all(b"* 1 EXISTS\r\n* 2 RECENT\r\n");
+    });
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"imap".as_ptr(),
+        cstr(&format!("imap://127.0.0.1:{port}")).as_ptr(),
+        std::ptr::null(),
+    );
+    assert!(
+        !session.is_null(),
+        "open failed: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    let pushed = unsafe { take(rci_session_take_line(session)) };
+    assert_eq!(pushed["length"], 24, "{pushed}");
+    assert_eq!(pushed["bytes"], "2a2031204558495354530d0a2a203220524543454e540d0a", "{pushed}");
+    assert_eq!(pushed["text"], "* 1 EXISTS\r\n* 2 RECENT\r\n", "{pushed}");
+    let again = unsafe { take(rci_session_take_line(session)) };
+    assert_eq!(again["length"], 0, "the buffer is drained: {again}");
+    assert_eq!(again["bytes"], "", "{again}");
+    rci_session_close(session);
+    rci_session_close(session);
+}
+
+#[test]
+fn a_session_send_without_a_reply_only_writes() {
+    let port = plain_protocol_server(|socket| {
+        use std::io::Write;
+        assert_eq!(read_one_line(socket).as_deref(), Some("EHLO localhost"), "the command was written");
+        let _ = socket.write_all(b"250 hello\r\n");
+        // The client wrote without waiting; the reply is still on the wire.
+    });
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"smtp".as_ptr(),
+        cstr(&format!("smtp://127.0.0.1:{port}")).as_ptr(),
+        std::ptr::null(),
+    );
+    assert!(
+        !session.is_null(),
+        "open failed: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    let sent = unsafe { take(rci_session_send_nl(session, c"EHLO localhost".as_ptr())) };
+    assert_eq!(sent["sent"], "EHLO localhost", "{sent}");
+    assert_eq!(sent["length"], 16, "the wire carried the terminator too: {sent}");
+    // The write did not read: the reply is the next thing a read returns.
+    let reply = unsafe { take(rci_session_recv(session, 2000)) };
+    assert_eq!(reply["text"], "250 hello\r\n", "{reply}");
+    rci_session_close(session);
+    rci_session_close(session);
+}
+
+#[test]
+fn a_null_session_is_an_error_not_a_crash() {
+    let error = unsafe { take(rci_session_recv(std::ptr::null_mut(), -1)) };
+    assert!(error["error"].as_str().unwrap_or("").contains("null session"), "{error}");
+    let error = unsafe { take(rci_session_send(std::ptr::null_mut(), c"NOOP".as_ptr())) };
+    assert!(error["error"].as_str().unwrap_or("").contains("null session"), "{error}");
+    let refused = unsafe { take(rci_session_starttls(std::ptr::null_mut(), std::ptr::null())) };
+    assert_eq!(refused["kind"], "null_session", "the kind names the closed handle: {refused}");
+    assert!(refused["error"].as_str().unwrap_or("").contains("null session"), "{refused}");
+    let port = plain_protocol_server(|_socket| {});
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"smtp".as_ptr(),
+        cstr(&format!("smtp://127.0.0.1:{port}")).as_ptr(),
+        std::ptr::null(),
+    );
+    assert!(!session.is_null());
+    rci_session_close(session);
+    // A second close is a no-op, and the released handle is reported as a
+    // null session rather than read as a socket this library already dropped.
+    rci_session_close(session);
+    let closed = unsafe { take(rci_session_recv(session, 100)) };
+    assert!(closed["error"].as_str().unwrap_or("").contains("null session"), "{closed}");
+    rci_session_close(session);
 }
 
 #[test]

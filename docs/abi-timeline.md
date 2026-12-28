@@ -4,8 +4,8 @@
 `bindings/ffi/abi-lock.json` 生成，**不要手改**；CI 会对照锁文件检查它是否过期。
 它记录每个 `rci_*` 导出函数是在哪个 ABI 版本、哪一天进入公共契约的。
 
-- 当前 ABI 版本：**13**
-- 已冻结函数：**61** 个
+- 当前 ABI 版本：**14**
+- 已冻结函数：**71** 个
 - 规则：已发布的函数签名与返回 JSON 形状不可变更；新能力只能以新函数加入。
 
 ## ABI 1 — 2026-11-12（7 个函数）
@@ -133,3 +133,18 @@
 | `rci_provider_of` | `char *` | `const char *` |
 | `rci_provider_refresh` | `char *` | `void` |
 | `rci_provider_remove` | `char *` | `const char *` |
+
+## ABI 14 — 2026-12-28（10 个函数）
+
+| 函数 | 返回值 | 参数 |
+|---|---|---|
+| `rci_profile_install` | `char *` | `const char *` |
+| `rci_profile_register` | `char *` | `const char *, const char *` |
+| `rci_session_close` | `void` | `RciSession *` |
+| `rci_session_open` | `RciSession *` | `const char *, const char *, const char *, const char *` |
+| `rci_session_recv` | `char *` | `RciSession *, int64_t` |
+| `rci_session_send` | `char *` | `RciSession *, const char *` |
+| `rci_session_send_nl` | `char *` | `RciSession *, const char *` |
+| `rci_session_starttls` | `char *` | `RciSession *, const char *` |
+| `rci_session_take` | `char *` | `RciSession *, uint32_t` |
+| `rci_session_take_line` | `char *` | `RciSession *` |

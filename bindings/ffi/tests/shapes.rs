@@ -7,7 +7,10 @@
 //! `tools/check_abi.py` runs this test beside its signature checks.
 
 use rust_curl_impersonate::{Client, Profile, Version};
-use rust_curl_impersonate_ffi::{activity_json, error_json_for_test, http3_json, last_headers_json, profile_info_json, response_json};
+use rust_curl_impersonate_ffi::{
+    activity_json, error_json_for_test, http3_json, last_headers_json, profile_info_json, profile_install_json, profile_register_json,
+    response_json,
+};
 use serde_json::Value;
 use std::ffi::CStr;
 use std::sync::Mutex;
@@ -246,6 +249,17 @@ fn the_compile_time_guard_pins_every_exported_function() {
         "rci_library_version",
         "rci_client_direct_queries",
         "rci_client_new_from_pool",
+        // ABI 14
+        "rci_profile_install",
+        "rci_profile_register",
+        "rci_session_open",
+        "rci_session_send",
+        "rci_session_send_nl",
+        "rci_session_recv",
+        "rci_session_take",
+        "rci_session_take_line",
+        "rci_session_starttls",
+        "rci_session_close",
     ];
     for name in exports {
         assert!(pinned.contains(&name), "build.rs did not pin `{name}`; the guard is incomplete");
@@ -397,4 +411,100 @@ fn the_stream_abort_shape_is_held() {
     for function in ["rci_request_stream", "rci_request_stream_with_options"] {
         assert_shape(function, &sample);
     }
+}
+
+#[test]
+fn the_installed_profile_shape_is_held() {
+    // A document with no HTTP/3 field installs a record with `has_http3:false`
+    // and no capture metadata; `fidelity` is null because the caller wrote it.
+    let sample = parse(
+        &profile_install_json(r#"{"name":"lab-shape-install","cipher_list":"TLS_AES_128_GCM_SHA256"}"#)
+            .expect("a minimal document installs"),
+    );
+    assert_eq!(sample["fidelity"], serde_json::json!(null), "{sample}");
+    assert_eq!(sample["has_http3"], false, "{sample}");
+    assert_shape("rci_profile_install", &sample);
+    let with_http3 = parse(
+        &profile_install_json(r#"{"name":"lab-shape-install-h3","cipher_list":"TLS_AES_128_GCM_SHA256","http3_curves":"X25519"}"#)
+            .expect("an HTTP/3 document installs"),
+    );
+    assert_eq!(with_http3["has_http3"], true, "{with_http3}");
+    assert_shape("rci_profile_install", &with_http3);
+}
+
+#[test]
+fn the_registered_alias_shape_is_held() {
+    let sample = parse(&profile_register_json("lab-shape-alias", "chrome152").expect("an alias registers"));
+    assert_eq!(sample["wire"], "chrome152", "{sample}");
+    assert_shape("rci_profile_register", &sample);
+}
+
+/// ABI 14: one live session exercises every `rci_session_*` entry that
+/// answers an object, and each answer is held against its frozen shape.
+///
+/// The shapes are the contract a binding decodes, so the sample is produced
+/// by the ABI itself here — a key that moved or disappeared fails this, and
+/// a key the entry does not record fails it too. The server offers a real
+/// STARTTLS upgrade, so `rci_session_starttls` reports its success shape
+/// (`{"tls","sni"}`) rather than the shared error object, which
+/// `an_error_object_has_the_frozen_shape` already holds.
+#[test]
+fn the_session_shapes_are_held() {
+    let (port, pem, handle) = rust_curl_impersonate::quic::testserver::serve_starttls(
+        b"220 lab ESMTP\r\n",
+        |server| {
+            for expected in ["EHLO localhost", "NOOP", "STARTTLS"] {
+                let line = server.read_line().expect("command");
+                assert_eq!(line, expected);
+                let reply = match expected {
+                    "EHLO localhost" => "250 lab STARTTLS offered\r\n",
+                    "NOOP" => "250 ok\r\n",
+                    _ => "220 Go ahead\r\n",
+                };
+                server.write_all(reply.as_bytes());
+            }
+        },
+        b"",
+        // The handshake completes inside `serve_starttls`; nothing follows it
+        // here, because this test closes the session one call after the
+        // upgrade.
+        |_server| {},
+    );
+    let options = serde_json::json!({ "sni": "localhost", "ca_pem": pem }).to_string();
+    let url = format!("smtp://localhost:{port}");
+    // The C strings live until the call is over; both are NULL-terminated
+    // and neither carries a NUL inside.
+    let url = std::ffi::CString::new(url).expect("no NUL in the url");
+    let options = std::ffi::CString::new(options).expect("no NUL in the options");
+    let session = rust_curl_impersonate_ffi::rci_session_open(c"chrome150".as_ptr(), c"smtp".as_ptr(), url.as_ptr(), options.as_ptr());
+    assert!(!session.is_null(), "open failed");
+    // SAFETY: every pointer below is valid for the call, and the session is
+    // closed twice (close is idempotent).
+    unsafe {
+        let greeting = parse(&take_owned(rust_curl_impersonate_ffi::rci_session_recv(session, -1)));
+        assert_shape("rci_session_recv", &greeting);
+        let first = parse(&take_owned(rust_curl_impersonate_ffi::rci_session_send(
+            session,
+            c"EHLO localhost".as_ptr(),
+        )));
+        assert_shape("rci_session_send", &first);
+        let only = parse(&take_owned(rust_curl_impersonate_ffi::rci_session_send_nl(
+            session,
+            c"NOOP".as_ptr(),
+        )));
+        assert_shape("rci_session_send_nl", &only);
+        let reply = parse(&take_owned(rust_curl_impersonate_ffi::rci_session_take_line(session)));
+        assert_shape("rci_session_take_line", &reply);
+        let frame = parse(&take_owned(rust_curl_impersonate_ffi::rci_session_take(session, 0)));
+        assert_shape("rci_session_take", &frame);
+        let upgraded = parse(&take_owned(rust_curl_impersonate_ffi::rci_session_starttls(
+            session,
+            std::ptr::null(),
+        )));
+        assert_eq!(upgraded["tls"], serde_json::json!(true), "{upgraded}");
+        assert_shape("rci_session_starttls", &upgraded);
+        rust_curl_impersonate_ffi::rci_session_close(session);
+        rust_curl_impersonate_ffi::rci_session_close(session);
+    }
+    handle.join().unwrap();
 }

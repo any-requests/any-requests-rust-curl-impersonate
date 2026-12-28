@@ -44,6 +44,11 @@ use crate::raw_tls::{RawTlsStream, TlsProfile};
 pub enum Stream {
     Plain(TcpStream),
     Tls(RawTlsStream<TcpStream>),
+    /// A socket a failed handshake or a close has taken away. It is a state,
+    /// not a stream: every read and write reports it, so a caller that kept
+    /// the conversation learns why nothing answers instead of blocking on a
+    /// socket this library already dropped.
+    Closed,
 }
 
 impl Stream {
@@ -53,7 +58,35 @@ impl Stream {
         match self {
             Stream::Plain(tcp) => Ok(Stream::Tls(tls.connect(sni, tcp).await?)),
             Stream::Tls(stream) => Ok(Stream::Tls(stream)),
+            Stream::Closed => Err(wreq::Error::builder("the connection is closed")),
         }
+    }
+
+    /// Drive the handshake on the stream this value already is, keeping the
+    /// slot usable: a handshake that fails leaves it [`Stream::Closed`],
+    /// which is what the socket is.
+    pub async fn starttls_in_place(&mut self, tls: &TlsProfile, sni: &str) -> crate::Result<()> {
+        let plain = match self {
+            Stream::Tls(_) => return Ok(()),
+            Stream::Closed => return Err(wreq::Error::builder("the connection is closed")),
+            Stream::Plain(_) => match std::mem::replace(self, Stream::Closed) {
+                Stream::Plain(tcp) => tcp,
+                _ => unreachable!("matched above"),
+            },
+        };
+        let upgraded = tls.connect(sni, plain).await?;
+        *self = Stream::Tls(upgraded);
+        Ok(())
+    }
+
+    /// Whether the bytes on this stream are already inside TLS.
+    pub fn is_tls(&self) -> bool {
+        matches!(self, Stream::Tls(_))
+    }
+
+    /// Whether this value is a socket this library already closed.
+    pub fn is_closed(&self) -> bool {
+        matches!(self, Stream::Closed)
     }
 
     pub async fn write_line(&mut self, line: &str, line_ending: &str) -> crate::Result<()> {
@@ -61,39 +94,26 @@ impl Stream {
         self.write_all(text.as_bytes()).await
     }
 
+    /// Write bytes verbatim and flush. The wire error is `crate::Result`, so
+    /// a caller distinguishes a refused write from a refused read.
     pub async fn write_all(&mut self, bytes: &[u8]) -> crate::Result<()> {
-        let result = match self {
-            Stream::Plain(tcp) => tcp.write_all(bytes).await,
-            Stream::Tls(stream) => stream.write_all(bytes).await,
-        };
-        result.map_err(|error| wreq::Error::builder(format!("write: {error}")))?;
+        tokio::io::AsyncWriteExt::write_all(self, bytes).await.map_err(|error| wreq::Error::builder(format!("write: {error}")))?;
         self.flush().await
     }
 
     pub async fn flush(&mut self) -> crate::Result<()> {
-        let result = match self {
-            Stream::Plain(tcp) => tcp.flush().await,
-            Stream::Tls(stream) => stream.flush().await,
-        };
-        result.map_err(|error| wreq::Error::builder(format!("flush: {error}")))
+        tokio::io::AsyncWriteExt::flush(self).await.map_err(|error| wreq::Error::builder(format!("flush: {error}")))
     }
 
+    /// The next bytes the peer sends, whatever they are.
     async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Stream::Plain(tcp) => tcp.read(buf).await,
-            Stream::Tls(stream) => stream.read(buf).await,
-        }
+        tokio::io::AsyncReadExt::read(self, buf).await
     }
 
     pub async fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
-        match self {
-            Stream::Plain(tcp) => AsyncReadExt::read_exact(tcp, buf).await.map(|_| ()),
-            Stream::Tls(stream) => AsyncReadExt::read_exact(stream, buf).await.map(|_| ()),
-        }
+        tokio::io::AsyncReadExt::read_exact(self, buf).await.map(|_| ())
     }
 }
-
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 impl AsyncRead for Stream {
     fn poll_read(
@@ -104,6 +124,7 @@ impl AsyncRead for Stream {
         match self.get_mut() {
             Stream::Plain(tcp) => std::pin::Pin::new(tcp).poll_read(cx, buf),
             Stream::Tls(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+            Stream::Closed => std::task::Poll::Ready(Err(closed_connection())),
         }
     }
 }
@@ -113,6 +134,7 @@ impl AsyncWrite for Stream {
         match self.get_mut() {
             Stream::Plain(tcp) => std::pin::Pin::new(tcp).poll_write(cx, buf),
             Stream::Tls(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+            Stream::Closed => std::task::Poll::Ready(Err(closed_connection())),
         }
     }
 
@@ -120,6 +142,7 @@ impl AsyncWrite for Stream {
         match self.get_mut() {
             Stream::Plain(tcp) => std::pin::Pin::new(tcp).poll_flush(cx),
             Stream::Tls(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+            Stream::Closed => std::task::Poll::Ready(Err(closed_connection())),
         }
     }
 
@@ -127,74 +150,216 @@ impl AsyncWrite for Stream {
         match self.get_mut() {
             Stream::Plain(tcp) => std::pin::Pin::new(tcp).poll_shutdown(cx),
             Stream::Tls(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+            // Closing an already-closed socket is not an error.
+            Stream::Closed => std::task::Poll::Ready(Ok(())),
         }
     }
 }
 
-/// Connect to `host:port`.
-pub async fn connect_tcp(host: &str, port: u16, timeout: Duration) -> crate::Result<TcpStream> {
-    tokio::time::timeout(timeout, TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| wreq::Error::builder(format!("{host}:{port} connect timed out")))?
-        .map_err(|error| wreq::Error::builder(format!("{host}:{port} connect: {error}")))
+/// A byte-oriented conversation on a [`Stream`]: anything a protocol sends
+/// that is not a line (an MQTT frame, a BER message, a pushed notification
+/// that arrived between commands).
+///
+/// [`LineChannel`] wraps one and adds the line view, so a line-protocol caller
+/// and a binary caller share the same socket, buffer and TLS state instead of
+/// each driving a private conversation.
+pub struct ByteChannel {
+    stream: Stream,
+    /// Every byte the channel has read but its caller has not consumed.
+    pending: Vec<u8>,
+}
+
+impl ByteChannel {
+    pub fn new(stream: Stream) -> Self {
+        Self {
+            stream,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Upgrade to TLS, refusing when the peer sent bytes this channel still
+    /// holds: those bytes would be lost under the new record layer.
+    pub async fn starttls(self, tls: &TlsProfile, sni: &str) -> crate::Result<Self> {
+        let Self { stream, pending } = self;
+        if !pending.is_empty() {
+            return Err(wreq::Error::builder(format!(
+                "unread bytes before STARTTLS: {:?}",
+                &pending[..pending.len().min(16)]
+            )));
+        }
+        Ok(Self {
+            stream: stream.starttls(tls, sni).await?,
+            pending,
+        })
+    }
+
+    /// Whether the conversation is inside TLS now.
+    pub fn is_tls(&self) -> bool {
+        self.stream.is_tls()
+    }
+
+    /// How many bytes the channel holds but no caller has consumed yet.
+    pub fn buffered(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// The next line without its terminator, or an error when the peer closed.
+    pub async fn read_line(&mut self) -> crate::Result<String> {
+        loop {
+            if let Some(newline) = self.pending.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = self.pending.drain(..=newline).collect();
+                let text = String::from_utf8(line).map_err(|error| wreq::Error::builder(format!("the reply is not UTF-8: {error}")))?;
+                return Ok(text.trim_end_matches(['\r', '\n']).to_string());
+            }
+            if !self.read_once().await? {
+                let held = std::mem::take(&mut self.pending);
+                return Err(wreq::Error::builder(format!(
+                    "the peer closed the connection: {:?}",
+                    String::from_utf8_lossy(&held)
+                )));
+            }
+        }
+    }
+
+    /// Upgrade this channel in place. A handshake that fails turns the
+    /// channel's stream into [`Stream::Closed`], so the caller learns the
+    /// socket is gone instead of writing into nothing.
+    pub async fn upgrade(&mut self, tls: &TlsProfile, sni: &str) -> crate::Result<()> {
+        if !self.pending.is_empty() {
+            return Err(wreq::Error::builder(format!(
+                "unread bytes before STARTTLS: {:?}",
+                &self.pending[..self.pending.len().min(16)]
+            )));
+        }
+        self.stream.starttls_in_place(tls, sni).await
+    }
+
+    /// Consume the first `length` bytes the channel holds, reading from the
+    /// peer until it has that many or the peer closes. A close mid-read is
+    /// an error that names how many bytes did arrive, so a truncated binary
+    /// payload is distinguishable from an empty one.
+    pub async fn take(&mut self, length: usize) -> crate::Result<Vec<u8>> {
+        while self.pending.len() < length {
+            if !self.read_once().await? {
+                return Err(wreq::Error::builder(format!(
+                    "the peer closed after {} of {length} bytes",
+                    self.pending.len()
+                )));
+            }
+        }
+        Ok(self.pending.drain(..length).collect())
+    }
+
+    /// Write bytes verbatim (a message body, a binary frame), then flush.
+    pub async fn write_raw(&mut self, bytes: &[u8]) -> crate::Result<()> {
+        self.stream.write_all(bytes).await
+    }
+
+    /// The next bytes the peer sends, as they arrive: at least one, never
+    /// more than the peer's own read size (bounded at 4096 here). Bytes a
+    /// failed line read left buffered come first.
+    pub async fn read(&mut self, capacity: usize) -> crate::Result<Vec<u8>> {
+        if !self.pending.is_empty() {
+            return Ok(std::mem::take(&mut self.pending));
+        }
+        let mut buffer = vec![0u8; capacity.clamp(1, 4096)];
+        match self.stream.read(&mut buffer).await {
+            Ok(0) => Err(wreq::Error::builder("the peer closed the connection")),
+            Ok(count) => Ok(buffer[..count].to_vec()),
+            Err(error) => Err(wreq::Error::builder(format!("read: {error}"))),
+        }
+    }
+
+    /// Consume up to `length` bytes the channel already holds, without
+    /// reading the socket. Short input is returned as it is: this answers
+    /// "how much of the pushed chunk is there", which is the question a
+    /// session's `take` asks.
+    pub fn drain(&mut self, length: usize) -> Vec<u8> {
+        let count = length.min(self.pending.len());
+        self.pending.drain(..count).collect()
+    }
+
+    /// One read from the peer, reporting end-of-stream as `false` instead of
+    /// an error. Bytes already buffered answer `true` without touching the
+    /// socket. A caller that wants "whatever the peer pushed, up to a close"
+    /// uses this.
+    pub async fn read_some(&mut self) -> crate::Result<bool> {
+        if !self.pending.is_empty() {
+            return Ok(true);
+        }
+        self.read_once().await
+    }
+
+    /// The bytes buffered past the last consumed one.
+    pub fn take_pending(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Consume and return everything this channel holds right now, without
+    /// reading the socket: what a peer pushed after the line a command
+    /// consumed (`* 1 EXISTS\r\n* 2 RECENT\r\n` behind an `OK`). Empty when
+    /// nothing was pushed past the last consumed byte.
+    pub fn take_buffered(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// The stream itself, for a protocol that needs the socket directly.
+    pub fn stream_mut(&mut self) -> &mut Stream {
+        &mut self.stream
+    }
+
+    async fn read_once(&mut self) -> crate::Result<bool> {
+        let mut buffer = [0u8; 4096];
+        match self.stream.read(&mut buffer).await {
+            Ok(0) => Ok(false),
+            Ok(count) => {
+                self.pending.extend_from_slice(&buffer[..count]);
+                Ok(true)
+            }
+            Err(error) => Err(wreq::Error::builder(format!("read: {error}"))),
+        }
+    }
 }
 
 /// A line-oriented conversation: a stream plus a buffer so a reply that spans
 /// two reads is not lost between commands.
 pub struct LineChannel {
-    stream: Stream,
-    pending: String,
+    bytes: ByteChannel,
     line_ending: &'static str,
 }
 
 impl LineChannel {
     pub fn new(stream: Stream, line_ending: &'static str) -> Self {
         Self {
-            stream,
-            pending: String::new(),
+            bytes: ByteChannel::new(stream),
             line_ending,
         }
     }
 
+    /// The byte view of this conversation, so a caller that expected a line
+    /// and got a frame can consume it as bytes instead.
+    pub fn bytes(&mut self) -> &mut ByteChannel {
+        &mut self.bytes
+    }
+
     /// Upgrade the channel to TLS, keeping any bytes buffered so far.
     pub async fn starttls(self, tls: &TlsProfile, sni: &str) -> crate::Result<Self> {
-        let Self {
-            stream,
-            pending,
-            line_ending,
-        } = self;
-        if !pending.is_empty() {
-            return Err(wreq::Error::builder(format!("unread bytes before STARTTLS: {pending:?}")));
-        }
-        let stream = stream.starttls(tls, sni).await?;
+        let Self { bytes, line_ending } = self;
         Ok(Self {
-            stream,
-            pending,
+            bytes: bytes.starttls(tls, sni).await?,
             line_ending,
         })
     }
 
     /// The next line without its terminator, or an error when the peer closed.
     pub async fn read_line(&mut self) -> crate::Result<String> {
-        let mut buf = [0u8; 4096];
-        loop {
-            if let Some(newline) = self.pending.find('\n') {
-                let line: String = self.pending.drain(..=newline).collect();
-                return Ok(line.trim_end_matches(['\r', '\n']).to_string());
-            }
-            let read = self.stream.read(&mut buf).await.map_err(|error| wreq::Error::builder(format!("read: {error}")))?;
-            if read == 0 {
-                return Err(wreq::Error::builder(format!("the peer closed the connection: {:?}", self.pending)));
-            }
-            self.pending.push_str(
-                std::str::from_utf8(&buf[..read]).map_err(|error| wreq::Error::builder(format!("the reply is not UTF-8: {error}")))?,
-            );
-        }
+        self.bytes.read_line().await
     }
 
     /// Write one line with the channel's ending.
     pub async fn write_line(&mut self, line: &str) -> crate::Result<()> {
-        self.stream.write_line(line, self.line_ending).await
+        let text = format!("{line}{}", self.line_ending);
+        self.bytes.write_raw(text.as_bytes()).await
     }
 
     /// Send a command and read one reply line.
@@ -205,18 +370,31 @@ impl LineChannel {
 
     /// Write bytes verbatim (a message body, a binary frame), then flush.
     pub async fn write_raw(&mut self, bytes: &[u8]) -> crate::Result<()> {
-        self.stream.write_all(bytes).await
+        self.bytes.write_raw(bytes).await
     }
 
     /// The bytes buffered past the last line (a binary prefix, usually).
-    pub fn take_pending(&mut self) -> String {
-        std::mem::take(&mut self.pending)
+    pub fn take_pending(&mut self) -> Vec<u8> {
+        self.bytes.take_pending()
     }
 
     /// The stream itself, for a protocol that needs the socket directly.
     pub fn stream_mut(&mut self) -> &mut Stream {
-        &mut self.stream
+        self.bytes.stream_mut()
     }
+}
+
+/// The error a read or write on a [`Stream::Closed`] reports.
+fn closed_connection() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::NotConnected, "the connection is closed")
+}
+
+/// Connect to `host:port`.
+pub async fn connect_tcp(host: &str, port: u16, timeout: Duration) -> crate::Result<TcpStream> {
+    tokio::time::timeout(timeout, TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| wreq::Error::builder(format!("{host}:{port} connect timed out")))?
+        .map_err(|error| wreq::Error::builder(format!("{host}:{port} connect: {error}")))
 }
 
 /// A reply status, the part a caller writes assertions against.

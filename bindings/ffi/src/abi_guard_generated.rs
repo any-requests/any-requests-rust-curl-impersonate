@@ -36,6 +36,8 @@ mod abi_guard {
     const _: extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_load_fingerprints;
     const _: extern "C" fn() -> *mut std::ffi::c_char = crate::rci_option_keys;
     const _: extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_profile_info;
+    const _: extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_profile_install;
+    const _: extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_profile_register;
     const _: extern "C" fn() -> *mut std::ffi::c_char = crate::rci_profiles;
     const _: extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_protocol_run;
     const _: extern "C" fn() -> *mut std::ffi::c_char = crate::rci_provider_list;
@@ -52,6 +54,14 @@ mod abi_guard {
     const _: extern "C" fn(*mut crate::RciRequestJob, u64) -> *mut std::ffi::c_char = crate::rci_request_wait;
     const _: extern "C" fn(*mut crate::RciClient, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_request_with;
     const _: extern "C" fn(*mut crate::RciClient, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_request_with_options;
+    const _: extern "C" fn(*mut crate::RciSession) -> () = crate::rci_session_close;
+    const _: extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char, *const std::ffi::c_char) -> *mut crate::RciSession = crate::rci_session_open;
+    const _: extern "C" fn(*mut crate::RciSession, i64) -> *mut std::ffi::c_char = crate::rci_session_recv;
+    const _: extern "C" fn(*mut crate::RciSession, *const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_session_send;
+    const _: extern "C" fn(*mut crate::RciSession, *const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_session_send_nl;
+    const _: extern "C" fn(*mut crate::RciSession, *const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_session_starttls;
+    const _: extern "C" fn(*mut crate::RciSession, u32) -> *mut std::ffi::c_char = crate::rci_session_take;
+    const _: extern "C" fn(*mut crate::RciSession) -> *mut std::ffi::c_char = crate::rci_session_take_line;
     const _: extern "C" fn(*mut std::ffi::c_char) -> () = crate::rci_string_free;
     const _: extern "C" fn() -> *mut std::ffi::c_char = crate::rci_targets;
     const _: extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char, u16, *const std::ffi::c_char, *const std::ffi::c_char) -> *mut crate::RciTlsStream = crate::rci_tls_connect;
@@ -70,5 +80,5 @@ mod abi_guard {
     const _: extern "C" fn(*mut crate::RciClient) -> *mut std::ffi::c_char = crate::rci_websocket_run;
     const _: extern "C" fn(*mut crate::RciClient, *mut std::ffi::c_void, usize, std::ffi::c_int) -> *mut std::ffi::c_char = crate::rci_websocket_send;
     const _: extern "C" fn(*mut crate::RciClient, *mut std::ffi::c_void, usize, *const std::ffi::c_char) -> *mut std::ffi::c_char = crate::rci_websocket_send_kind;
-    pub const ABI_GUARD_FUNCTIONS: usize = 61;
+    pub const ABI_GUARD_FUNCTIONS: usize = 71;
 }

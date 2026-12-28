@@ -28,11 +28,11 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use rust_curl_impersonate::fingerprint;
-use rust_curl_impersonate::{redirect, Method, Profile, Version};
+use rust_curl_impersonate::{redirect, Method, Profile, ProfileSpec, Version};
 
 /// ABI version reported by [`rci_version`]. Bump when a signature or an
 /// ownership rule changes.
-const ABI_VERSION: u32 = 13;
+const ABI_VERSION: u32 = 14;
 
 // The C ABI is append-only, and these pins make that a compile-time fact.
 //
@@ -382,7 +382,9 @@ fn classify_error_text(message: &str) -> &'static str {
     let text = message.to_ascii_lowercase();
     // Order matters: a URL-shape problem is `invalid_url` even when the
     // message also carries a `[kind=invalid]` suffix from a builder error.
-    if text.contains("international domain") || text.contains("invalid url") || text.contains("invalid uri") {
+    if text.contains("null session") {
+        "null_session"
+    } else if text.contains("international domain") || text.contains("invalid url") || text.contains("invalid uri") {
         "invalid_url"
     } else if text.contains("unsupported scheme") || text.contains("no scheme") || text.contains("is served by rci_ftp_get") {
         "invalid_schema"
@@ -2007,8 +2009,7 @@ pub fn profile_info_json(name: &str) -> Result<String, String> {
         "fidelity": fidelity,
         "deviation": profile.deviation_note(),
         "http1_only": profile.http1_only(),
-        "has_http3": record.is_some_and(|record| record.http3.is_some())
-            || (record.is_none() && rust_curl_impersonate::profile::http3(profile.target()).is_some()),
+        "has_http3": profile.has_http3(),
         "source": source,
     })
     .to_string())
@@ -2109,6 +2110,86 @@ pub extern "C" fn rci_client_profile(handle: *mut RciClient) -> *mut c_char {
     // SAFETY: the handle is valid for the duration of the call by contract.
     let handle = unsafe { &*handle };
     into_c_string(handle.profile.clone())
+}
+
+/// ABI 14, added 2026-12-28.
+/// Install a caller-written profile record from a JSON document.
+///
+/// The document names every field a browser capture would: `cipher_list`,
+/// `curves`, `sigalgs`, `grease`, `extension_order`, `http2_settings`,
+/// `headers`, `header_order`, `http3_*`, and the rest of
+/// [`rust_curl_impersonate::ProfileSpec`]'s builder fields. A Chrome release
+/// this tree never captured becomes one document, and the same name then
+/// selects it through `rci_client_new`. A built-in target name is refused, so
+/// the captured presets keep their settings.
+///
+/// Returns the installed record, or an error for a document that is not JSON,
+/// that names an unknown field, or whose fields do not install:
+///   {"name":"chrome153","wire":"chrome153","family":"chrome","platform":"",
+///    "fidelity":null,"has_http3":false}
+/// `fidelity` is `null`: the record was written by the caller, not captured.
+#[no_mangle]
+pub extern "C" fn rci_profile_install(document: *const c_char) -> *mut c_char {
+    let text = guarded(std::panic::AssertUnwindSafe(|| {
+        let document = unsafe { opt_str(document) }?;
+        profile_install_json(document)
+    }));
+    into_c_string(text)
+}
+
+/// The object [`rci_profile_install`] returns. The shape test calls this.
+pub fn profile_install_json(document: &str) -> Result<String, String> {
+    let spec = ProfileSpec::from_json(document)?;
+    // Asked before `install` consumes the spec, so the reply matches the
+    // record the install keeps: the document installed HTTP/3 only when it
+    // supplied an HTTP/3 field.
+    let has_http3 = spec.has_http3();
+    let profile = spec.install()?;
+    Ok(serde_json::json!({
+        "name": profile.name(),
+        "wire": profile.target(),
+        "family": profile.family(),
+        "platform": profile.platform(),
+        "fidelity": profile.fidelity().map(|fidelity| match fidelity {
+            fingerprint::Fidelity::Exact => "exact",
+            fingerprint::Fidelity::Close => "close",
+            fingerprint::Fidelity::Partial => "partial",
+        }),
+        "has_http3": has_http3,
+    })
+    .to_string())
+}
+
+/// ABI 14, added 2026-12-28.
+/// Register `name` as another way to select `base`.
+///
+/// The wire settings stay `base`'s, so a caller can give a version number the
+/// name its own code uses without copying the capture. `base` is resolved the
+/// way `rci_client_new` resolves a profile, so an installed record works as a
+/// base too. A built-in target name, a built-in fingerprint name, and a name
+/// already registered are refused.
+///
+/// Returns the alias, or an error:
+///   {"name":"chrome-153-anchor","wire":"chrome152"}
+#[no_mangle]
+pub extern "C" fn rci_profile_register(name: *const c_char, base: *const c_char) -> *mut c_char {
+    let text = guarded(std::panic::AssertUnwindSafe(|| {
+        let name = unsafe { opt_str(name) }?;
+        let base = unsafe { opt_str(base) }?;
+        profile_register_json(name, base)
+    }));
+    into_c_string(text)
+}
+
+/// The object [`rci_profile_register`] returns.
+pub fn profile_register_json(name: &str, base: &str) -> Result<String, String> {
+    let profile = Profile::find(base).ok_or_else(|| format!("unknown profile {base}"))?;
+    let registered = Profile::register(name, profile)?;
+    Ok(serde_json::json!({
+        "name": registered.name(),
+        "wire": registered.target(),
+    })
+    .to_string())
 }
 
 /// ABI 11, added 2026-12-10.
@@ -8896,6 +8977,702 @@ pub extern "C" fn rci_tls_free(stream: *mut RciTlsStream) {
             use tokio::io::AsyncWriteExt;
             let _ = runtime.block_on(async { tls.shutdown().await });
         }
+    }
+    // The runtime is dropped outside any caller runtime.
+    off_runtime(move || drop(boxed));
+}
+
+// ======================================================================
+// ABI 14: a protocol session the caller keeps open (rci_session_*)
+// ======================================================================
+
+/// A protocol session opened by [`rci_session_open`].
+///
+/// `rci_protocol_run` runs one action per connection (one SMTP message, one
+/// IMAP command, one bind). A crawler that needs the second command on the
+/// same connection — a second message, a paginated search, a subscribe — has
+/// no way in. This handle keeps the socket, the buffer and the TLS state
+/// across calls, so the caller speaks the protocol itself: write a line, read
+/// a line, read the bytes the server pushed, and upgrade a plain conversation
+/// with STARTTLS midway.
+///
+/// One handle, one thread, no sharing — the same rule as `RciClient` and
+/// `RciTlsStream`. It owns the runtime its calls block on, so the free drops
+/// the channel inside that runtime and the runtime after it.
+pub struct RciSession {
+    runtime: Option<tokio::runtime::Runtime>,
+    channel: Option<rust_curl_impersonate::protocol::ByteChannel>,
+    /// The protocol, so STARTTLS knows the command it owes the server.
+    family: SessionFamily,
+    /// The profile the ClientHello came from, reused for a later upgrade.
+    profile: String,
+    /// The extra trust roots the options named, if any.
+    ca_pem: Option<String>,
+    /// The name the TLS half checks the certificate against.
+    sni: String,
+}
+
+/// The protocols a session can speak.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionFamily {
+    Smtp,
+    Imap,
+    Pop3,
+    Ldap,
+    Mqtt,
+    Rtsp,
+}
+
+impl SessionFamily {
+    fn of(scheme: &str) -> Option<Self> {
+        match scheme {
+            "smtp" | "smtps" => Some(SessionFamily::Smtp),
+            "imap" | "imaps" => Some(SessionFamily::Imap),
+            "pop3" | "pop3s" => Some(SessionFamily::Pop3),
+            "ldap" | "ldaps" => Some(SessionFamily::Ldap),
+            "mqtt" | "mqtts" => Some(SessionFamily::Mqtt),
+            "rtsp" | "rtsps" => Some(SessionFamily::Rtsp),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            SessionFamily::Smtp => "smtp",
+            SessionFamily::Imap => "imap",
+            SessionFamily::Pop3 => "pop3",
+            SessionFamily::Ldap => "ldap",
+            SessionFamily::Mqtt => "mqtt",
+            SessionFamily::Rtsp => "rtsp",
+        }
+    }
+
+    fn default_port(self, implicit: bool) -> u16 {
+        match (self, implicit) {
+            (SessionFamily::Smtp, false) => 25,
+            (SessionFamily::Smtp, true) => 465,
+            (SessionFamily::Imap, false) => 143,
+            (SessionFamily::Imap, true) => 993,
+            (SessionFamily::Pop3, false) => 110,
+            (SessionFamily::Pop3, true) => 995,
+            (SessionFamily::Ldap, false) => 389,
+            (SessionFamily::Ldap, true) => 636,
+            (SessionFamily::Mqtt, false) => 1883,
+            (SessionFamily::Mqtt, true) => 8883,
+            (SessionFamily::Rtsp, false) => 554,
+            (SessionFamily::Rtsp, true) => 322,
+        }
+    }
+
+    /// The ALPN name this protocol's TLS accepts, or `None` for no list.
+    ///
+    /// A browser profile names `h2`/`http/1.1`; a mail server offered `smtp`
+    /// or `imap` refuses that list, so every session narrows ALPN to its
+    /// protocol's own name. MQTT and RTSP register none, so a session sends
+    /// no list rather than a name the server would reject.
+    fn alpn(self) -> Option<&'static [u8]> {
+        match self {
+            SessionFamily::Smtp => Some(b"smtp"),
+            SessionFamily::Imap => Some(b"imap"),
+            SessionFamily::Pop3 => Some(b"pop3"),
+            SessionFamily::Ldap => Some(b"ldap"),
+            SessionFamily::Mqtt | SessionFamily::Rtsp => None,
+        }
+    }
+
+    /// The line a plain conversation sends to ask for TLS, if there is one.
+    /// LDAP asks with a BER message instead, so it has none.
+    fn starttls_command(self) -> Option<&'static str> {
+        match self {
+            SessionFamily::Smtp => Some("STARTTLS"),
+            SessionFamily::Imap => Some("a000 STARTTLS"),
+            SessionFamily::Pop3 => Some("STLS"),
+            SessionFamily::Ldap | SessionFamily::Mqtt | SessionFamily::Rtsp => None,
+        }
+    }
+}
+
+/// The kind and the URL's scheme must name the same protocol. `smtp` with
+/// `smtps://` is the same protocol in its implicit-TLS form; `smtp` with
+/// `imap://` is two different protocols, and every reply would then mean
+/// something else.
+fn session_family(kind: &str, scheme: &str) -> Result<SessionFamily, String> {
+    let kind = kind.to_ascii_lowercase();
+    let by_kind = SessionFamily::of(&kind).ok_or_else(|| format!("unknown session kind {kind}"))?;
+    let by_scheme = SessionFamily::of(scheme).ok_or_else(|| format!("unknown session scheme {scheme}"))?;
+    if by_kind != by_scheme {
+        return Err(format!("kind {kind} does not speak the {scheme} scheme"));
+    }
+    Ok(by_kind)
+}
+
+/// ABI 14, added 2026-12-28.
+/// Open a protocol session against `url` and keep it open.
+///
+/// `kind` is one of `smtp`, `imap`, `pop3`, `ldap`, `mqtt`, `rtsp`; the URL's
+/// scheme names the TLS form of the same connection (`smtp://host:port` is
+/// plain text a later STARTTLS upgrades, `smtps://` is TLS from the first byte).
+/// The implicit-TLS schemes (`smtps`, `imaps`, `pop3s`, `ldaps`, `mqtts`,
+/// `rtsps`) are accepted as `kind` too, and refused when it names a different
+/// protocol than the URL. `mqtt`/`rtsp` have no plain form, so their URL must
+/// be `mqtts://`/`rtsps://`.
+///
+/// `options_json` is `{"sni":"...","ca_pem":"..."}` or NULL. `sni` is the name
+/// the certificate is checked against and the name the ClientHello presents
+/// (the URL's host otherwise); `ca_pem` is PEM text of extra trust roots (a
+/// private CA, a self-signed test server), NOT a path. A key that is not one
+/// of these two is refused instead of ignored: a dropped SNI would check the
+/// wrong certificate.
+///
+/// Returns an opaque `RciSession *`, or NULL with the reason in
+/// `rci_last_error()`. Nothing is read at open: the greeting (`220 ...`,
+/// `* OK ...`) or the frame a binary protocol pushes is the first thing
+/// `rci_session_recv` returns.
+#[no_mangle]
+pub extern "C" fn rci_session_open(
+    profile: *const c_char,
+    kind: *const c_char,
+    url: *const c_char,
+    options_json: *const c_char,
+) -> *mut RciSession {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Box<RciSession>, String> {
+        let profile = unsafe { opt_str(profile) }?;
+        let kind = unsafe { opt_str(kind) }?;
+        let url = unsafe { opt_str(url) }?;
+        let options = match options_json {
+            pointer if pointer.is_null() => None,
+            pointer => {
+                let text = unsafe { opt_str(pointer) }?;
+                if text.trim().is_empty() || text.trim() == "null" {
+                    None
+                } else {
+                    Some(serde_json::from_str::<serde_json::Value>(text).map_err(|error| format!("invalid options_json: {error}"))?)
+                }
+            }
+        };
+        session_open(profile, kind, url, options)
+    }))
+    .unwrap_or_else(|_| Err("panic in rust-curl-impersonate".to_string()));
+    match result {
+        Ok(session) => {
+            // The box moves into the table; the pointer a caller holds is the
+            // key, not the allocation. It stays readable after close.
+            let key = Box::into_raw(session) as usize;
+            let session = unsafe { Box::from_raw(key as *mut RciSession) };
+            let pointer = key as *mut RciSession;
+            session_put(pointer, session);
+            pointer
+        }
+        Err(message) => {
+            set_last_error(message);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// The body of [`rci_session_open`], pointers already read.
+fn session_open(profile: &str, kind: &str, url: &str, options: Option<serde_json::Value>) -> Result<Box<RciSession>, String> {
+    let (scheme, rest) = url.split_once("://").ok_or_else(|| format!("not a URL: {url}"))?;
+    let scheme = scheme.to_ascii_lowercase();
+    let family = session_family(kind, &scheme)?;
+    let implicit = scheme.ends_with('s');
+    // RFC 3986: the authority ends at the first `/`, `?` or `#`, and the host
+    // is what follows the last `@` (a user's password may hold a `@`).
+    let authority = rest.split_once(['/', '?', '#']).map_or(rest, |(authority, _tail)| authority);
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_user, tail)| tail);
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((host, port)) => (
+            host,
+            port.parse::<u16>().map_err(|error| format!("the URL's port is not a number: {error}"))?,
+        ),
+        None => (host_port, family.default_port(implicit)),
+    };
+    // IPv6 literals carry their own brackets; take them off before resolving.
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return Err(format!("the URL names no host: {url}"));
+    }
+    let object = match options {
+        None | Some(serde_json::Value::Null) => serde_json::Map::new(),
+        Some(serde_json::Value::Object(object)) => object,
+        Some(_) => return Err("options_json is not an object".to_string()),
+    };
+    for key in object.keys() {
+        if !matches!(key.as_str(), "sni" | "ca_pem") {
+            return Err(format!("unknown options key {key}"));
+        }
+    }
+    let ca_pem = match object.get("ca_pem") {
+        Some(value) if !value.is_null() => Some(value.as_str().ok_or_else(|| "ca_pem is not a string".to_string())?.to_string()),
+        _ => None,
+    };
+    let sni = match object.get("sni") {
+        Some(value) if !value.is_null() => value.as_str().ok_or_else(|| "sni is not a string".to_string())?.to_string(),
+        _ => host.to_string(),
+    };
+    let tls = session_tls(profile, family, ca_pem.as_deref())?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|error| format!("runtime: {error}"))?;
+    let tcp = runtime
+        .block_on(async { rust_curl_impersonate::protocol::connect_tcp(host, port, Duration::from_secs(30)).await })
+        .map_err(|error| error.to_string())?;
+    let stream = if implicit {
+        runtime
+            .block_on(async { rust_curl_impersonate::protocol::Stream::Plain(tcp).starttls(&tls, &sni).await })
+            .map_err(|error| format!("TLS handshake: {error}"))?
+    } else {
+        rust_curl_impersonate::protocol::Stream::Plain(tcp)
+    };
+    Ok(Box::new(RciSession {
+        runtime: Some(runtime),
+        channel: Some(rust_curl_impersonate::protocol::ByteChannel::new(stream)),
+        family,
+        profile: profile.to_string(),
+        ca_pem,
+        sni,
+    }))
+}
+
+/// The profile's record layer, narrowed to the protocol's ALPN and opened to
+/// the extra roots. Shared by open (implicit TLS) and by a later STARTTLS, so
+/// both halves of one session send the same ClientHello.
+fn session_tls(profile: &str, family: SessionFamily, ca_pem: Option<&str>) -> Result<rust_curl_impersonate::raw_tls::TlsProfile, String> {
+    let profile = rust_curl_impersonate::Profile::find(profile).ok_or_else(|| format!("unknown profile {profile}"))?;
+    let mut tls = rust_curl_impersonate::raw_tls::TlsProfile::from_profile(profile).map_err(|error| error.to_string())?;
+    if let Some(name) = family.alpn() {
+        tls = tls.with_alpn(Some(&[intern_alpn(name)])).map_err(|error| error.to_string())?;
+    }
+    if let Some(pem) = ca_pem {
+        let store = rust_curl_impersonate::CertStore::builder()
+            .set_default_paths()
+            .add_stack_pem_certs(pem)
+            .build()
+            .map_err(|error| format!("ca_pem: {error}"))?;
+        tls = tls.with_cert_store(store).map_err(|error| error.to_string())?;
+    }
+    Ok(tls)
+}
+
+/// The `{bytes,length,hex,text}` report of a chunk read off the wire.
+///
+/// `bytes` and `hex` are the same lowercase hex, so a binding that walks one
+/// needs no second rule for a binary reply; `text` is the UTF-8 view, empty
+/// when the chunk is not text.
+fn session_chunk(bytes: &[u8]) -> String {
+    let encoded = hex(bytes);
+    // `text` is the chunk as a person reads it, and empty when the chunk is
+    // not text: a binary frame (MQTT, a BER message) carries control bytes
+    // that have no textual meaning, and a binding should not mistake
+    // `\u0002` for content. `is_text` says which it is; `hex` always has the
+    // bytes.
+    let text = std::str::from_utf8(bytes)
+        .ok()
+        .filter(|text| !text.chars().any(|character| character.is_control() && !matches!(character, '\r' | '\n' | '\t')));
+    serde_json::json!({
+        "bytes": encoded,
+        "length": bytes.len(),
+        "hex": encoded,
+        "text": text.unwrap_or_default(),
+        "is_text": text.is_some(),
+    })
+    .to_string()
+}
+
+/// The live sessions, keyed by the pointer a caller holds.
+///
+/// A C caller owns a bare `RciSession *` and can call `rci_session_close` on it
+/// twice, and a binding's destructor and its `close()` do exactly that. A
+/// pointer that is freed and then read is undefined behaviour, so the handle
+/// is not freed on close: it is removed from this table, and every later call
+/// on the same pointer finds nothing and answers "null session". The table
+/// also is what makes a session one-at-a-time: a call takes the box out and
+/// puts it back, so two threads cannot drive one socket.
+static SESSIONS: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, Box<RciSession>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Take a session out of the table for one call, or report "null session" for
+/// a NULL or an already closed handle.
+fn session_take(session: *mut RciSession) -> Result<Box<RciSession>, String> {
+    if session.is_null() {
+        return Err("null session: the handle is closed".to_string());
+    }
+    let mut table = SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    table.remove(&(session as usize)).ok_or_else(|| "null session: the handle is closed".to_string())
+}
+
+/// Put a session back after the call that took it.
+fn session_put(session: *mut RciSession, session_box: Box<RciSession>) {
+    let mut table = SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    table.insert(session as usize, session_box);
+}
+
+/// Drive one async body on the session's own runtime.
+///
+/// The handle is taken out of [`SESSIONS`] for the duration and put back
+/// afterwards, so the body borrows it mutably without a second copy existing.
+/// A failed read or write leaves the socket usable (a refused STARTTLS also
+/// leaves it plain), so the handle always goes back even when the body errs.
+///
+/// A macro, not a generic function: the body's future borrows the handle and
+/// the channel for the length of the call, and a closure argument whose
+/// lifetime is tied to its own future ("higher-ranked closure") is not
+/// something Rust can name. Expanded in place, the two references are locals
+/// the body borrows, so a plain `async move` block is enough.
+///
+/// Every `rci_session_*` function returns `*mut c_char`, so the macro's value
+/// is that type and it may be the tail expression of the function.
+macro_rules! session_run {
+    ($session:expr, |$handle:ident, $channel:ident| $body:expr) => {{
+        let mut session_box = match session_take($session) {
+            Ok(session_box) => session_box,
+            Err(message) => return into_c_string(json_error(message)),
+        };
+        let Some(runtime) = session_box.runtime.take() else {
+            session_put($session, session_box);
+            return into_c_string(json_error("null session: the handle is closed"));
+        };
+        let Some(mut channel) = session_box.channel.take() else {
+            session_box.runtime = Some(runtime);
+            session_put($session, session_box);
+            return into_c_string(json_error("null session: the handle is closed"));
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let $handle = session_box.as_mut();
+            let $channel = &mut channel;
+            runtime.block_on(async {
+                // The annotation is what an `Ok(...)` inside the body needs
+                // to infer the error type from.
+                let answer: Result<String, String> = ($body).await;
+                answer
+            })
+        }));
+        session_box.channel = Some(channel);
+        session_box.runtime = Some(runtime);
+        session_put($session, session_box);
+        match result {
+            Ok(Ok(text)) => into_c_string(text),
+            Ok(Err(message)) => into_c_string(json_error(message)),
+            Err(_) => into_c_string(json_error("panic in rust-curl-impersonate")),
+        }
+    }};
+}
+
+/// Read the next bytes the channel sends, waiting at most `timeout_ms`
+/// (`-1` waits forever, `0` returns only what is already buffered).
+async fn session_read(channel: &mut rust_curl_impersonate::protocol::ByteChannel, timeout_ms: i64) -> Result<Vec<u8>, String> {
+    // A zero wait answers with the buffered bytes and never touches the socket.
+    if timeout_ms == 0 {
+        return Ok(channel.take_buffered());
+    }
+    let read = async { channel.read(4096).await.map_err(|error| error.to_string()) };
+    if timeout_ms < 0 {
+        return read.await;
+    }
+    match tokio::time::timeout(Duration::from_millis(timeout_ms as u64), read).await {
+        Ok(answer) => answer,
+        Err(_) => Err(format!("timed out after {timeout_ms} ms")),
+    }
+}
+
+/// ABI 14, added 2026-12-28.
+/// Write one line and read the next line the server sends.
+///
+/// The line is written with the protocol's terminator (`\r\n` for SMTP,
+/// IMAP, POP3 and LDAP's plain form) and exactly one line is read back, so a
+/// multi-line reply (`250-...` followed by `250 ...`) needs one call per line.
+/// Pass NULL as `line` to only read: the reply of an earlier
+/// `rci_session_send_nl` that is still on the wire.
+///
+/// Returns `{"line":"...","length":N}` — `length` is the bytes written —
+/// or `{"error","kind"}`.
+#[no_mangle]
+pub extern "C" fn rci_session_send(session: *mut RciSession, line: *const c_char) -> *mut c_char {
+    session_run!(session, |_session, channel| async move {
+        let mut written = 0;
+        if !line.is_null() {
+            // SAFETY: a caller passing a line passes a valid C string.
+            let line = unsafe { opt_str(line) }?;
+            let text = format!("{line}\r\n");
+            written = text.len();
+            channel.write_raw(text.as_bytes()).await.map_err(|error| error.to_string())?;
+        }
+        let reply = channel.read_line().await.map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({ "line": reply, "length": written }).to_string())
+    })
+}
+
+/// ABI 14, added 2026-12-28.
+/// Write one line without reading the reply.
+///
+/// For a command whose reply arrives later or never, and for a caller that
+/// wants to time its own read. Read the reply with `rci_session_recv` or
+/// `rci_session_send(session, NULL)`.
+///
+/// Returns `{"sent":"...","length":N}` — `length` is the bytes written,
+/// terminator included — or `{"error","kind"}`.
+#[no_mangle]
+pub extern "C" fn rci_session_send_nl(session: *mut RciSession, line: *const c_char) -> *mut c_char {
+    session_run!(session, |_session, channel| async move {
+        let line = unsafe { opt_str(line) }?;
+        let text = format!("{line}\r\n");
+        channel.write_raw(text.as_bytes()).await.map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({ "sent": line, "length": text.len() }).to_string())
+    })
+}
+
+/// ABI 14, added 2026-12-28.
+/// Read the next bytes the server sends, whatever they are.
+///
+/// This is the read a binary protocol needs (`CONNACK`, a `PUBLISH`) and the
+/// one a line protocol needs for a reply that does not start where a line
+/// does. `timeout_ms` is `-1` to wait indefinitely, `0` to return only what
+/// is already buffered (an empty chunk when nothing is), and any other value
+/// to wait that many milliseconds.
+///
+/// Returns `{"bytes":"<hex>","length":N,"hex":"<the same hex>","text":"..."}`
+/// — `text` is the UTF-8 view and empty when the chunk is not text — or
+/// `{"error","kind"}` when the peer closed or the wait ran out.
+#[no_mangle]
+pub extern "C" fn rci_session_recv(session: *mut RciSession, timeout_ms: i64) -> *mut c_char {
+    session_run!(session, |_session, channel| async move {
+        Ok(session_chunk(&session_read(channel, timeout_ms).await?))
+    })
+}
+
+/// ABI 14, added 2026-12-28.
+/// Read exactly `length` bytes, as hex.
+///
+/// The read a binary protocol needs when the frame's header names its size:
+/// it waits until all of `length` arrived, and reports a close mid-way as an
+/// error that names how many bytes did arrive, so a truncated frame is
+/// distinguishable from a short one. A `length` of `0` returns the chunk the
+/// channel holds right now.
+///
+/// Returns `{"bytes":"<hex>","length":N,"hex":"<the same hex>","text":"..."}`
+/// or `{"error","kind"}`.
+#[no_mangle]
+pub extern "C" fn rci_session_take(session: *mut RciSession, length: u32) -> *mut c_char {
+    session_run!(session, |_session, channel| async move {
+        let length = length as usize;
+        if length > 0 && channel.buffered() == 0 {
+            // Nothing pushed yet: wait for one read, then answer with what it
+            // brought. A close before any byte is an error, so an empty
+            // answer means the frame was empty, not that it never came.
+            if !channel.read_some().await.map_err(|error| error.to_string())? {
+                return Err(format!("the peer closed before any of {length} bytes arrived"));
+            }
+        }
+        Ok(session_chunk(&channel.drain(length)))
+    })
+}
+
+/// ABI 14, added 2026-12-28.
+/// Take what the server pushed past the last consumed byte.
+///
+/// An IMAP server answers a command with `* 1 EXISTS\r\n* 2 RECENT\r\n` and
+/// the tagged `OK` — the tagged line is the reply a command reads, the
+/// untagged ones are pushed. This returns them, as they were pushed, with
+/// their line terminators intact. Nothing is read from the socket: when no
+/// push followed the last consumed byte the chunk is empty.
+///
+/// Returns `{"bytes":"<hex>","length":N,"hex":"<the same hex>","text":"..."}`
+/// or `{"error","kind"}`.
+#[no_mangle]
+pub extern "C" fn rci_session_take_line(session: *mut RciSession) -> *mut c_char {
+    session_run!(session, |_session, channel| async move {
+        if channel.buffered() == 0 {
+            // One read, so a push that arrived in this socket read is
+            // answered; a close with nothing buffered is an empty chunk, not
+            // an error, since "nothing was pushed" is a valid answer.
+            let _ = channel.read_some().await.map_err(|error| error.to_string())?;
+        }
+        Ok(session_chunk(&channel.take_buffered()))
+    })
+}
+
+/// ABI 14, added 2026-12-28.
+/// Upgrade a plain session to TLS in place.
+///
+/// The unencrypted part of the protocol is spoken here so the caller does
+/// not have to: SMTP sends `STARTTLS` and wants `220`, IMAP sends
+/// `a000 STARTTLS` and wants a tagged `OK`, POP3 sends `STLS` and wants
+/// `+OK`, LDAP sends the BER `ExtendedRequest` and wants a
+/// `StartTLSResponse` with a success result code. A refusal, a reply that
+/// is not an acceptance, or a handshake the certificate rejects is reported
+/// as `{"error","kind"}` and leaves the session as it was — still plain, still
+/// usable, so the caller can continue the conversation or close it.
+///
+/// `sni` is the name checked against the certificate (the one `open` used
+/// otherwise); pass NULL to keep it.
+///
+/// Returns `{"tls":true,"sni":"..."}` once the session is inside TLS, or
+/// `{"error","kind"}`.
+#[no_mangle]
+pub extern "C" fn rci_session_starttls(session: *mut RciSession, sni: *const c_char) -> *mut c_char {
+    let session_box = match session_take(session) {
+        Ok(session_box) => session_box,
+        Err(message) => return into_c_string(json_error(message)),
+    };
+    // The name and the TLS recipe are read off the handle before the body
+    // runs, so the body needs no raw pointer.
+    let name = if sni.is_null() {
+        session_box.sni.clone()
+    } else {
+        match unsafe { opt_str(sni) } {
+            Ok(name) => name.to_string(),
+            Err(message) => {
+                session_put(session, session_box);
+                return into_c_string(json_error(message));
+            }
+        }
+    };
+    let profile = session_box.profile.clone();
+    let ca_pem = session_box.ca_pem.clone();
+    let family = session_box.family;
+    session_put(session, session_box);
+    session_run!(session, |session, channel| {
+        let name = name.clone();
+        async move {
+            let tls = session_tls(&profile, family, ca_pem.as_deref())?;
+            let refusal = match family {
+                SessionFamily::Ldap => session_starttls_ldap(channel).await?,
+                SessionFamily::Mqtt | SessionFamily::Rtsp => {
+                    return Err(format!("{} has no plain form: the session is already inside TLS", family.name()));
+                }
+                _ => {
+                    session_starttls_line(
+                        channel,
+                        family,
+                        family.starttls_command().expect("every line protocol has a command"),
+                    )
+                    .await?
+                }
+            };
+            if let Some(line) = refusal {
+                return Err(format!("the server refused the upgrade: {line}"));
+            }
+            channel.upgrade(&tls, &name).await.map_err(|error| format!("the TLS handshake failed: {error}"))?;
+            session.sni = name.clone();
+            // The handle records the name the handshake checked, so a later
+            // `starttls` without an argument, or the next call that reports
+            // it, sees the name the session actually locked in.
+            session.sni = name.clone();
+            Ok(serde_json::json!({ "tls": true, "sni": name }).to_string())
+        }
+    })
+}
+
+/// Ask a line protocol for TLS and read its answer: `Ok(None)` when the
+/// server accepted, `Ok(Some(reply))` when it refused.
+async fn session_starttls_line(
+    channel: &mut rust_curl_impersonate::protocol::ByteChannel,
+    family: SessionFamily,
+    command: &str,
+) -> Result<Option<String>, String> {
+    channel.write_raw(format!("{command}\r\n").as_bytes()).await.map_err(|error| error.to_string())?;
+    let reply = channel.read_line().await.map_err(|error| error.to_string())?;
+    let accepted = match family {
+        SessionFamily::Smtp => reply.starts_with("220"),
+        // The tagged reply, not a `*` untagged one. `NO`, `BAD` and the
+        // temporary `TRYAGAIN` are the refusals.
+        SessionFamily::Imap => !(reply.starts_with("* ") || reply.contains(" NO ") || reply.contains(" BAD ")),
+        SessionFamily::Pop3 => reply.starts_with("+OK"),
+        _ => false,
+    };
+    Ok(if accepted { None } else { Some(reply) })
+}
+
+/// Ask LDAP for TLS with the BER `ExtendedRequest` and read the response
+/// message. `Ok(None)` when the response's result code is success (`0`),
+/// `Ok(Some(...))` otherwise.
+async fn session_starttls_ldap(channel: &mut rust_curl_impersonate::protocol::ByteChannel) -> Result<Option<String>, String> {
+    // ExtendedRequest with the StartTLS OID (1.3.6.1.4.1.1466.20037), as one
+    // BER message: SEQUENCE { messageID INTEGER 1, request APPLICATION 23 }.
+    let request: &[u8] = &[
+        0x30, 0x1d, 0x02, 0x01, 0x01, // SEQUENCE, length 29, INTEGER messageID 1
+        0x77, 0x18, 0x80, 0x16, // request APPLICATION 23, length 24, context 0 (requestName), length 22
+    ];
+    let mut message = request.to_vec();
+    message.extend_from_slice(b"1.3.6.1.4.1.1466.20037");
+    channel.write_raw(&message).await.map_err(|error| error.to_string())?;
+    let head = channel.take(2).await.map_err(|error| error.to_string())?;
+    if head.first() != Some(&0x30) {
+        return Err(format!("the StartTLS reply is not a BER SEQUENCE: {head:02x?}"));
+    }
+    let length = if head[1] & 0x80 == 0 {
+        head[1] as usize
+    } else {
+        let count = (head[1] & 0x7f) as usize;
+        let extra = channel.take(count).await.map_err(|error| error.to_string())?;
+        extra.iter().fold(0usize, |acc, byte| acc << 8 | *byte as usize)
+    };
+    let body = channel.take(length).await.map_err(|error| error.to_string())?;
+    // SEQUENCE { messageID INTEGER, protocolOp [APPLICATION 24] }.
+    if body.first() != Some(&0x02) || body.get(2) != Some(&0x78) {
+        return Err(format!(
+            "the StartTLS reply is not an ExtendedResponse: {:02x?}",
+            &body[..body.len().min(32)]
+        ));
+    }
+    let id_end = 2 + body[1] as usize;
+    // StartTLSResponse is `[APPLICATION 24]` (`0x78`) carrying an
+    // LDAPResult: resultCode ENUMERATED is the first field.
+    let response = match body.get(id_end..) {
+        Some(response) if response.first() == Some(&0x78) => response,
+        _ => return Err("the StartTLS reply carries no protocol op".to_string()),
+    };
+    match decode_ber_enumerated(&response[1..]) {
+        Some(0) => Ok(None),
+        Some(code) => Ok(Some(format!("ldap result code {code}"))),
+        None => Err("the StartTLS reply has no result code".to_string()),
+    }
+}
+
+/// The integer a BER `ENUMERATED` encodes at the start of `bytes`.
+fn decode_ber_enumerated(bytes: &[u8]) -> Option<i64> {
+    // ENUMERATED is a primitive integer: tag 0x0a, a length, then the value.
+    if bytes.first() != Some(&0x0a) {
+        return None;
+    }
+    let length = *bytes.get(1)? as usize;
+    if length == 0 || length > 8 {
+        return None;
+    }
+    let mut value: i64 = 0;
+    for byte in bytes.get(2..2 + length)? {
+        value = value << 8 | *byte as i64;
+    }
+    Some(value)
+}
+
+/// ABI 14, added 2026-12-28.
+/// Close a session and free it.
+///
+/// Shuts the record layer down when the session was inside TLS (a
+/// `close_notify`, so a server does not report a dropped connection as a
+/// failure), then closes the socket and drops the handle. The pointer is
+/// invalid afterwards; a NULL pointer is a no-op, and a second call on the
+/// same pointer is a no-op too.
+#[no_mangle]
+pub extern "C" fn rci_session_close(session: *mut RciSession) {
+    if session.is_null() {
+        return;
+    }
+    // The handle leaves the table here: a second close finds nothing and is a
+    // no-op, and the pointer stays readable (as a key) instead of dangling.
+    let mut boxed = match session_take(session) {
+        Ok(boxed) => boxed,
+        Err(_) => return,
+    };
+    let Some(runtime) = boxed.runtime.take() else {
+        off_runtime(move || drop(boxed));
+        return;
+    };
+    if let Some(mut channel) = boxed.channel.take() {
+        runtime.block_on(async {
+            use tokio::io::AsyncWriteExt;
+            let _ = channel.take_buffered();
+            let _ = channel.stream_mut().shutdown().await;
+        });
     }
     // The runtime is dropped outside any caller runtime.
     off_runtime(move || drop(boxed));

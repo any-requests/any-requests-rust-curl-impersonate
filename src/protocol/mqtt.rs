@@ -177,6 +177,7 @@ async fn write(stream: &mut Stream, bytes: &[u8]) -> crate::Result<()> {
     let result = match stream {
         Stream::Plain(tcp) => tcp.write_all(bytes).await,
         Stream::Tls(stream) => stream.write_all(bytes).await,
+        Stream::Closed => Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "the connection is closed")),
     };
     result.map_err(|error| wreq::Error::builder(format!("MQTT write: {error}")))
 }
@@ -186,6 +187,7 @@ async fn read_packet(stream: &mut Stream) -> crate::Result<Vec<u8>> {
     match stream {
         Stream::Plain(tcp) => tcp.read_exact(&mut fixed).await,
         Stream::Tls(stream) => stream.read_exact(&mut fixed).await,
+        Stream::Closed => Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "the connection is closed")),
     }
     .map_err(|error| wreq::Error::builder(format!("MQTT read: {error}")))?;
     let mut remaining = fixed[1] as usize;
@@ -196,6 +198,7 @@ async fn read_packet(stream: &mut Stream) -> crate::Result<Vec<u8>> {
         let read = match stream {
             Stream::Plain(tcp) => tcp.read_exact(&mut extra).await,
             Stream::Tls(stream) => stream.read_exact(&mut extra).await,
+            Stream::Closed => Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "the connection is closed")),
         }
         .map_err(|error| wreq::Error::builder(format!("MQTT length: {error}")))?;
         let _ = read;
@@ -205,6 +208,7 @@ async fn read_packet(stream: &mut Stream) -> crate::Result<Vec<u8>> {
     match stream {
         Stream::Plain(tcp) => tcp.read_exact(&mut body).await,
         Stream::Tls(stream) => stream.read_exact(&mut body).await,
+        Stream::Closed => Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "the connection is closed")),
     }
     .map_err(|error| wreq::Error::builder(format!("MQTT body: {error}")))?;
     let mut out = vec![fixed[0]];

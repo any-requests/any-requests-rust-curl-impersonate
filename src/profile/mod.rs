@@ -203,6 +203,17 @@ impl Profile {
         }
     }
 
+    /// Whether this profile carries an HTTP/3 record.
+    ///
+    /// A record installed with a `ProfileSpec` reports the HTTP/3 fields it
+    /// was given; a preset or fingerprint record reports what it captured.
+    pub fn has_http3(self) -> bool {
+        if let Some((_, http3, _)) = stored(self.name).or_else(|| stored(self.wire)) {
+            return http3.is_some();
+        }
+        self.fingerprint().is_some_and(|record| record.http3.is_some()) || generated::http3(self.wire).is_some()
+    }
+
     /// How closely the transport reproduces the capture, for embedded
     /// fingerprints. Built-in browser targets have no such note.
     pub fn fidelity(self) -> Option<Fidelity> {

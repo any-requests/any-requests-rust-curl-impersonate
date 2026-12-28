@@ -263,6 +263,51 @@
     },
     "rci_client_direct_queries": {
       "names": "array"
+    },
+    "rci_profile_install": {
+      "name": "string",
+      "wire": "string",
+      "family": "string",
+      "platform": "string",
+      "fidelity": "string|null",
+      "has_http3": "boolean"
+    },
+    "rci_profile_register": {
+      "name": "string",
+      "wire": "string"
+    },
+    "rci_session_send": {
+      "line": "string",
+      "length": "number"
+    },
+    "rci_session_send_nl": {
+      "sent": "string",
+      "length": "number"
+    },
+    "rci_session_recv": {
+      "bytes": "string",
+      "length": "number",
+      "hex": "string",
+      "text": "string",
+      "is_text": "boolean"
+    },
+    "rci_session_take": {
+      "bytes": "string",
+      "length": "number",
+      "hex": "string",
+      "text": "string",
+      "is_text": "boolean"
+    },
+    "rci_session_take_line": {
+      "bytes": "string",
+      "length": "number",
+      "hex": "string",
+      "text": "string",
+      "is_text": "boolean"
+    },
+    "rci_session_starttls": {
+      "tls": "boolean",
+      "sni": "string"
     }
   },
   "error": {

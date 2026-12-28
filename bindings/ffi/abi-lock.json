@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "abi": 13,
+  "abi": 14,
   "functions": {
     "rci_client_activity": {
       "returns": "char *",
@@ -239,6 +239,23 @@
       "since": 2,
       "added": "2026-11-25"
     },
+    "rci_profile_install": {
+      "returns": "char *",
+      "params": [
+        "const char *"
+      ],
+      "since": 14,
+      "added": "2026-12-28"
+    },
+    "rci_profile_register": {
+      "returns": "char *",
+      "params": [
+        "const char *",
+        "const char *"
+      ],
+      "since": 14,
+      "added": "2026-12-28"
+    },
     "rci_profiles": {
       "returns": "char *",
       "params": [],
@@ -396,6 +413,78 @@
       ],
       "since": 4,
       "added": "2026-12-03"
+    },
+    "rci_session_close": {
+      "returns": "void",
+      "params": [
+        "RciSession *"
+      ],
+      "since": 14,
+      "added": "2026-12-28"
+    },
+    "rci_session_open": {
+      "returns": "RciSession *",
+      "params": [
+        "const char *",
+        "const char *",
+        "const char *",
+        "const char *"
+      ],
+      "since": 14,
+      "added": "2026-12-28"
+    },
+    "rci_session_recv": {
+      "returns": "char *",
+      "params": [
+        "RciSession *",
+        "int64_t"
+      ],
+      "since": 14,
+      "added": "2026-12-28"
+    },
+    "rci_session_send": {
+      "returns": "char *",
+      "params": [
+        "RciSession *",
+        "const char *"
+      ],
+      "since": 14,
+      "added": "2026-12-28"
+    },
+    "rci_session_send_nl": {
+      "returns": "char *",
+      "params": [
+        "RciSession *",
+        "const char *"
+      ],
+      "since": 14,
+      "added": "2026-12-28"
+    },
+    "rci_session_starttls": {
+      "returns": "char *",
+      "params": [
+        "RciSession *",
+        "const char *"
+      ],
+      "since": 14,
+      "added": "2026-12-28"
+    },
+    "rci_session_take": {
+      "returns": "char *",
+      "params": [
+        "RciSession *",
+        "uint32_t"
+      ],
+      "since": 14,
+      "added": "2026-12-28"
+    },
+    "rci_session_take_line": {
+      "returns": "char *",
+      "params": [
+        "RciSession *"
+      ],
+      "since": 14,
+      "added": "2026-12-28"
     },
     "rci_string_free": {
       "returns": "void",

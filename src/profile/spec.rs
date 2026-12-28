@@ -369,6 +369,14 @@ impl ProfileSpec {
         super::insert_spec(&self.name, emulation, http3, http3_status_request, meta)
     }
 
+    /// Whether this record carries an HTTP/3 profile.
+    ///
+    /// The same rule [`Self::install`] applies, so the reply a caller gets
+    /// before installing and the record it gets after agree.
+    pub fn has_http3(&self) -> bool {
+        self.wants_http3()
+    }
+
     fn emulation(&self) -> Result<Emulation, String> {
         let tls = self.tls_options()?;
         let http2 = self.http2_options()?;
@@ -590,6 +598,249 @@ fn leak(text: &str) -> &'static str {
     Box::leak(text.to_string().into_boxed_str())
 }
 
+/// Every key [`ProfileSpec::from_json`] reads, in builder order.
+///
+/// The list is the same one [`ProfileSpec::from_json`]'s unknown-key error
+/// prints and the one `rci.h` repeats above `rci_profile_install`, so a
+/// binding's document validator and this reader agree on what a field is.
+/// The test `every_declared_key_is_a_key_the_reader_reads` holds that: a key
+/// added here but never consumed fails before it can reach a header.
+pub const SPEC_FIELDS: &[&str] = &[
+    "name",
+    "cipher_list",
+    "curves",
+    "sigalgs",
+    "grease",
+    "permute_extensions",
+    "session_ticket",
+    "ech_grease",
+    "alps",
+    "new_alps_codepoint",
+    "cert_compression",
+    "extension_order",
+    "record_size_limit",
+    "signed_cert_timestamps",
+    "ocsp_stapling",
+    "delegated_credentials",
+    "preserve_tls13_cipher_list",
+    "http2_settings",
+    "http2_pseudo_order",
+    "http2_window_update",
+    "http2_initial_window_size",
+    "http2_streams",
+    "http2_no_priority",
+    "headers",
+    "header_order",
+    "http3_curves",
+    "http3_settings",
+    "initial_packet_number",
+    "http3_sigalgs",
+    "http3_ciphers",
+    "http3_transport_parameters",
+    "http3_pseudo_order",
+    "http3_extension_order",
+    "http3_grease",
+    "http3_session_ticket",
+    "http3_permute_extensions",
+    "http3_ech_grease",
+    "http3_signed_cert_timestamps",
+    "http3_new_alps",
+    "http3_delegated_credentials",
+    "http3_record_size_limit",
+    "http3_cert_compression",
+];
+
+impl ProfileSpec {
+    /// The record a JSON document describes.
+    ///
+    /// This is the one mapping a non-Rust caller needs: every builder field is
+    /// a key of the same name, so a Chrome version this tree never captured
+    /// can be installed from Python, Java or Node without a Rust call site.
+    /// An unknown key is an error rather than ignored, because a typo would
+    /// otherwise install a record quieter than the caller wrote.
+    ///
+    /// ```text
+    /// {"name":"chrome153","cipher_list":"...","curves":"X25519:P-256",
+    ///  "grease":true,"headers":[{"name":"user-agent","value":"..."}]}
+    /// ```
+    pub fn from_json(document: &str) -> Result<Self, String> {
+        let value: serde_json::Value = serde_json::from_str(document).map_err(|error| format!("profile document is not JSON: {error}"))?;
+        let object = value.as_object().ok_or_else(|| "a profile document must be a JSON object".to_string())?;
+        for key in object.keys() {
+            if !SPEC_FIELDS.contains(&key.as_str()) {
+                return Err(format!("unknown profile field {key}; the ones this ABI reads are {SPEC_FIELDS:?}"));
+            }
+        }
+        let name =
+            object.get("name").and_then(|value| value.as_str()).ok_or_else(|| "a profile document needs a string `name`".to_string())?;
+        let mut spec = ProfileSpec::new(name);
+        // One line per builder field: the key, the reader for its JSON type,
+        // and the builder method it lands on. The reader is where a wrong type
+        // becomes the error that names the key.
+        spec = apply(object, "cipher_list", spec, string_of, |spec, value| spec.cipher_list(value))?;
+        spec = apply(object, "curves", spec, string_of, |spec, value| spec.curves(value))?;
+        spec = apply(object, "sigalgs", spec, string_of, |spec, value| spec.sigalgs(value))?;
+        spec = apply(object, "grease", spec, bool_of, |spec, value| spec.grease(value))?;
+        spec = apply(object, "permute_extensions", spec, bool_of, |spec, value| {
+            spec.permute_extensions(value)
+        })?;
+        spec = apply(object, "session_ticket", spec, bool_of, |spec, value| spec.session_ticket(value))?;
+        spec = apply(object, "ech_grease", spec, bool_of, |spec, value| spec.ech_grease(value))?;
+        spec = apply(object, "alps", spec, bool_of, |spec, value| spec.alps(value))?;
+        spec = apply(object, "new_alps_codepoint", spec, bool_of, |spec, value| {
+            spec.new_alps_codepoint(value)
+        })?;
+        spec = apply(object, "cert_compression", spec, string_of, |spec, value| {
+            spec.cert_compression(value)
+        })?;
+        spec = apply(object, "extension_order", spec, string_of, |spec, value| {
+            spec.extension_order(value)
+        })?;
+        spec = apply(object, "record_size_limit", spec, u16_of, |spec, value| {
+            spec.record_size_limit(value)
+        })?;
+        spec = apply(object, "signed_cert_timestamps", spec, bool_of, |spec, value| {
+            spec.signed_cert_timestamps(value)
+        })?;
+        spec = apply(object, "ocsp_stapling", spec, bool_of, |spec, value| spec.ocsp_stapling(value))?;
+        spec = apply(object, "delegated_credentials", spec, string_of, |spec, value| {
+            spec.delegated_credentials(value)
+        })?;
+        spec = apply(object, "preserve_tls13_cipher_list", spec, bool_of, |spec, value| {
+            spec.preserve_tls13_cipher_list(value)
+        })?;
+        spec = apply(object, "http2_settings", spec, string_of, |spec, value| spec.http2_settings(value))?;
+        spec = apply(object, "http2_pseudo_order", spec, string_of, |spec, value| {
+            spec.http2_pseudo_order(value)
+        })?;
+        spec = apply(object, "http2_window_update", spec, u32_of, |spec, value| {
+            spec.http2_window_update(value)
+        })?;
+        spec = apply(object, "http2_initial_window_size", spec, u32_of, |spec, value| {
+            spec.http2_initial_window_size(value)
+        })?;
+        spec = apply(object, "http2_streams", spec, u32_of, |spec, value| spec.http2_streams(value))?;
+        spec = apply(object, "http2_no_priority", spec, bool_of, |spec, value| {
+            spec.http2_no_priority(value)
+        })?;
+        for (name, value) in header_fields(object)? {
+            spec = spec.header(name, value);
+        }
+        spec = apply(object, "header_order", spec, string_of, |spec, value| spec.header_order(value))?;
+        spec = apply(object, "http3_curves", spec, string_of, |spec, value| spec.http3_curves(value))?;
+        spec = apply(object, "http3_settings", spec, string_of, |spec, value| spec.http3_settings(value))?;
+        spec = apply(object, "initial_packet_number", spec, i64_of, |spec, value| {
+            spec.initial_packet_number(value)
+        })?;
+        spec = apply(object, "http3_sigalgs", spec, string_of, |spec, value| spec.http3_sigalgs(value))?;
+        spec = apply(object, "http3_ciphers", spec, string_of, |spec, value| spec.http3_ciphers(value))?;
+        spec = apply(object, "http3_transport_parameters", spec, string_of, |spec, value| {
+            spec.http3_transport_parameters(value)
+        })?;
+        spec = apply(object, "http3_pseudo_order", spec, string_of, |spec, value| {
+            spec.http3_pseudo_order(value)
+        })?;
+        spec = apply(object, "http3_extension_order", spec, string_of, |spec, value| {
+            spec.http3_extension_order(value)
+        })?;
+        spec = apply(object, "http3_grease", spec, bool_of, |spec, value| spec.http3_grease(value))?;
+        spec = apply(object, "http3_session_ticket", spec, bool_of, |spec, value| {
+            spec.http3_session_ticket(value)
+        })?;
+        spec = apply(object, "http3_permute_extensions", spec, bool_of, |spec, value| {
+            spec.http3_permute_extensions(value)
+        })?;
+        spec = apply(object, "http3_ech_grease", spec, bool_of, |spec, value| {
+            spec.http3_ech_grease(value)
+        })?;
+        spec = apply(object, "http3_signed_cert_timestamps", spec, bool_of, |spec, value| {
+            spec.http3_signed_cert_timestamps(value)
+        })?;
+        spec = apply(object, "http3_new_alps", spec, bool_of, |spec, value| spec.http3_new_alps(value))?;
+        spec = apply(object, "http3_delegated_credentials", spec, string_of, |spec, value| {
+            spec.http3_delegated_credentials(value)
+        })?;
+        spec = apply(object, "http3_record_size_limit", spec, u16_of, |spec, value| {
+            spec.http3_record_size_limit(value)
+        })?;
+        spec = apply(object, "http3_cert_compression", spec, string_of, |spec, value| {
+            spec.http3_cert_compression(value)
+        })?;
+        Ok(spec)
+    }
+}
+
+/// One key of a profile document, applied through its builder method.
+///
+/// A key that is absent or `null` leaves the field unset; a key of the wrong
+/// JSON type is an error naming the key, which is what keeps the reply honest
+/// about a document the caller typo'd.
+fn apply<T>(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    spec: ProfileSpec,
+    read: fn(&str, &serde_json::Value) -> Result<T, String>,
+    build: impl Fn(ProfileSpec, T) -> ProfileSpec,
+) -> Result<ProfileSpec, String> {
+    let Some(value) = object.get(key).filter(|value| !value.is_null()) else {
+        return Ok(spec);
+    };
+    Ok(build(spec, read(key, value)?))
+}
+
+fn string_of(key: &str, value: &serde_json::Value) -> Result<String, String> {
+    value.as_str().map(str::to_string).ok_or_else(|| format!("`{key}` must be a string"))
+}
+
+fn bool_of(key: &str, value: &serde_json::Value) -> Result<bool, String> {
+    value.as_bool().ok_or_else(|| format!("`{key}` must be a boolean"))
+}
+
+fn u16_of(key: &str, value: &serde_json::Value) -> Result<u16, String> {
+    let number = value.as_u64().ok_or_else(|| format!("`{key}` must be an unsigned integer"))?;
+    u16::try_from(number).map_err(|_| format!("`{key}` must fit in 16 bits"))
+}
+
+fn u32_of(key: &str, value: &serde_json::Value) -> Result<u32, String> {
+    let number = value.as_u64().ok_or_else(|| format!("`{key}` must be an unsigned integer"))?;
+    u32::try_from(number).map_err(|_| format!("`{key}` must fit in 32 bits"))
+}
+
+fn i64_of(key: &str, value: &serde_json::Value) -> Result<i64, String> {
+    value.as_i64().ok_or_else(|| format!("`{key}` must be an integer"))
+}
+
+/// Default headers, as `[{"name":"...","value":"..."}, ...]` or the shorter
+/// `{"name":"value", ...}` object. An absent key is no headers; an empty
+/// array is an empty header list, which is what a caller wrote.
+fn header_fields(object: &serde_json::Map<String, serde_json::Value>) -> Result<Vec<(String, String)>, String> {
+    let Some(value) = object.get("headers").filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let mut headers = Vec::new();
+    if let Some(entries) = value.as_array() {
+        for entry in entries {
+            let pair = entry.as_object().ok_or_else(|| "each `headers` entry must be an object".to_string())?;
+            let name = pair
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "each `headers` entry needs a string `name`".to_string())?;
+            let value = pair
+                .get("value")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "each `headers` entry needs a string `value`".to_string())?;
+            headers.push((name.to_string(), value.to_string()));
+        }
+        return Ok(headers);
+    }
+    let pairs = value.as_object().ok_or_else(|| "`headers` must be an array or an object".to_string())?;
+    for (name, value) in pairs {
+        let text = value.as_str().ok_or_else(|| format!("header `{name}` must be a string"))?;
+        headers.push((name.clone(), text.to_string()));
+    }
+    Ok(headers)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -798,5 +1049,138 @@ mod error_tests {
         // `http2_settings` with a token that has no value fails inside
         // `apply_http2_settings`, which is reached through `http2_options`.
         assert!(ProfileSpec::new("lab-spec-empty-http2-settings").cipher_list(CIPHERS).http2_settings("").install().is_err());
+    }
+}
+
+#[cfg(test)]
+mod json_tests {
+    use super::*;
+
+    const CIPHERS: &str = "TLS_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256";
+
+    fn every_field_document(name: &str) -> String {
+        format!(
+            r#"{{"name":"{name}",
+            "cipher_list":"{CIPHERS}",
+            "curves":"X25519:P-256",
+            "sigalgs":"ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256",
+            "grease":true,"permute_extensions":true,"session_ticket":true,"ech_grease":true,
+            "alps":true,"new_alps_codepoint":true,
+            "cert_compression":"zlib,zstd","extension_order":"0-5-10",
+            "record_size_limit":16385,"signed_cert_timestamps":true,"ocsp_stapling":true,
+            "delegated_credentials":"ecdsa_secp256r1_sha256","preserve_tls13_cipher_list":true,
+            "http2_settings":"1:8192;2:0;3:7;4:8;5:9;6:10;8:1;9:1",
+            "http2_pseudo_order":"mpas","http2_window_update":1000000,
+            "http2_initial_window_size":999,"http2_streams":11,"http2_no_priority":true,
+            "headers":[{{"name":"x-lab","value":"1"}}],"header_order":"x-lab",
+            "http3_curves":"X25519","http3_settings":"1:9;6:3;GREASE",
+            "initial_packet_number":17,"http3_sigalgs":"mldsa44:rsa_pss_rsae_sha256",
+            "http3_ciphers":"{CIPHERS}","http3_transport_parameters":"1:30000",
+            "http3_pseudo_order":"m,a,s,p","http3_extension_order":"0-5-10",
+            "http3_grease":true,"http3_session_ticket":true,"http3_permute_extensions":true,
+            "http3_ech_grease":true,"http3_signed_cert_timestamps":true,"http3_new_alps":true,
+            "http3_delegated_credentials":"ecdsa_secp256r1_sha256",
+            "http3_record_size_limit":16385,"http3_cert_compression":"zlib"}}"#
+        )
+    }
+
+    #[test]
+    fn a_json_document_reaches_every_builder_field() {
+        let spec = ProfileSpec::from_json(&every_field_document("lab-json-every-field")).expect("the document parses");
+        // The same spec the builder chain in `tests` makes, so every field is
+        // compared against a record this crate already proves lands on the wire.
+        let profile = spec.install().expect("a full document installs");
+        assert_eq!(profile.target(), "lab-json-every-field");
+        assert_eq!(profile.family(), "browser");
+        let client = crate::Client::new(profile).expect("the record builds a client");
+        let tls = client.prepared().emulation().tls_options.as_ref().unwrap();
+        assert_eq!(tls.curves_list.as_deref(), Some("X25519:P-256"));
+        assert_eq!(tls.grease_enabled, Some(true));
+        assert!(tls.session_ticket);
+        assert!(tls.enable_ech_grease);
+        // HTTP/3: the document set HTTP/3 fields, so an endpoint exists.
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let endpoint = runtime.block_on(async { client.http3_endpoint().expect("an HTTP/3 record has an endpoint") });
+        assert_eq!(endpoint.quic_tls().ciphers, CIPHERS);
+        assert!(client.prepared().headers_for(true).iter().any(|(name, value)| name == "x-lab" && value == "1"));
+    }
+
+    /// `SPEC_FIELDS` is what `rci.h` lists and what the unknown-key error
+    /// prints, so it cannot drift from what the reader consumes: every key in
+    /// it must be read (`[]` is the wrong JSON type for all but `headers`,
+    /// so each read key answers with an error naming it), and the list holds
+    /// no duplicate.
+    #[test]
+    fn every_declared_key_is_a_key_the_reader_reads() {
+        let mut declared: Vec<&str> = SPEC_FIELDS.to_vec();
+        declared.sort_unstable();
+        declared.dedup();
+        assert_eq!(declared.len(), SPEC_FIELDS.len(), "SPEC_FIELDS holds a duplicate: {SPEC_FIELDS:?}");
+        for key in SPEC_FIELDS.iter().copied().filter(|key| *key != "name") {
+            let document = if key == "headers" {
+                r#"{"name":"lab-json-declared","headers":[{"name":"x-a"}]}"#.to_string()
+            } else {
+                format!(r#"{{"name":"lab-json-declared","{key}":[]}}"#)
+            };
+            let error = ProfileSpec::from_json(&document).expect_err("a wrongly typed field is an error");
+            assert!(error.contains(key), "`{key}` is declared but not read: {error}");
+        }
+    }
+
+    #[test]
+    fn an_object_headers_form_is_the_same_as_the_array() {
+        let array = ProfileSpec::from_json(
+            r#"{"name":"lab-json-headers-array","headers":[{"name":"x-a","value":"1"},{"name":"x-b","value":"2"}]}"#,
+        )
+        .expect("the array form parses");
+        let object = ProfileSpec::from_json(r#"{"name":"lab-json-headers-object","headers":{"x-a":"1","x-b":"2"}}"#)
+            .expect("the object form parses");
+        // Both reach the same header list; install them under their own names
+        // so the order is what each document wrote.
+        let a = array.install().expect("the array record installs");
+        let b = object.install().expect("the object record installs");
+        let headers_a = crate::Client::new(a).unwrap().prepared().headers_for(false);
+        let headers_b = crate::Client::new(b).unwrap().prepared().headers_for(false);
+        for (name, value) in [("x-a", "1"), ("x-b", "2")] {
+            assert!(headers_a.iter().any(|(n, v)| n == name && v == value), "{name}: {headers_a:?}");
+            assert!(headers_b.iter().any(|(n, v)| n == name && v == value), "{name}: {headers_b:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_key_is_an_error_rather_than_ignored() {
+        let error = ProfileSpec::from_json(r#"{"name":"lab-json-typo","cipher_lsit":"x"}"#).unwrap_err();
+        assert!(error.contains("unknown profile field cipher_lsit"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_name_or_a_wrong_type_is_an_error() {
+        assert!(ProfileSpec::from_json("{}").unwrap_err().contains("string `name`"));
+        assert!(ProfileSpec::from_json("[]").unwrap_err().contains("JSON object"));
+        assert!(ProfileSpec::from_json("not json").unwrap_err().contains("not JSON"));
+        let error = ProfileSpec::from_json(r#"{"name":"lab-json-type","cipher_list":7}"#).unwrap_err();
+        assert!(error.contains("`cipher_list` must be a string"), "{error}");
+        let error = ProfileSpec::from_json(r#"{"name":"lab-json-type","grease":"yes"}"#).unwrap_err();
+        assert!(error.contains("`grease` must be a boolean"), "{error}");
+        let error = ProfileSpec::from_json(r#"{"name":"lab-json-type","record_size_limit":70000}"#).unwrap_err();
+        assert!(error.contains("`record_size_limit` must fit in 16 bits"), "{error}");
+        let error = ProfileSpec::from_json(r#"{"name":"lab-json-type","headers":[{"name":"x"}]}"#).unwrap_err();
+        assert!(error.contains("`value`"), "{error}");
+    }
+
+    #[test]
+    fn a_null_field_is_unset_not_an_error() {
+        let spec =
+            ProfileSpec::from_json(r#"{"name":"lab-json-null","grease":null,"cipher_list":null}"#).expect("a null field reads as unset");
+        spec.install().expect("a record with no cipher list installs");
+    }
+
+    #[test]
+    fn a_built_in_name_is_refused_at_install() {
+        let error = ProfileSpec::from_json(r#"{"name":"chrome150","cipher_list":"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"}"#)
+            .expect("the document parses")
+            .install()
+            .unwrap_err();
+        assert!(error.contains("already a built-in target"), "{error}");
     }
 }

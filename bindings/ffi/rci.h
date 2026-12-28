@@ -5,9 +5,23 @@
  * response arrives. Strings returned by this library are owned by it and must
  * be released with rci_string_free.
  *
- * ABI version 13. `rci_version()` returns it. Every function present in
- * versions 1 to 12 keeps its signature and its JSON shape, so an older
- * caller keeps working. ABI 13 adds no function and changes no prototype;
+ * ABI version 14. `rci_version()` returns it. Every function present in
+ * versions 1 to 13 keeps its signature and its JSON shape, so an older
+ * caller keeps working.
+ *
+ * ABI 14 details:
+ *   - `rci_profile_install` takes a profile record as a JSON document and
+ *     `rci_profile_register` names an alias of one, so a Chrome release this
+ *     tree never captured is installed from Python, Java or Node without a
+ *     Rust call site. A built-in name is refused either way.
+ *   - `rci_session_*` keeps a protocol conversation open across calls: SMTP,
+ *     IMAP, POP3, LDAP and the request/response formats (MQTT, RTSP), with a
+ *     STARTTLS upgrade in the middle instead of a fresh connection.
+ *   - `rci_tls_info` and `rci_profile_headers_after_negotiation` report what
+ *     the handshake actually negotiated, so a binding can check the
+ *     fingerprint it claims rather than trust it.
+ *
+ * ABI 13 adds no function and changes no prototype;
  * it makes the response shape one shape:
  *   - `rci_request` and `rci_request_with` report the same eleven statistics
  *     `rci_request_with_options` does — `elapsed_ms`, `download_size`,
@@ -1035,6 +1049,7 @@ char *rci_form_boundary(const char *profile, const char *style);
  * "[]" for none, or a JSON array of names such as ["smtp"] or ["ftp"].
  * Returns an opaque stream, or NULL with the reason in rci_last_error(). */
 typedef struct RciTlsStream RciTlsStream;
+typedef struct RciSession RciSession;
 
 /* @since ABI 6 (2026-12-04) */
 RciTlsStream *rci_tls_connect(const char *profile, const char *host,
@@ -1174,6 +1189,132 @@ char *rci_provider_of(const char *name);
 /* Release a string returned by this library; NULL is a no-op. */
 /* @since ABI 1 (2026-11-12) */
 void rci_string_free(char *text);
+
+/* Install a caller-written profile record from a JSON document.
+ *
+ * The document names the fields a browser capture would. Every key is a
+ * ProfileSpec builder field:
+ *
+ *   name, cipher_list, curves, sigalgs, grease, permute_extensions,
+ *   session_ticket, ech_grease, alps, new_alps_codepoint, cert_compression,
+ *   extension_order, record_size_limit, signed_cert_timestamps,
+ *   ocsp_stapling, delegated_credentials, preserve_tls13_cipher_list,
+ *   http2_settings, http2_pseudo_order, http2_window_update,
+ *   http2_initial_window_size, http2_streams, http2_no_priority, headers,
+ *   header_order, http3_curves, http3_settings, initial_packet_number,
+ *   http3_sigalgs, http3_ciphers, http3_transport_parameters,
+ *   http3_pseudo_order, http3_extension_order, http3_grease,
+ *   http3_session_ticket, http3_permute_extensions, http3_ech_grease,
+ *   http3_signed_cert_timestamps, http3_new_alps,
+ *   http3_delegated_credentials, http3_record_size_limit, http3_cert_compression
+ *
+ * `headers` is [{"name":"...","value":"..."}, ...] or {"name":"value", ...}.
+ * A field left out or null stays unset instead of being copied from a preset.
+ * An unknown key is an error, so a typo cannot install a quieter record than
+ * the caller wrote. A built-in target name is refused. The record is
+ * selectable with rci_client_new immediately:
+ *
+ *   {"name":"chrome153","wire":"chrome153","family":"chrome","platform":"",
+ *    "fidelity":null,"has_http3":false}
+ *
+ * `fidelity` is null: the record was written by the caller, not captured. */
+/* @since ABI 14 (2026-12-28) */
+char *rci_profile_install(const char *document);
+
+/* Register `name` as another way to select `base`.
+ *
+ * The wire settings stay `base`'s, so a caller can give a version number the
+ * name its own code uses without copying the capture. `base` resolves the way
+ * rci_client_new resolves a profile, so a record installed by
+ * rci_profile_install works as a base too. A built-in target name, a built-in
+ * fingerprint name and a name already registered are refused:
+ *
+ *   {"name":"chrome-153-anchor","wire":"chrome152"} */
+/* @since ABI 14 (2026-12-28) */
+char *rci_profile_register(const char *name, const char *base);
+
+/* ===================== an open protocol session ===================== */
+/*
+ * rci_protocol_run runs one action per connection. A crawler that needs the
+ * second command on the same connection — a second SMTP message, a paged
+ * IMAP search, an MQTT subscribe — speaks the protocol through a session:
+ * it opens the socket once, writes lines, reads lines or arbitrary bytes,
+ * and upgrades a plain conversation with STARTTLS midway.
+ *
+ * Every function returning `char *` returns a JSON object the caller frees
+ * with rci_string_free. Errors are `{"error":"...","kind":"..."}`.
+ */
+
+/* Open an SMTP/IMAP/POP3/LDAP/MQTT/RTSP session and keep it open.
+ *
+ * `kind` is "smtp", "imap", "pop3", "ldap", "mqtt" or "rtsp"; the URL's
+ * scheme names the same protocol and its TLS form: smtp://host:port is plain
+ * text a later rci_session_starttls upgrades, smtps:// is TLS from the first
+ * byte (imaps, pop3s, ldaps, mqtts, rtsps likewise). mqtt and rtsp have no
+ * plain form, so their URL must be mqtts:// / rtsps://. The URL may carry
+ * user info; the port defaults to the protocol's registered one.
+ *
+ * `options_json` is {"sni":"...","ca_pem":"..."} or NULL: `sni` is the name
+ * the certificate is checked against (the URL's host otherwise) and `ca_pem`
+ * is PEM text of extra trust roots, not a path. Nothing is read at open —
+ * the greeting is the first thing rci_session_recv returns.
+ *
+ * Returns an RciSession *, or NULL with the reason in rci_last_error(). */
+/* @since ABI 14 (2026-12-28) */
+RciSession *rci_session_open(const char *profile, const char *kind, const char *url, const char *options_json);
+
+/* Write one line and read the next line the server sends.
+ *
+ * A NULL `line` reads without writing: the reply to an earlier
+ * rci_session_send_nl. Returns {"line":"...","length":N}, N being the bytes
+ * written. A multi-line reply (250-... / 250 ...) needs one call per line. */
+/* @since ABI 14 (2026-12-28) */
+char *rci_session_send(RciSession *session, const char *line);
+
+/* Write one line without reading the reply, for a command whose answer comes
+ * later. Returns {"sent":"...","length":N}. */
+/* @since ABI 14 (2026-12-28) */
+char *rci_session_send_nl(RciSession *session, const char *line);
+
+/* Read the next bytes the server sends, whatever they are.
+ *
+ * `timeout_ms` is -1 to wait indefinitely, 0 to return only what is already
+ * buffered, anything else to wait that long. Returns
+ * {"bytes":"<hex>","length":N,"hex":"<the same hex>","text":"..."} — `text`
+ * is the UTF-8 view and empty when the chunk is not text — or an error when
+ * the peer closed or the wait ran out. */
+/* @since ABI 14 (2026-12-28) */
+char *rci_session_recv(RciSession *session, int64_t timeout_ms);
+
+/* Read exactly `length` bytes, waiting for the rest of the frame. Returns the
+ * same chunk object rci_session_recv returns; a close mid-read is an error
+ * naming how many bytes did arrive. `length` 0 answers with what the channel
+ * holds right now. */
+/* @since ABI 14 (2026-12-28) */
+char *rci_session_take(RciSession *session, uint32_t length);
+
+/* Take what the server pushed past the last consumed byte, terminators
+ * intact (* 1 EXISTS\r\n before an IMAP tagged OK). Nothing is read from the
+ * socket: an empty chunk means nothing was pushed. */
+/* @since ABI 14 (2026-12-28) */
+char *rci_session_take_line(RciSession *session);
+
+/* Upgrade a plain session to TLS in place, speaking the protocol's own ask:
+ * SMTP STARTTLS/220, IMAP a000 STARTTLS/+OK, POP3 STLS/+OK, LDAP's BER
+ * ExtendedRequest with the StartTLS OID and a success LDAPResult.
+ *
+ * A refusal or a rejected certificate is an error, and the session stays as
+ * it was — still plain, still usable. `sni` is the name checked against the
+ * certificate; NULL keeps the one open used. Returns {"tls":true,"sni":...}. */
+/* @since ABI 14 (2026-12-28) */
+char *rci_session_starttls(RciSession *session, const char *sni);
+
+/* Close a session and free it: a close_notify when it was inside TLS, then
+ * the socket and the handle. NULL is a no-op and a second close of the same
+ * pointer is a no-op too. The pointer is invalid afterwards; every other
+ * rci_session_* call on it answers "null session". */
+/* @since ABI 14 (2026-12-28) */
+void rci_session_close(RciSession *session);
 
 #ifdef __cplusplus
 }

@@ -141,6 +141,7 @@ async fn write_ber(stream: &mut Stream, bytes: &[u8]) -> crate::Result<()> {
     let result = match stream {
         Stream::Plain(tcp) => tcp.write_all(bytes).await,
         Stream::Tls(stream) => stream.write_all(bytes).await,
+        Stream::Closed => Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "the connection is closed")),
     };
     result.map_err(|error| wreq::Error::builder(format!("LDAP write: {error}")))
 }
