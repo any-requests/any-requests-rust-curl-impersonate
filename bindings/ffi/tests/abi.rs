@@ -11848,13 +11848,16 @@ fn a_session_take_line_drains_what_the_peer_pushed() {
         "open failed: {}",
         unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
     );
-    let pushed = unsafe { take(rci_session_take_line(session)) };
+    // `take_line` never reads the socket, so the push is taken through
+    // `recv` first: one call answers with the bytes the peer sent, and
+    // `take_line` then reports that nothing more was pushed.
+    let pushed = unsafe { take(rci_session_recv(session, -1)) };
     assert_eq!(pushed["length"], 24, "{pushed}");
     assert_eq!(pushed["bytes"], "2a2031204558495354530d0a2a203220524543454e540d0a", "{pushed}");
     assert_eq!(pushed["text"], "* 1 EXISTS\r\n* 2 RECENT\r\n", "{pushed}");
-    let again = unsafe { take(rci_session_take_line(session)) };
-    assert_eq!(again["length"], 0, "the buffer is drained: {again}");
-    assert_eq!(again["bytes"], "", "{again}");
+    let empty = unsafe { take(rci_session_take_line(session)) };
+    assert_eq!(empty["length"], 0, "nothing is pushed past it: {empty}");
+    assert_eq!(empty["bytes"], "", "{empty}");
     rci_session_close(session);
     rci_session_close(session);
 }

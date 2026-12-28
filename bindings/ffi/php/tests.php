@@ -50,7 +50,9 @@ if (is_file($header)) {
     $inlineFunctions = array_values(array_unique($inline[1]));
     $missing = array_diff($headerFunctions, $inlineFunctions);
     check('rci.php declares every function rci.h declares', $missing === [], implode(', ', $missing));
-    check('rci.h exposes 51 functions', count($headerFunctions) === 51, (string) count($headerFunctions));
+    $extra = array_diff($inlineFunctions, $headerFunctions);
+    check('rci.php declares nothing rci.h does not', $extra === [], implode(', ', $extra));
+    check('rci.h exposes 73 functions', count($headerFunctions) === 73, (string) count($headerFunctions));
 } else {
     check('rci.h is available to compare against', false, $header);
 }
@@ -210,6 +212,119 @@ $rci->loadFingerprints('[{"name":"php_test_client","extends":"chrome150","family
 check('a registered record resolves', ($rci->profileInfo('php_test_client')['wire'] ?? '') === 'chrome150');
 expectException('an unbuildable record is rejected', '/NO_CIPHER_MATCH/', function () use ($rci) {
     $rci->loadFingerprints('[{"name":"php_bad","tls":{"ciphers":"NOT_A_CIPHER"}}]');
+});
+
+// -- 6b. the named keys survive the ABI (rci_option_keys) -------------------
+
+$keys = $rci->optionKeys();
+check('the handle option keys are readable', isset($keys['handle']) && is_array($keys['handle']), json_encode(array_keys($keys)));
+$known = array_flip($keys['handle'] ?? []);
+check('every named option key is one the library accepts', array_diff(RCI_NAMED_OPTION_KEYS, array_keys($known)) === [],
+    implode(', ', array_diff(RCI_NAMED_OPTION_KEYS, array_keys($known))));
+check('the handle table names over 90 keys', count($keys['handle'] ?? []) >= 90, (string) count($keys['handle'] ?? []));
+
+// -- 6c. ABI 12: the library catalogue and provider registry ---------------
+
+$libraries = $rci->libraries();
+check('libraries are enumerated', in_array('webkit', $libraries, true), implode(', ', $libraries));
+$records = $rci->libraryRecords('webkit');
+check('a library catalogues its versions', isset($records['versions']) && count($records['versions']) > 0, json_encode(array_keys($records)));
+$cover = $rci->libraryVersion('webkit', '26.0');
+check('a version resolves to its entry', ($cover['name'] ?? '') === 'ios_safari26', json_encode($cover));
+expectException('an unknown library is refused', '/unknown_library/', function () use ($rci) {
+    $rci->libraryRecords('no-such-library');
+});
+$pooled = $rci->clientFromPool('webkit', 'newest');
+check('a pooled client names the library', $pooled->wireProfile() !== '', $pooled->wireProfile());
+$pooled->close();
+$providers = $rci->providers();
+check('the embedded provider is first', ($providers[0]['id'] ?? '') === 'builtin', json_encode($providers));
+check('provider_of names the builtin library for a family', ($rci->providerOf('chrome')['id'] ?? '') === 'builtin',
+    json_encode($rci->providerOf('chrome')));
+$live = $rci->client('chrome150');
+$live->get("$base/index.html");
+check('a direct DNS lookup is reportable', is_array($live->directQueries()), json_encode($live->directQueries()));
+$live->close();
+$refreshed = $rci->refreshProviders();
+check('refresh reports a list', isset($refreshed['refreshed']) && is_array($refreshed['refreshed']), json_encode($refreshed));
+
+// -- 6d. ABI 14: custom targets, negotiation -------------------------------
+
+$installed = $rci->installProfile(json_encode(['name' => 'php_installed', 'cipher_list' => 'ECDHE-RSA-AES128-GCM-SHA256']));
+check('installProfile answers the record', ($installed['name'] ?? '') === 'php_installed', json_encode($installed));
+check('an installed record is selectable', $rci->profileInfo('php_installed')['wire'] === 'php_installed');
+expectException('a built-in name is refused', '/built-in/', function () use ($rci) {
+    $rci->installProfile('{"name":"chrome150"}');
+});
+$alias = $rci->registerProfile('php_alias', 'php_installed');
+check('registerProfile answers the alias', ($alias['name'] ?? '') === 'php_alias', json_encode($alias));
+$headers = $rci->profileHeadersAfterNegotiation('chrome150', true);
+check('the negotiated header set names http3', ($headers['http3'] ?? false) === true, json_encode(array_keys($headers)));
+check('the negotiated header set has headers', count($headers['headers'] ?? []) > 0);
+expectException('an unknown profile has no header set', '/unknown profile/', function () use ($rci) {
+    $rci->profileHeadersAfterNegotiation('no-such-profile', false);
+});
+
+// -- 6e. ABI 14: a protocol session ----------------------------------------
+
+// The fixture SMTP server runs in a child process: rci_session_open connects
+// synchronously, so this process's own accept cannot fire during the open.
+$port = 0;
+$fixture = __DIR__ . '/../tmp_smtp_fixture_' . getmypid() . '.php';
+file_put_contents($fixture, '<?php
+$server = stream_socket_server("tcp://127.0.0.1:0", $errno, $errstr);
+if (!$server) { fwrite(STDERR, "$errstr\n"); exit(1); }
+$name = stream_socket_get_name($server, false);
+$port = (int) substr($name, strrpos($name, ":") + 1);
+echo $port, "\n";
+flush();
+$conn = stream_socket_accept($server, 10);
+if (!$conn) exit(1);
+fwrite($conn, "220 lab ESMTP\r\n");
+while (!feof($conn)) {
+    $line = rtrim((string) fgets($conn), "\r\n");
+    if ($line === "") break;
+    if ($line === "EHLO localhost") fwrite($conn, "250-lab\r\n250 OK\r\n");
+    elseif ($line === "QUIT") { fwrite($conn, "221 bye\r\n"); break; }
+    else fwrite($conn, "250 ok\r\n");
+}
+fclose($conn);
+');
+$descriptors = [0 => ['pipe', 'w'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+$child = proc_open([PHP_BINARY, $fixture], $descriptors, $pipes);
+if (is_resource($child)) {
+    $port = (int) trim((string) fgets($pipes[1]));
+    $session = $rci->sessionOpen('chrome150', 'smtp', "smtp://127.0.0.1:$port", ['sni' => 'localhost']);
+    $greeting = $session->recv(-1);
+    check('the session greeting is the first recv', ($greeting['text'] ?? '') === "220 lab ESMTP\r\n", json_encode($greeting));
+    $echoed = $session->send('EHLO localhost');
+    check('send reads the first line of a multi-line reply', str_starts_with($echoed['line'] ?? '', '250-'), json_encode($echoed));
+    $pushed = $session->takeLine();
+    check('takeLine reports the pushed second line', ($pushed['text'] ?? '') === "250 OK\r\n", json_encode($pushed));
+    $noop = $session->send('NOOP');
+    check('send reads the single-line reply', ($noop['line'] ?? '') === '250 ok', json_encode($noop));
+    $empty = $session->recv(0);
+    check('recv(0) does not block on an idle peer', ($empty['length'] ?? -1) === 0, json_encode($empty));
+    check('take(0) answers what is buffered', ($session->take(0)['length'] ?? -1) === 0);
+    $session->send('QUIT');
+    $session->close();
+    $session->close();
+    expectException('a closed session refuses further reads', '/closed/', function () use ($session) {
+        $session->recv(-1);
+    });
+    proc_close($child);
+    @unlink($fixture);
+} else {
+    check('the SMTP fixture starts', false);
+}
+expectException('a kind the scheme does not speak is refused', '/does not speak/', function () use ($rci) {
+    $rci->sessionOpen('chrome150', 'imap', 'smtp://127.0.0.1:1');
+});
+expectException('an unknown session option is refused', '/unknown options key/', function () use ($rci) {
+    $rci->sessionOpen('chrome150', 'smtp', 'smtp://127.0.0.1:1', ['bogus' => 'x']);
+});
+expectException('an unknown session kind is refused', '/unknown session kind/', function () use ($rci) {
+    $rci->sessionOpen('chrome150', 'smtp2', 'smtp://127.0.0.1:1');
 });
 
 // -- 7. optional network check ---------------------------------------------

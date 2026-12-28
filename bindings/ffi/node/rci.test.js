@@ -321,6 +321,196 @@ test('wsConnect echoes and reports the close code', () => {
   }
 });
 
+test('the declared option keys are the ones the library accepts', () => {
+  const { NAMED_OPTION_KEYS } = require('./rci');
+  const known = new Set(rci.optionKeys().handle);
+  for (const key of NAMED_OPTION_KEYS) assert.ok(known.has(key), `${key} is stale`);
+  // The constructor already ran this check once; calling it again proves the
+  // gate is live rather than an unused helper.
+  assert.doesNotThrow(() => rci.checkOptionKeys());
+});
+
+test('the library catalogue resolves a version to its entry', () => {
+  const libraries = rci.libraries();
+  assert.ok(libraries.includes('webkit'), libraries.join(','));
+  const records = rci.libraryRecords('webkit');
+  assert.strictEqual(records.library, 'webkit');
+  assert.ok(records.versions.length > 1, 'a library with one version proves nothing');
+  const cover = rci.libraryVersion('webkit', records.versions[0]);
+  assert.ok(cover.name, `no entry covers ${records.versions[0]}`);
+  assert.ok(Array.isArray(cover.covering_versions));
+  // LibraryRecords closes the JSON before an error is raised, so the message
+  // carries the library and its kind, not just the bare string.
+  let refusal = null;
+  try { rci.libraryRecords('no-such-library'); } catch (error) { refusal = error.message; }
+  assert.match(String(refusal), /unknown library|no records/);
+});
+
+test('the provider registry names the embedded library and a run-time one', () => {
+  const providers = rci.providers();
+  assert.ok(providers.some((provider) => provider.id === 'builtin'), providers.map((p) => p.id).join(','));
+  // rci_provider_of takes a record *family* or a record a provider supplied
+  // itself; a preset name like chrome150 is not a record in any registry.
+  assert.strictEqual(rci.providerOf('chrome').id, 'builtin');
+  const before = new Set(rci.providers().map((provider) => provider.id));
+  rci.loadFingerprints('[{"name":"node_pool_record","extends":"chrome150","family":"chrome","platform":"linux"}]');
+  // The id is assigned in order, so it is the one the before-set did not hold.
+  const added = rci.providers().map((provider) => provider.id).filter((id) => !before.has(id));
+  assert.strictEqual(added.length, 1, added.join(','));
+  assert.strictEqual(rci.providerOf('node_pool_record').id, added[0]);
+  const refreshed = rci.refreshProviders();
+  assert.ok(refreshed.refreshed.includes(added[0]), JSON.stringify(refreshed));
+  // Removing the run-time provider undoes the registration: names it alone
+  // supplied stop resolving.
+  rci.removeProvider(added[0]);
+  assert.throws(() => rci.providerOf('node_pool_record'), /unknown/);
+  assert.ok(!rci.providers().some((provider) => provider.id === added[0]));
+});
+
+test('a client from a library pool is a full client', () => {
+  const client = rci.clientFromPool('webkit', 'newest');
+  try {
+    assert.strictEqual(client.profile, 'webkit');
+    const reply = client.get(`${BASE}/index.html`);
+    assert.strictEqual(reply.status, 200);
+    assert.throws(() => rci.clientFromPool('webkit', 'no-such-rule'), /rule|pool/);
+  } finally {
+    client.close();
+  }
+});
+
+test('installProfile and registerProfile add selectable records', () => {
+  const installed = rci.installProfile(JSON.stringify({
+    name: 'node_installed', cipher_list: 'ECDHE-RSA-AES128-GCM-SHA256',
+  }));
+  assert.strictEqual(installed.name, 'node_installed');
+  assert.strictEqual(installed.fidelity, null);
+  // installProfile registers with rci_client_new, not with the profile list.
+  const client = rci.client('node_installed');
+  try {
+    assert.strictEqual(client.profile, 'node_installed');
+    assert.strictEqual(rci.profileInfo('node_installed').wire, 'node_installed');
+  } finally {
+    client.close();
+  }
+  assert.throws(() => rci.installProfile('{"name":"chrome150"}'), /built-in/);
+  rci.registerProfile('node_alias', 'node_installed');
+  assert.strictEqual(rci.client('node_alias').profile, 'node_alias');
+});
+
+test('the negotiated header set is the profile\'s captured order', () => {
+  const regular = rci.profileHeadersAfterNegotiation('chrome150', false);
+  assert.strictEqual(regular.http3, false);
+  const names = regular.headers.map(([name]) => name);
+  assert.ok(names.includes('user-agent'), names.join(','));
+  assert.ok(names.includes('sec-ch-ua'), names.join(','));
+  const h3 = rci.profileHeadersAfterNegotiation('chrome150', true);
+  assert.strictEqual(h3.http3, true, 'chrome150 carries a QUIC list');
+  assert.ok(h3.headers.length > 0);
+  assert.throws(() => rci.profileHeadersAfterNegotiation('no-such-profile', false), /unknown profile/);
+});
+
+test('a session keeps an SMTP conversation open across calls', () => {
+  // The ABI connects from the main thread (block_on), so the fixture server
+  // runs in a child process rather than in this event loop: the parent's
+  // accept never fires while it is inside rci_session_open.
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { spawn } = require('node:child_process');
+  const script = `
+    const net = require('node:net');
+    const server = net.createServer((socket) => {
+      socket.write('220 lab ESMTP\\r\\n');
+      let buffer = '';
+      socket.on('data', (chunk) => {
+        buffer += chunk.toString();
+        while (buffer.includes('\\r\\n')) {
+          const cut = buffer.indexOf('\\r\\n');
+          const line = buffer.slice(0, cut);
+          buffer = buffer.slice(cut + 2);
+          // EHLO's reply is multi-line; the session reads one line per send().
+          if (line === 'EHLO localhost') socket.write('250-lab\\r\\n250 OK\\r\\n');
+          else if (line === 'QUIT') { socket.write('221 bye\\r\\n'); socket.end(); }
+          else socket.write('250 ok\\r\\n');
+        }
+      });
+    });
+    server.listen(0, '127.0.0.1', () => process.stdout.write(String(server.address().port) + '\\n'));
+  `;
+  const dir = os.tmpdir();
+  const file = path.join(dir, `rci-smtp-${process.pid}.js`);
+  fs.writeFileSync(file, script);
+  const child = spawn(process.execPath, [file], { stdio: ['ignore', 'pipe', 'inherit'] });
+  return new Promise((resolve, reject) => {
+    let started = false;
+    let session;
+    const finish = (error) => {
+      child.kill();
+      try { fs.unlinkSync(file); } catch (_) {}
+      if (session) session.close();
+      if (error) reject(error); else resolve();
+    };
+    child.stdout.once('data', (chunk) => {
+      started = true;
+      const port = Number(chunk.toString().trim());
+      try {
+        session = rci.sessionOpen('chrome150', 'smtp', `smtp://127.0.0.1:${port}`, { sni: 'localhost' });
+        const greeting = session.recv(-1);
+        assert.strictEqual(greeting.text, '220 lab ESMTP\r\n', greeting.text);
+        const echoed = session.send('EHLO localhost');
+        assert.match(echoed.line, /^250-/, echoed.line);
+        // The second line of the multi-line reply is buffered, not lost:
+        // `takeLine` reports what was pushed past the consumed one.
+        const pushed = session.takeLine();
+        assert.strictEqual(pushed.text, '250 OK\r\n', pushed.text);
+        // `send(line)` writes the command and reads exactly one reply line,
+        // so NOOP's answer arrives already consumed.
+        const only = session.send('NOOP');
+        assert.strictEqual(only.line, '250 ok', only.line);
+        // With nothing buffered and nothing on the wire, `recv(0)` answers
+        // empty instead of blocking on the peer.
+        const empty = session.recv(0);
+        assert.strictEqual(empty.length, 0, JSON.stringify(empty));
+        assert.strictEqual(session.take(0).length, 0);
+        session.send('QUIT');
+        // A second handler on a closed session is a no-op, as the header says.
+        session.close();
+        session.close();
+        assert.throws(() => session.recv(-1), /closed/);
+      } catch (error) {
+        return finish(error);
+      }
+      finish();
+    });
+    child.once('error', (error) => { if (!started) finish(error); });
+  });
+});
+
+test('session_open refuses a kind the scheme does not speak and an unknown option', () => {
+  // Both are decided before a socket is opened, so no listener is needed.
+  assert.throws(() => rci.sessionOpen('chrome150', 'imap', 'smtp://127.0.0.1:1'), /does not speak/);
+  assert.throws(() => rci.sessionOpen('chrome150', 'smtp', 'smtp://127.0.0.1:1', { bogusKey: 'x' }),
+    /unknown options key/);
+  assert.throws(() => rci.sessionOpen('no-such-profile', 'smtp', 'smtp://127.0.0.1:1'), /unknown profile/);
+  assert.throws(() => rci.sessionOpen('chrome150', 'smtp2', 'smtp://127.0.0.1:1'), /unknown session kind/);
+});
+
+test('tlsConnect reports what the handshake negotiated', { skip: !process.env.RCI_NETWORK }, () => {
+  const stream = rci.tlsConnect('chrome150', 'example.com', 443, null, ['h2', 'http/1.1']);
+  try {
+    const info = rci.tlsInfo(stream);
+    assert.ok(['TLSv1.2', 'TLSv1.3'].includes(info.version), info.version);
+    assert.strictEqual(info.sni, 'example.com');
+    assert.strictEqual(info.verified, true);
+    assert.ok(info.peer_certificate_sha256.length === 64);
+    assert.ok(Array.isArray(info.peer_certificate_chain_sha256));
+  } finally {
+    rci.tlsFree(stream);
+  }
+  assert.throws(() => rci.tlsInfo(stream), /closed|null/);
+});
+
 test('http1_only forces HTTP/1.1 against a public site', { skip: !process.env.RCI_NETWORK }, async () => {
   const client = rci.client('chrome150', { http1Only: true });
   try {

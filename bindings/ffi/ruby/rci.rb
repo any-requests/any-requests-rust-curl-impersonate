@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# A Ruby binding for the rust-curl-impersonate C ABI (ABI v10), on Fiddle from
+# A Ruby binding for the rust-curl-impersonate C ABI (ABI v14), on Fiddle from
 # the standard library — no gem, no native extension, nothing to compile.
 #
 #   require_relative 'rci'
@@ -20,7 +20,7 @@ require 'fiddle/import'
 require 'json'
 
 module RciSupport
-  ABI_VERSION = 13
+  ABI_VERSION = 14
 
   # A failure reported by the library: a NULL handle or an {"error": ...} reply.
   class Error < StandardError; end
@@ -128,7 +128,7 @@ end
 
 # One handle: a profile, a connection pool and a cookie jar. Close it once.
 class RciClient
-  attr_reader :profile
+  attr_reader :profile, :handle
 
   def initialize(rci, handle, profile)
     @rci = rci
@@ -452,9 +452,60 @@ class RciJob
   end
 end
 
+class RciSession
+  def initialize(rci, handle)
+    @rci = rci
+    @handle = handle
+  end
+
+  # Write one line and read the next one back; nil `line` only reads.
+  def send(line = nil)
+    @rci.json(@rci.take_string(@rci.functions[:rci_session_send].call(@handle, line)), 'session_send')
+  end
+
+  # Write one line without reading its reply.
+  def send_line(line)
+    @rci.json(@rci.take_string(@rci.functions[:rci_session_send_nl].call(@handle, line)), 'session_send_nl')
+  end
+
+  # The next bytes the server sends; `timeout_ms` -1 waits indefinitely and 0
+  # returns only what is buffered.
+  def recv(timeout_ms = -1)
+    @rci.json(@rci.take_string(@rci.functions[:rci_session_recv].call(@handle, timeout_ms)), 'session_recv')
+  end
+
+  # Exactly `length` bytes, waiting for the rest of the frame.
+  def take(length)
+    @rci.json(@rci.take_string(@rci.functions[:rci_session_take].call(@handle, length)), 'session_take')
+  end
+
+  # What the server pushed past the last consumed byte, terminators intact.
+  def take_line
+    @rci.json(@rci.take_string(@rci.functions[:rci_session_take_line].call(@handle)), 'session_take_line')
+  end
+
+  # Upgrade a plain session to TLS in place with the protocol's own ask.
+  def starttls(sni = nil)
+    @rci.json(@rci.take_string(@rci.functions[:rci_session_starttls].call(@handle, sni)), 'session_starttls')
+  end
+
+  # What the handshake negotiated on this session's TLS channel (ABI 14).
+  def tls_info
+    @rci.json(@rci.take_string(@rci.functions[:rci_tls_info].call(@handle)), 'tls_info')
+  end
+
+  # A close_notify when it was inside TLS, then the socket and the handle.
+  def close
+    return if @handle.nil?
+
+    @rci.functions[:rci_session_close].call(@handle)
+    @handle = nil
+  end
+end
+
 # The library: version, profile queries, client construction, registration.
 class Rci
-  # The 50 functions, with the argument count each declaration in rci.h has.
+  # The 73 functions, with the argument count each declaration in rci.h has.
   # Fiddle has no typed declarations: every argument travels as a pointer-sized
   # Integer and a String argument is converted to its address for the call, so
   # the count is all a caller supplies. tests/test_rci.rb asserts both names and
@@ -480,12 +531,31 @@ class Rci
     rci_tls_connect: 5, rci_tls_connect_with_ca: 6, rci_tls_read: 3, rci_tls_write: 3,
     rci_tls_shutdown: 1, rci_tls_free: 1, rci_ftp_get: 5, rci_protocol_run: 4,
     # ABI 9
-    rci_form_boundary: 2
+    rci_form_boundary: 2,
+    # ABI 12
+    rci_libraries: 0, rci_library_records: 1, rci_library_version: 2,
+    rci_client_new_from_pool: 4, rci_client_direct_queries: 1,
+    rci_provider_list: 0, rci_provider_remove: 1, rci_provider_refresh: 0, rci_provider_of: 1,
+    # ABI 14
+    rci_profile_install: 1, rci_profile_register: 2,
+    rci_session_open: 4, rci_session_send: 2, rci_session_send_nl: 2,
+    rci_session_recv: 2, rci_session_take: 2, rci_session_take_line: 1,
+    rci_session_starttls: 2, rci_session_close: 1,
+    rci_tls_info: 1, rci_profile_headers_after_negotiation: 2
   }.freeze
 
   # Handle options are passed through as written (snake_case, as rci.h spells
   # them); the library rejects a key it does not know, so a key added to a later
   # ABI needs no binding release.
+  #
+  # These are the keys this file names in helpers/builders below; `check_option_keys`
+  # confirms at load that the library still accepts them.
+  NAMED_OPTION_KEYS = %w[
+    timeout_ms read_timeout_ms local_address follow_redirects follow_safe
+    split_cookies http1_only no_system_proxy default_headers base_headers
+    ech_config pool_max_idle_per_host http2_pseudo_order retry_delay_ms
+    proxies proxy
+  ].freeze
 
   attr_reader :library_path, :abi_version, :functions
 
@@ -503,9 +573,29 @@ class Rci
                                   Fiddle::TYPE_LONG)]
     end
     @abi_version = @functions[:rci_version].call
-    return if @abi_version >= RciSupport::ABI_VERSION
+    if @abi_version < RciSupport::ABI_VERSION
+      raise RciSupport::Error, "library at #{@library_path} reports ABI #{@abi_version}, this binding needs >= #{RciSupport::ABI_VERSION}"
+    end
+    check_option_keys
+  end
 
-    raise RciSupport::Error, "library at #{@library_path} reports ABI #{@abi_version}, this binding needs >= #{RciSupport::ABI_VERSION}"
+  # The 14 keys Ruby callers reach for are spelled here; if the library renames
+  # one, `encode_options` would still pass it through and the library would
+  # reject the whole request. Running once at load turns a stale key into a
+  # load-time failure naming the key, not a per-request error later.
+  # The option keys each entry point accepts (ABI 11): `"handle"` for
+  # rci_client_new_with_options, `"request"` for the options-carrying entries.
+  def option_keys
+    json(take_string(@functions[:rci_option_keys].call), 'option_keys')
+  end
+
+  def check_option_keys
+    known = option_keys.values.flatten
+    stale = NAMED_OPTION_KEYS - known
+    unless stale.empty?
+      raise RciSupport::Error,
+            "this binding names #{stale.join(', ')}, which this library (ABI #{@abi_version}) does not accept; known keys: #{known.join(', ')}"
+    end
   end
 
   # Reads a library-owned string and frees it. Every `char *` the ABI returns
@@ -563,6 +653,103 @@ class Rci
 
   def profile_info(name)
     json(take_string(@functions[:rci_profile_info].call(name)), 'profile_info')
+  end
+
+  # Every request-library name the built-in records distinguish (ABI 12).
+  # The reply is {"libraries":[...]}; return the array like the other bindings.
+  def libraries
+    json(take_string(@functions[:rci_libraries].call), 'libraries')['libraries']
+  end
+
+  # One library's catalogue: every captured version and every entry naming it.
+  def library_records(library)
+    json(take_string(@functions[:rci_library_records].call(library)), 'library_records')
+  end
+
+  # The entry that covers one version, and every capture sharing its shape.
+  def library_version(library, version)
+    json(take_string(@functions[:rci_library_version].call(library, version)), 'library_version')
+  end
+
+  # Every registered provider in registration order, with the names it wins.
+  # The reply is {"providers":[...]}; return the array like the other bindings.
+  def providers
+    json(take_string(@functions[:rci_provider_list].call), 'providers')['providers']
+  end
+
+  # Which provider's record wins `name` right now.
+  def provider_of(name)
+    json(take_string(@functions[:rci_provider_of].call(name)), 'provider_of')
+  end
+
+  # Reload every provider but the embedded library; returns refreshed ids.
+  def provider_refresh
+    json(take_string(@functions[:rci_provider_refresh].call), 'provider_refresh')
+  end
+
+  # Remove a provider by the id rci_load_fingerprints reported.
+  def provider_remove(id)
+    json(take_string(@functions[:rci_provider_remove].call(id)), 'provider_remove')
+  end
+
+  # Install a caller-written profile record (ABI 14); returns the new record.
+  def install_profile(document)
+    text = document.is_a?(String) ? document : JSON.generate(document)
+    json(take_string(@functions[:rci_profile_install].call(text)), 'install_profile')
+  end
+
+  # Register `name` as another way to select `base` (ABI 14).
+  def register_profile(name, base)
+    json(take_string(@functions[:rci_profile_register].call(name, base)), 'register_profile')
+  end
+
+  # The header set a profile sends once a protocol is negotiated (ABI 14).
+  # `http3` true asks for the HTTP/3 list.
+  def profile_headers_after_negotiation(profile, http3: false)
+    json(
+      take_string(@functions[:rci_profile_headers_after_negotiation].call(profile, http3 ? 1 : 0)),
+      'profile_headers_after_negotiation'
+    )
+  end
+
+  # The host names a client passed to the system resolver (ABI 12). `client` is
+  # an RciClient (a raw handle is accepted too). The reply is {"names":[...]}.
+  def direct_queries(client)
+    handle = client.is_a?(RciClient) ? client.handle : client
+    json(take_string(@functions[:rci_client_direct_queries].call(handle)), 'client_direct_queries')
+  end
+
+  # A client picked out of a library's version pool (ABI 12). `rule` is
+  # "newest", "random_shape", "random_version" or "fixed"; `min_version`/`max_version`
+  # nil mean no bound, where "" is a bound no version satisfies.
+  def client_from_pool(library, rule = 'newest', min_version = nil, max_version = nil)
+    handle = @functions[:rci_client_new_from_pool].call(library, rule, min_version, max_version)
+    if handle.nil? || handle.zero?
+      message = last_error
+      raise RciSupport::Error, message.empty? ? 'rci_client_new_from_pool returned NULL' : message
+    end
+    RciClient.new(self, handle, library)
+  end
+
+  # What a TLS stream from tls_connect() negotiated (ABI 14): `version`, `alpn`, `cipher`,
+  # `sni`, `verified` and the SHA-256 of the peer certificate and its chain. Ruby
+  # has no typed TLS-stream wrapper, so `stream` is the handle rci_tls_connect
+  # returned; a Session that already upgraded is accepted too.
+  def tls_info(stream)
+    handle = stream.is_a?(RciSession) ? stream.handle : stream
+    json(take_string(@functions[:rci_tls_info].call(handle)), 'tls_info')
+  end
+
+  # Opens an SMTP/IMAP/POP3/LDAP/MQTT/RTSP session that stays open (ABI 14).
+  # `options` is {"sni" => ..., "ca_pem" => ...} or nil.
+  def session_open(profile, kind, url, options = nil)
+    encoded = options.nil? || options.empty? ? nil : JSON.generate(options)
+    handle = @functions[:rci_session_open].call(profile, kind, url, encoded)
+    if handle.nil? || handle.zero?
+      message = last_error
+      raise RciSupport::Error, message.empty? ? 'rci_session_open returned NULL' : message
+    end
+    RciSession.new(self, handle)
   end
 
   def last_error

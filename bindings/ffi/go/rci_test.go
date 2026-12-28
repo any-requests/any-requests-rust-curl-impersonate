@@ -1,8 +1,10 @@
 package rci
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
+	"net"
 	"os"
 	"regexp"
 	"strings"
@@ -549,7 +551,7 @@ func TestLoadFingerprints(t *testing.T) {
 func TestCgoDeclarationsMatchTheHeader(t *testing.T) {
 	header := os.Getenv("RCI_HEADER")
 	if header == "" {
-		header = "../../rci.h"
+		header = "../rci.h"
 	}
 	text, err := os.ReadFile(header)
 	if err != nil {
@@ -567,6 +569,140 @@ func TestCgoDeclarationsMatchTheHeader(t *testing.T) {
 		if !bytesContains(binding, name) {
 			t.Fatalf("cgo.go does not declare %s from rci.h", name)
 		}
+	}
+}
+
+// The named surface ABI 12-14 adds: the library catalogue, the provider
+// registry, the negotiated header set, and the option-key table Load checks.
+func TestNamedSurfaceOfABI14(t *testing.T) {
+	if err := Load("../../../target/release/librust_curl_impersonate_ffi.so"); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	libraries, err := Libraries()
+	if err != nil {
+		t.Fatalf("Libraries: %v", err)
+	}
+	if len(libraries) == 0 {
+		t.Fatal("Libraries came back empty")
+	}
+	providers, err := Providers()
+	if err != nil {
+		t.Fatalf("Providers: %v", err)
+	}
+	if len(providers) == 0 || providers[0].ID == "" {
+		t.Fatalf("Providers %v", providers)
+	}
+	headers, err := ProfileHeadersAfterNegotiation("chrome150", false)
+	if err != nil {
+		t.Fatalf("profile_headers_after_negotiation: %v", err)
+	}
+	if len(headers.Headers) == 0 {
+		t.Fatal("no negotiated headers")
+	}
+	keys, err := OptionKeys()
+	if err != nil {
+		t.Fatalf("OptionKeys: %v", err)
+	}
+	if len(keys["handle"]) < 90 {
+		t.Fatalf("handle keys %d", len(keys["handle"]))
+	}
+	// Load already ran checkNativeOptionKeys; this proves it did not throw.
+	t.Logf("%d libraries, %d providers, %d handle keys", len(libraries), len(providers), len(keys["handle"]))
+}
+
+// TestSessionKeepsAClearTextConversation is rci_session_open and the reading
+// calls against a local SMTP line fixture: the greeting, a command and one
+// reply line, the buffered multi-line tail, an empty read, and the closed
+// handle.
+func TestSessionKeepsAClearTextConversation(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		connection, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer connection.Close()
+		writer := bufio.NewWriter(connection)
+		reader := bufio.NewReader(connection)
+		writer.WriteString("220 go ESMTP\r\n")
+		writer.Flush()
+		for {
+			line, readErr := reader.ReadString('\n')
+			if readErr != nil {
+				return
+			}
+			switch line {
+			case "EHLO localhost\r\n":
+				writer.WriteString("250-go\r\n250 OK\r\n")
+			case "QUIT\r\n":
+				writer.WriteString("221 bye\r\n")
+				writer.Flush()
+				return
+			default:
+				writer.WriteString("250 ok\r\n")
+			}
+			writer.Flush()
+		}
+	}()
+
+	session, err := OpenSession("chrome150", SessionSMTP, "smtp://"+listener.Addr().String(), `{"sni":"localhost"}`)
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer session.Close()
+	greeting, err := session.Receive(-1)
+	if err != nil || greeting.Text != "220 go ESMTP\r\n" {
+		t.Fatalf("greeting %+v %v", greeting, err)
+	}
+	echoed, err := session.Send("EHLO localhost")
+	if err != nil || !strings.HasPrefix(echoed.Line, "250-") {
+		t.Fatalf("EHLO %+v %v", echoed, err)
+	}
+	tail, err := session.TakeLine()
+	if err != nil || tail.Text != "250 OK\r\n" {
+		t.Fatalf("tail %+v %v", tail, err)
+	}
+	only, err := session.Send("NOOP")
+	if err != nil || only.Line != "250 ok" {
+		t.Fatalf("NOOP %+v %v", only, err)
+	}
+	if buffered, err := session.Receive(0); err != nil || buffered.Length != 0 {
+		t.Fatalf("recv(0) %+v %v", buffered, err)
+	}
+	if _, err := session.SendLine("QUIT"); err != nil {
+		t.Fatalf("QUIT: %v", err)
+	}
+	if bye, err := session.Receive(-1); err != nil || bye.Text != "221 bye\r\n" {
+		t.Fatalf("bye %+v %v", bye, err)
+	}
+	session.Close()
+	if _, err := session.Receive(-1); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("a closed session answered %v", err)
+	}
+	if _, err := session.TLSInfo(); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("TLSInfo after close answered %v", err)
+	}
+	<-done
+}
+
+// TestSessionOpenRefusesWhatRciHRefuses runs the three checks rci.h makes
+// before opening a socket, so no listener is needed.
+func TestSessionOpenRefusesWhatRciHRefuses(t *testing.T) {
+	if _, err := OpenSession("chrome150", SessionIMAP, "smtp://127.0.0.1:1", ""); err == nil {
+		t.Fatal("imap over smtp was accepted")
+	}
+	if _, err := OpenSession("no-such-profile", SessionSMTP, "smtp://127.0.0.1:1", ""); err == nil {
+		t.Fatal("an unknown profile was accepted")
+	}
+	if _, err := OpenSession("chrome150", SessionSMTP, "smtp://127.0.0.1:1", `{"accepted_whatever":true}`); err == nil ||
+		!strings.Contains(err.Error(), "unknown options key") {
+		t.Fatalf("an unknown session option answered %v", err)
 	}
 }
 

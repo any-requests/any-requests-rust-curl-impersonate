@@ -92,7 +92,7 @@ member of the top-level module and of `Session`/`Response`/`WebSocket`/
 raise `NotImplementedError` (this project does not link libcurl) rather than
 pretending; `CurlOpt`/`CurlInfo`/`CurlECode` enumerate the codes the ABI accepts.
 
-## API (version 13, 61 functions)
+## API (version 14, 73 functions)
 
 The complete per-function reference — prototype, ownership, `options_json`
 keys, callback typedefs, and the JSON keys each call returns — is
@@ -101,7 +101,7 @@ kept current by CI. This table is the one-line summary.
 
 | Function | Purpose |
 |---|---|
-| `rci_version()` | ABI version (12) |
+| `rci_version()` | ABI version (14) |
 | `rci_option_keys()` | the option keys each entry point accepts (`{"handle":[...],"request":[...]}`, ABI 11), so a binding routes a keyword without copying the list |
 | `rci_targets()` | the 48 preset names, JSON array |
 | `rci_profiles()` | every selectable name (presets + library records) |
@@ -109,6 +109,9 @@ kept current by CI. This table is the one-line summary.
 | `rci_library_records(library)` | one library's versions and every entry that names a profile (captures + presets), newest first (ABI 12) |
 | `rci_library_version(library, version)` | the entry covering a version, and the captures sharing its shape (ABI 12) |
 | `rci_client_new_from_pool(library, rule, min, max)` | create a handle from a version pool under `newest`/`random_shape`/`random_version`/`fixed` (ABI 12) |
+| `rci_profile_register(name, base)` | name an alias of an installed record or a built-in target; it becomes selectable beside its base (ABI 14) |
+| `rci_profile_install(document)` | add a profile record from a JSON document (every `ProfileSpec` field) as a user-priority record; the reply names it and what it carries (ABI 14) |
+| `rci_profile_headers_after_negotiation(profile, http3)` | the header set the profile would really send after a handshake (HTTP/2 or /3, capture order; ABI 14) |
 | `rci_profile_info(profile)` | family/platform/fidelity/http1_only/has_http3/deviation for one name |
 | `rci_client_new(profile)` | create a handle (runtime + client, 30 s timeout) |
 | `rci_client_new_with_options(profile, json)` | same, with timeout/proxy/headers/redirect/split-cookie/`insecure` settings |
@@ -117,6 +120,7 @@ kept current by CI. This table is the one-line summary.
 | `rci_request_with_options(handle, method, url, options_json)` | one request with query params, JSON/form bodies, Basic auth, timeout, redirect override or HTTP/3, and `ok`/`reason`/`elapsed_ms`/sizes in the response |
 | `rci_get(profile, url)` | one-shot GET |
 | `rci_http3_get(profile, addr, host, path)` | GET over HTTP/3 with a profile that carries an H3 record |
+| `rci_http3_stream(handle, addr, method, host, path, headers_json, body, head, chunk, userdata)` | one HTTP/3 request with a caller-supplied method/body and a streaming read (the path `rci_request_with_options` refuses): the head once, the body per chunk, the ABI 13 statistics, and a non-zero `chunk` return aborts |
 | `rci_request_stream(handle, method, url, headers_json, body, head, chunk, userdata)` | send one request, report the head once and the body per 64 KiB chunk; the reply carries `elapsed_ms`/`download_size`/`upload_size`/`header_size`/`response_size`/`redirect_count` (ABI 13) |
 | `rci_request_stream_with_options(handle, method, url, options_json, head, chunk, userdata)` | the same streaming model, carrying `rci_request_with_options`'s per-request options (ABI 7) |
 | `rci_cookie_header(handle, url, options_json)` | the `Cookie` header values curl_cffi would send (jar scoped, request cookies laid over, last-in-first-out wire order; ABI 8) |
@@ -127,6 +131,9 @@ kept current by CI. This table is the one-line summary.
 | `rci_request_wait(job, timeout_ms)` | block on a condition variable until the job finishes (`NULL` on timeout), the single wait a binding used to poll for |
 | `rci_request_job_free(job)` | release a job; freeing a running one detaches it |
 | `rci_websocket_open(handle, url, headers_json)` | upgrade to a WebSocket with the handle's emulated handshake |
+| `rci_websocket_open_with_options(handle, url, headers_json, options_json)` | upgrade with the full connection-level option set (headers, cookies, auth, bearer, params, timeout, interface, proxy, protocols, frame/message limits; unknown keys rejected; ABI 5) |
+| `rci_websocket_open_with_callbacks(handle, url, headers_json, options_json, on_open, on_message, on_error, on_close, userdata)` | the same handshake with a callback set stored on the handle, driven by `rci_websocket_run` (ABI 5) |
+| `rci_websocket_run(handle)` | drive the callback loop until the peer closes (`curl_cffi`'s `run_forever`); a callback may send on the same handle, and must not call `rci_websocket_recv` (ABI 5) |
 | `rci_websocket_send(handle, payload, len, binary)` | send one frame |
 | `rci_websocket_recv(handle)` | receive the next frame (blocking); a close frame carries `close:{code,reason}` |
 | `rci_websocket_send_kind(handle, payload, len, kind_json)` | send a text, binary, ping or pong frame |
@@ -145,13 +152,22 @@ kept current by CI. This table is the one-line summary.
 | `rci_provider_remove(id)` | unregister a user provider; the embedded library answers `kind:"builtin_locked"` (ABI 12) |
 | `rci_provider_refresh()` | reload every provider but the embedded library, reporting each id and each failure (ABI 12) |
 | `rci_provider_of(name)` | the provider whose records currently win a name (ABI 12) |
+| `rci_client_terminate(handle)` | stop a request running on another thread; the call in flight reports `{"error":"terminated"}` (ABI 4) |
+| `rci_client_reset_terminate(handle)` | clear the terminate flag so the handle sends again (ABI 4) |
 | `rci_client_free(handle)` | release a handle |
 | `rci_tls_connect(profile, host, port, sni, alpn_json)` | a TCP socket carrying the profile's TLS handshake, for a protocol this library does not implement |
 | `rci_tls_connect_with_ca(profile, host, port, sni, alpn_json, ca_pem)` | same, with extra PEM trust roots |
 | `rci_tls_read(stream, buffer, len)` / `rci_tls_write(stream, buffer, len)` | decrypted bytes through that socket |
+| `rci_tls_info(stream)` | what the handshake negotiated on that socket: `version`, `alpn`, `cipher`, `sni`, `verified`, and the SHA-256 of the peer certificate and its chain (ABI 14) |
 | `rci_tls_shutdown(stream)` / `rci_tls_free(stream)` | send `close_notify` / release the stream |
 | `rci_ftp_get(profile, url, user, password, ca_pem)` | download over FTP/FTPS with the fingerprint on both channels |
 | `rci_protocol_run(profile, url, action_json, ca_pem)` | one SMTP/IMAP/POP3/LDAP/MQTT/RTSP exchange over the profile's TLS |
+| `rci_session_open(profile, kind, url, options_json)` | keep a protocol conversation open across calls — `kind` is `smtp`/`imap`/`pop3`/`ldap`/`mqtt`/`rtsp`, `url` its scheme (`smtps://` is TLS from the start); `options_json` takes `sni`/`ca_pem`; `NULL` plus `rci_last_error()` on failure (ABI 14) |
+| `rci_session_send(session, line)` / `rci_session_send_nl(session, line)` | write a line, the second appending `\r\n`: `{"line":...,"length":n}` / `{"sent":...,"length":n}` (ABI 14) |
+| `rci_session_recv(session, timeout_ms)` | read whatever arrived (a negative timeout waits as long as the socket allows): `{"bytes","length","hex","text","is_text"}` (ABI 14) |
+| `rci_session_take(session, length)` / `rci_session_take_line(session)` | drain buffered bytes without touching the socket: a chunk, or up to a line ending (ABI 14) |
+| `rci_session_starttls(session, sni)` | upgrade a clear-text conversation to TLS mid-stream (`STARTTLS`/`stunnel` for IMAP, POP3, LDAP, SMTP): `{"tls":true,"sni":...}` (ABI 14) |
+| `rci_session_close(session)` | release the session; idempotent, and every later call on it answers `"null session: the handle is closed"` (ABI 14) |
 | `rci_last_error()` | last handle-construction error on this thread |
 | `rci_string_free(text)` | release a returned string |
 
@@ -220,41 +236,80 @@ repository:
   `Client` it ships a `Job` (`Client.start()`), an `AsyncClient` (`await
   client.get(...)`, driven by `rci_request_poll` in an executor), an
   `AsyncWebSocket`, a `WebSocket` (`Client.ws_connect()`), and `Client.stream()`
-  (a `StreamResponse` whose chunks are real network reads). `python/tests/` has 54 offline tests
-  plus an optional HTTP/3 case.
+  (a `StreamResponse` whose chunks are real network reads). `python/tests/` has
+  `63 passed, 3 skipped` offline (`RCI_NETWORK=1` gives `64 passed, 2 skipped`
+  by running the TLS case for real); two of the skips are the `RCI_H3=1`
+  HTTP/3 cases.
 - `java/` — a standalone Maven project with a JNA binding (`RciLibrary`, a
-  `RustCurlImpersonate` facade, a dependency-free JSON reader) and 23 JUnit
+  `RustCurlImpersonate` facade, a dependency-free JSON reader) and 23 JUnit 4
   tests (one network test skips offline). JNA rather than Panama because Panama is still preview on JDK 21 and
   needs `--enable-native-access`.
 - `go/` — a cgo binding (`rci.Library`-style API: `NewClient`, `Get`,
-  `RequestWithHeaders`, `Close`) whose tests cover errors, binary bodies,
-  redirect policy, the cookie jar and runtime registration. 20 tests.
+  `RequestWithHeaders`, `Close`, `OpenSession`, `Session`) whose tests cover
+  errors, binary bodies, redirect policy, the cookie jar, the ABI 12 runtime
+  registry, the ABI 14 sessions and the TLS report. 26 tests.
 - `node/rci.js` — koffi (prebuilt FFI, no native build tools). `node --test`
-  runs 26 checks; `Rci.load({ ffi })` swaps in ffi-napi.
-- `php/rci.php` — PHP 7.4+ FFI. `tests.php` runs 45 checks, and its first block
+  runs 35 tests (33 pass; the two skips wait for an HTTP/3 build and the network
+  opt-in); `Rci.load({ ffi })` swaps in ffi-napi.
+- `php/rci.php` — PHP 7.4+ FFI. `tests.php` runs 75 checks, and its first block
   compares the inline `FFI::cdef` declarations against `rci.h`; PHP is the one
   language whose declarations are hand-held, so that comparison is its gate.
-- `include/rci.hpp` (`cpp/` in the repository) — a header-only C++17 layer:
+- `include/rci.hpp` (`c/` in the repository) — a header-only C++17 layer:
   move-only handle and owned strings, `{"error": ...}` as exceptions, no JSON
   dependency. `tests.cpp` runs 47 checks and compiles with `-Wall -Wextra
-  -Werror`.
+  -Werror`. It covers the C API through ABI 11; the ABI 12–14 entry points are
+  reachable through `rci.h` but have no C++ convenience wrappers yet.
 
 - `ruby/rci.rb` — Fiddle from the standard library, no gem. `tests/test_rci.rb`
-  runs 55 checks; Fiddle has no typed declarations, so the binding carries the
+  runs 86 checks; Fiddle has no typed declarations, so the binding carries the
   argument counts and its first check compares them against `rci.h`.
-- `csharp/Rci.cs` — P/Invoke, no NuGet. `tests/` runs 53 checks. The native
+- `csharp/Rci.cs` — P/Invoke, no NuGet. `tests/` runs 85 checks. The native
   handle is an `IntPtr` with an interlocked release flag; a `SafeHandle` was
   tried and removed because its finalizer could free the client while the
   library was still finishing a request that threw, which the C allocator
   reported as an intermittent "double free" at process exit.
 - `dart/lib/rci.dart` — `dart:ffi` plus `package:ffi`. `test/rci_test.dart`
-  runs 43 checks; `package:ffi` must be imported without `show`, because the
+  runs 69 checks; `package:ffi` must be imported without `show`, because the
   UTF-8 helpers are extension methods.
 
 All of them run against the offline server (`python/testserver.py`, or
 `local_echo_server.py` in the skill) in CI as well as locally; the Go, Node,
 PHP, C++, Ruby, C# and Dart ones are new on 2026-11-29 and were exercised from
-both the repository and a packed archive. The Python and Java suites were last
-run against the locally built library on 2026-12-03 (28/1 and 21/1 skipped
-without the HTTP/3 opt-in). `tools/gen_signatures.py --check` is the gate that
-keeps `rci.h` and the Java declarations in step.
+both the repository and a packed archive. Every suite was last run against the
+locally built ABI 14 library on 2026-12-29. `tools/gen_signatures.py --check`
+is the gate that keeps `rci.h`, the Go cgo declarations and the Java
+declarations in step.
+
+## Binding matrix
+
+Two numbers per binding. **Named** is the count of public, non-constructor
+methods and properties a caller can actually use from the language; **reflected**
+is how many of the 73 `rci_*` functions the binding's text references, so 73/73
+means it can reach the whole ABI. The numbers come from
+`python3 -I tools/binding_surface.py`, which reads the binding sources, and
+should be regenerated whenever the surface changes.
+
+| Binding | Named | Reflected | ABI 14 |
+|---|---|---|---|
+| Python | 121 | 73 | `tls_info`, `ProtocolSession`, `install_profile`, `register_profile`, `profile_headers_after_negotiation` |
+| Node | 64 | 73 | `tlsInfo`, `Session`, `installProfile`, `registerProfile`, `profileHeadersAfterNegotiation` |
+| PHP | 59 | 73 | `RciSession`, `tlsInfo`, `installProfile`, `registerProfile`, `profileHeadersAfterNegotiation` |
+| Ruby | 77 | 73 | `tls_info`, `Session` (via `session_open`), `install_profile`, `register_profile`, `profile_headers_after_negotiation` |
+| Go | 24 | 73 | `TlsStream.Info`, `OpenSession`, `Session`, `InstallProfile`, `RegisterProfile`, `ProfileHeadersAfterNegotiation` |
+| C# | 46 | 73 | `TlsInfo`, `SessionOpen`, `Session`, `InstallProfile`, `RegisterProfile`, `ProfileHeadersAfterNegotiation` |
+| Dart | 57 | 73 | `Session`, `tlsInfo`, `installProfile`, `registerProfile`, `profileHeadersAfterNegotiation` |
+| Java | 9 | 73 | `RustCurlImpersonate` facade only: calls go through `RciLibrary`'s 73 declarations, no per-feature wrapper yet |
+| C / C++ | — | 73 (`rci.h` itself) | `rci.hpp` stops at ABI 11; `rci.h` reaches everything |
+
+Named-count note: Java's facade is deliberately thin (a handful of typed calls
+over a `Map`), so the low named count is a design choice, not missing coverage.
+C/C++ has no named layer over `rci.h` — `rci.hpp` is a convenience wrapper that
+currently references 31 of the 73 entry points, all ≤ ABI 11.
+
+Startup checks: Python (`Library.check_named_option_keys`), C#
+(`Rci.CheckOptionKeys`), Dart (`Rci.checkOptionKeys`), Node
+(`Rci.checkOptionKeys`), PHP (`Rci::checkOptionKeys`), Ruby
+(`Rci#check_option_keys`) and Go (`checkNativeOptionKeys`, called from
+`Load`) each read `rci_option_keys("handle")` at load time and throw if a key
+their named options bind to has disappeared. That keeps a named option from
+silently becoming a pass-through `Extra`.

@@ -71,14 +71,14 @@ void main() {
         .toSet();
     check('every function rci.h declares is looked up', declared.difference(bound).isEmpty,
         declared.difference(bound).join(', '));
-    check('rci.h exposes 51 functions', declared.length == 51, declared.length.toString());
+    check('rci.h exposes 73 functions', declared.length == 73, declared.length.toString());
   } else {
     check('rci.h is available to compare against', false, headerPath);
   }
 
   try {
     final library = RciLibrary.load();
-    check('the ABI reports version 5 or newer', library.abiVersion >= 5, library.abiVersion.toString());
+    check('the ABI reports version 14', library.abiVersion >= 14, library.abiVersion.toString());
 
     final targets = library.targets();
     check('48 presets', targets.length == 48, targets.length.toString());
@@ -229,6 +229,80 @@ void main() {
     check('a registered record resolves', library.profileInfo('dart_test_client')['wire'] == 'chrome150');
     expectError('an unbuildable record is rejected', 'NO_CIPHER_MATCH',
         () => library.loadFingerprints('[{"name":"dart_bad","tls":{"ciphers":"NOT_A_CIPHER"}}]'));
+
+    // -- ABI 12: the catalogue, the provider registry, direct queries ---------
+    final libraries = library.libraries();
+    check('libraries are enumerated', libraries.contains('webkit'), libraries.join(','));
+    final catalogue = library.libraryRecords('webkit');
+    check('a library catalogues its versions', (catalogue['versions'] as List).isNotEmpty);
+    final cover = library.libraryVersion('webkit', '26.0');
+    check('a version resolves to its entry', cover['name'] == 'ios_safari26', cover.toString());
+    expectError('an unknown library is refused', 'unknown_library',
+        () => library.libraryRecords('no-such-library'));
+    final pooled = library.clientFromPool('webkit');
+    try {
+      check('a pooled client names a profile', pooled.profile.isNotEmpty, pooled.profile);
+      final homepage = pooled.get('$base/index.html');
+      check('a pooled client sends requests', homepage.status == 200, homepage.status.toString());
+    } finally {
+      pooled.close();
+    }
+    expectError('an empty pool range is a construction failure', 'no candidates',
+        () => library.clientFromPool('webkit', 'newest', '90.0'));
+    final providers = library.providers();
+    check('the embedded provider is first', providers[0]['id'] == 'builtin', providers[0].toString());
+    check('provider_of names the builtin library for a family',
+        library.providerOf('chrome')['id'] == 'builtin');
+    check('refresh reports a list', library.refreshProviders()['refreshed'] is List);
+    final before = library.providers().map((row) => row['id']).toSet();
+    library.loadFingerprints(
+        '[{"name":"dart_pool_record","extends":"chrome150","family":"chrome","platform":"linux"}]');
+    final added =
+        library.providers().map((row) => row['id']).toSet().difference(before);
+    check('a run-time provider is listed', added.length == 1, added.join(','));
+    check('provider_of names the run-time provider',
+        library.providerOf('dart_pool_record')['id'] == added.single);
+    final refreshed = library.refreshProviders();
+    check('refresh reports the run-time provider',
+        ((refreshed['refreshed'] as List?) ?? const []).contains(added.single), refreshed.toString());
+    library.removeProvider(added.single);
+    expectError('a removed provider stops resolving a name', 'unknown',
+        () => library.providerOf('dart_pool_record'));
+    final queried = library.client('chrome150');
+    try {
+      final queries = library.directQueries(queried);
+      check('direct queries are reportable', queries.length >= 0, queries.join(','));
+    } finally {
+      queried.close();
+    }
+
+    // -- ABI 14: custom targets, negotiation, a session ------------------------
+    final installed = library.installProfile(
+        '{"name":"dart_installed","cipher_list":"ECDHE-RSA-AES128-GCM-SHA256"}');
+    check('installProfile answers the record', installed['name'] == 'dart_installed', installed.toString());
+    final installedClient = library.client('dart_installed');
+    try {
+      check('an installed record is selectable', installedClient.profile == 'dart_installed');
+      check('profileInfo finds the installed record',
+          library.profileInfo('dart_installed')['wire'] == 'dart_installed');
+    } finally {
+      installedClient.close();
+    }
+    expectError('a built-in name is refused', 'built-in',
+        () => library.installProfile('{"name":"chrome150"}'));
+    final alias = library.registerProfile('dart_alias', 'dart_installed');
+    check('registerProfile answers the alias', alias['name'] == 'dart_alias', alias.toString());
+    final negotiated = library.profileHeadersAfterNegotiation('chrome150');
+    check('the negotiated header set names http3', negotiated['http3'] == false);
+    check('the negotiated header set has headers', (negotiated['headers'] as List).isNotEmpty);
+    final h3 = library.profileHeadersAfterNegotiation('chrome150', http3: true);
+    check('http3 asks for the QUIC list', h3['http3'] == true);
+    expectError('an unknown profile has no header set', 'unknown profile',
+        () => library.profileHeadersAfterNegotiation('no-such-profile'));
+    expectError('a kind the scheme does not speak is refused', 'does not speak',
+        () => library.sessionOpen('chrome150', 'imap', 'smtp://127.0.0.1:1'));
+    expectError('an unknown session kind is refused', 'unknown session kind',
+        () => library.sessionOpen('chrome150', 'smtp2', 'smtp://127.0.0.1:1'));
 
     // -- optional network check ------------------------------------------------
     if (Platform.environment['DART_NETWORK'] != null) {

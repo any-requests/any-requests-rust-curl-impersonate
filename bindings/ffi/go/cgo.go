@@ -29,6 +29,7 @@ package rci
 typedef struct RciClient RciClient;
 typedef struct RciRequestJob RciRequestJob;
 typedef struct RciTlsStream RciTlsStream;
+typedef struct RciSession RciSession;
 
 extern uint32_t rci_version(void);
 extern char *rci_targets(void);
@@ -87,6 +88,30 @@ extern char *rci_protocol_run(const char * profile, const char * url, const char
 extern const char *rci_last_error(void);
 extern char *rci_load_fingerprints(const char * json);
 extern void rci_string_free(char * text);
+// ABI 12: the request-library catalogue and the provider registry.
+extern char *rci_libraries(void);
+extern char *rci_library_records(const char * library);
+extern char *rci_library_version(const char * library, const char * version);
+extern RciClient *rci_client_new_from_pool(const char * library, const char * rule, const char * min_version, const char * max_version);
+extern char *rci_client_direct_queries(RciClient * handle);
+extern char *rci_provider_list(void);
+extern char *rci_provider_remove(const char * id);
+extern char *rci_provider_refresh(void);
+extern char *rci_provider_of(const char * name);
+// ABI 14: caller-written records, the negotiated header set, and a session
+// that stays open across calls.
+extern char *rci_profile_install(const char * document);
+extern char *rci_profile_register(const char * name, const char * base);
+extern RciSession *rci_session_open(const char * profile, const char * kind, const char * url, const char * options_json);
+extern char *rci_session_send(RciSession * session, const char * line);
+extern char *rci_session_send_nl(RciSession * session, const char * line);
+extern char *rci_session_recv(RciSession * session, int64_t timeout_ms);
+extern char *rci_session_take(RciSession * session, uint32_t length);
+extern char *rci_session_take_line(RciSession * session);
+extern char *rci_session_starttls(RciSession * session, const char * sni);
+extern void rci_session_close(RciSession * session);
+extern char *rci_tls_info(RciTlsStream * stream);
+extern char *rci_profile_headers_after_negotiation(const char * profile, int64_t http3);
 
 // The body source is a Go function exported below; cgo cannot hand a Go
 // function straight to a C function pointer, so this C shim takes the address.
@@ -117,7 +142,9 @@ type (
 	cChar   = *C.char
 	cByte   = *C.uint8_t
 	cSize   = C.size_t
-	cJob    = *C.RciRequestJob
+	cJob     = *C.RciRequestJob
+	cTls     = *C.RciTlsStream
+	cSession = *C.RciSession
 )
 
 // takeString reads a NUL-terminated string the library returned and releases it.
@@ -381,6 +408,167 @@ func cLoadFingerprints(document string) string {
 	pointer, done := cstring(document)
 	defer done()
 	return takeString(C.rci_load_fingerprints(pointer))
+}
+
+// -- ABI 12: the request-library catalogue and the provider registry --------
+
+func cLibraries() string { return takeString(C.rci_libraries()) }
+
+func cLibraryRecords(library string) string {
+	pointer, done := cstring(library)
+	defer done()
+	return takeString(C.rci_library_records(pointer))
+}
+
+func cLibraryVersion(library, version string) string {
+	l, doneLibrary := cstring(library)
+	defer doneLibrary()
+	v, doneVersion := cstring(version)
+	defer doneVersion()
+	return takeString(C.rci_library_version(l, v))
+}
+
+func cClientNewFromPool(library, rule, minVersion, maxVersion string) (cHandle, string) {
+	l, doneLibrary := cstring(library)
+	defer doneLibrary()
+	r, doneRule := cstring(rule)
+	defer doneRule()
+	lo, doneMin := cstring(minVersion)
+	defer doneMin()
+	hi, doneMax := cstring(maxVersion)
+	defer doneMax()
+	handle := C.rci_client_new_from_pool(l, r, lo, hi)
+	if handle == nil {
+		return nil, lastError()
+	}
+	return handle, ""
+}
+
+func cClientDirectQueries(handle cHandle) string {
+	return takeString(C.rci_client_direct_queries(handle))
+}
+
+func cProviderList() string { return takeString(C.rci_provider_list()) }
+
+func cProviderRemove(id string) string {
+	pointer, done := cstring(id)
+	defer done()
+	return takeString(C.rci_provider_remove(pointer))
+}
+
+func cProviderRefresh() string { return takeString(C.rci_provider_refresh()) }
+
+func cProviderOf(name string) string {
+	pointer, done := cstring(name)
+	defer done()
+	return takeString(C.rci_provider_of(pointer))
+}
+
+// -- ABI 14: caller-written records, the negotiated header set, sessions ----
+
+func cInstallProfile(document string) string {
+	pointer, done := cstring(document)
+	defer done()
+	return takeString(C.rci_profile_install(pointer))
+}
+
+func cRegisterProfile(name, base string) string {
+	n, doneName := cstring(name)
+	defer doneName()
+	b, doneBase := cstring(base)
+	defer doneBase()
+	return takeString(C.rci_profile_register(n, b))
+}
+
+func cProfileHeadersAfterNegotiation(profile string, http3 bool) string {
+	pointer, done := cstring(profile)
+	defer done()
+	flag := C.int64_t(0)
+	if http3 {
+		flag = 1
+	}
+	return takeString(C.rci_profile_headers_after_negotiation(pointer, flag))
+}
+
+func cTLSInfo(stream cTls) string { return takeString(C.rci_tls_info(stream)) }
+
+func cTLSConnect(profile, host string, port int, sni, alpnJSON, caPEM string) (cTls, string) {
+	p, doneProfile := cstring(profile)
+	defer doneProfile()
+	h, doneHost := cstring(host)
+	defer doneHost()
+	s, doneSNI := cstring(sni)
+	defer doneSNI()
+	a, doneALPN := cstring(alpnJSON)
+	defer doneALPN()
+	c, doneCA := cstring(caPEM)
+	defer doneCA()
+	var stream cTls
+	if caPEM == "" {
+		stream = C.rci_tls_connect(p, h, C.ushort(port), s, a)
+	} else {
+		stream = C.rci_tls_connect_with_ca(p, h, C.ushort(port), s, a, c)
+	}
+	if stream == nil {
+		return nil, lastError()
+	}
+	return stream, ""
+}
+
+func cTLSFree(stream cTls) { C.rci_tls_free(stream) }
+
+func cOptionKeys() string { return takeString(C.rci_option_keys()) }
+
+func cSessionOpen(profile, kind, url, optionsJSON string) (cSession, string) {
+	p, doneProfile := cstring(profile)
+	defer doneProfile()
+	k, doneKind := cstring(kind)
+	defer doneKind()
+	u, doneURL := cstring(url)
+	defer doneURL()
+	o, doneOptions := cstring(optionsJSON)
+	defer doneOptions()
+	handle := C.rci_session_open(p, k, u, o)
+	if handle == nil {
+		return nil, lastError()
+	}
+	return handle, ""
+}
+
+func cSessionSend(handle cSession, line string) string {
+	l, done := cstring(line)
+	defer done()
+	return takeString(C.rci_session_send(handle, l))
+}
+
+func cSessionSendNL(handle cSession, line string) string {
+	l, done := cstring(line)
+	defer done()
+	return takeString(C.rci_session_send_nl(handle, l))
+}
+
+func cSessionRecv(handle cSession, timeoutMs int64) string {
+	return takeString(C.rci_session_recv(handle, C.int64_t(timeoutMs)))
+}
+
+func cSessionTake(handle cSession, length uint32) string {
+	return takeString(C.rci_session_take(handle, C.uint32_t(length)))
+}
+
+func cSessionTakeLine(handle cSession) string { return takeString(C.rci_session_take_line(handle)) }
+
+func cSessionStartTLS(handle cSession, sni string) string {
+	s, done := cstring(sni)
+	defer done()
+	return takeString(C.rci_session_starttls(handle, s))
+}
+
+func cSessionClose(handle cSession) { C.rci_session_close(handle) }
+
+func cSessionTLSInfo(handle cSession) string {
+	// rci_tls_info takes an RciTlsStream; the ABI treats both opaque handles
+	// the same way, so the cast is the documented bridge.
+	return takeString(C.rci_tls_info((*C.RciTlsStream)(unsafe.Pointer(handle))))
 }
 
 // loadAt is Load for the cgo build: the symbols are linked at build time, so

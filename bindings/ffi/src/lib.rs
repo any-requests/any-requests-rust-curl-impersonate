@@ -9566,12 +9566,11 @@ pub extern "C" fn rci_session_take(session: *mut RciSession, length: u32) -> *mu
 #[no_mangle]
 pub extern "C" fn rci_session_take_line(session: *mut RciSession) -> *mut c_char {
     session_run!(session, |_session, channel| async move {
-        if channel.buffered() == 0 {
-            // One read, so a push that arrived in this socket read is
-            // answered; a close with nothing buffered is an empty chunk, not
-            // an error, since "nothing was pushed" is a valid answer.
-            let _ = channel.read_some().await.map_err(|error| error.to_string())?;
-        }
+        // Nothing is read from the socket, as the header promises: an empty
+        // chunk means nothing was pushed, and a take that waited on the peer
+        // would hang a caller that polls. The peer's push is taken by
+        // `rci_session_recv`; the second line of a reply `send` read is
+        // buffered here without a read.
         Ok(session_chunk(&channel.take_buffered()))
     })
 }

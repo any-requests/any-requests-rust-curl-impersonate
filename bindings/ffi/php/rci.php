@@ -1,6 +1,6 @@
 <?php
 /**
- * rust-curl-impersonate C ABI (ABI v10) binding for PHP 7.4+ FFI.
+ * rust-curl-impersonate C ABI (ABI v14) binding for PHP 7.4+ FFI.
  *
  *     require 'rci.php';
  *     $rci = new Rci('/path/to/librust_curl_impersonate_ffi.so');
@@ -10,12 +10,28 @@
  *     $client->close();
  *
  * PHP's FFI::cdef cannot parse the comments and #include lines in rci.h, so the
- * declarations below are an inline copy of the 31 prototypes. They are asserted
+ * declarations below are an inline copy of the 73 prototypes. They are asserted
  * against rci.h's function names by the binding's test suite, which is the
  * point: PHP is the one language where the declarations are hand-held.
  */
 
-const RCI_ABI_VERSION = 13;
+const RCI_ABI_VERSION = 14;
+
+/**
+ * The option keys this binding names in its own signatures and convenience
+ * arguments. The constructor reads rci_option_keys and refuses a key name the
+ * library no longer accepts, so a rename in the ABI is caught at load rather
+ * than as a silently ignored setting at request time.
+ */
+const RCI_NAMED_OPTION_KEYS = [
+    'timeout_ms', 'read_timeout_ms', 'local_address', 'follow_redirects',
+    'follow_safe', 'split_cookies', 'http1_only', 'no_system_proxy',
+    'default_headers', 'base_headers', 'ech_config', 'pool_max_idle_per_host',
+    'http2_pseudo_order', 'retry_delay_ms', 'proxies', 'proxy',
+];
+
+/** The protocols rci_session_open speaks. */
+const RCI_SESSION_KINDS = ['smtp', 'imap', 'pop3', 'ldap', 'mqtt', 'rtsp'];
 
 class RciError extends RuntimeException {}
 
@@ -290,6 +306,16 @@ class RciClient
         return $this->rci->text($this->rci->ffi->rci_client_profile($this->handle));
     }
 
+    /**
+     * The names this handle handed to the system resolver (rci_client_direct_queries,
+     * ABI 12). Empty when origin DNS was delegated or answered by a custom resolver.
+     */
+    public function directQueries(): array
+    {
+        $this->check();
+        return $this->rci->json($this->rci->ffi->rci_client_direct_queries($this->handle), 'direct_queries')['names'] ?? [];
+    }
+
     public function close(): void
     {
         if ($this->closed) {
@@ -369,8 +395,107 @@ class RciJob
     }
 }
 
+/**
+ * An open protocol conversation (rci_session_open, ABI 14). It keeps one
+ * socket across calls: an SMTP message loop, a paged IMAP search, a MQTT
+ * subscribe. The greeting is the first recv(), not the open.
+ */
+class RciSession
+{
+    /** @var Rci */
+    private $rci;
+    private $handle;
+    public $kind;
+    public $url;
+    private $closed = false;
+
+    public function __construct(Rci $rci, $handle, string $kind, string $url)
+    {
+        $this->rci = $rci;
+        $this->handle = $handle;
+        $this->kind = $kind;
+        $this->url = $url;
+    }
+
+    private function check(): void
+    {
+        if ($this->closed || $this->handle === null) {
+            throw new RciError('rci: session is closed');
+        }
+    }
+
+    /**
+     * Write one line and read the next line the server sends. A null line
+     * reads without writing: the reply to an earlier sendLine().
+     */
+    public function send(?string $line = null): array
+    {
+        $this->check();
+        return $this->rci->json($this->rci->ffi->rci_session_send($this->handle, $line), 'session_send');
+    }
+
+    /** Write one line without reading its reply (rci_session_send_nl). */
+    public function sendLine(string $line): array
+    {
+        $this->check();
+        return $this->rci->json($this->rci->ffi->rci_session_send_nl($this->handle, $line), 'session_send_nl');
+    }
+
+    /** The next bytes the server sends. -1 waits indefinitely, 0 only buffered. */
+    public function recv(int $timeoutMs = -1): array
+    {
+        $this->check();
+        return $this->rci->json($this->rci->ffi->rci_session_recv($this->handle, $timeoutMs), 'session_recv');
+    }
+
+    /** Exactly $length bytes, waiting for the rest of the frame; 0 answers what is held. */
+    public function take(int $length = 0): array
+    {
+        $this->check();
+        return $this->rci->json($this->rci->ffi->rci_session_take($this->handle, $length), 'session_take');
+    }
+
+    /** What the server pushed past the last consumed byte; nothing is read from the socket. */
+    public function takeLine(): array
+    {
+        $this->check();
+        return $this->rci->json($this->rci->ffi->rci_session_take_line($this->handle), 'session_take_line');
+    }
+
+    /** Upgrade a plain session to TLS in place with the protocol's own ask. */
+    public function startTls(?string $sni = null): array
+    {
+        $this->check();
+        return $this->rci->json($this->rci->ffi->rci_session_starttls($this->handle, $sni), 'session_starttls');
+    }
+
+    /** What this session's TLS channel negotiated (rci_tls_info, ABI 14). */
+    public function tlsInfo(): array
+    {
+        $this->check();
+        return $this->rci->json($this->rci->ffi->rci_tls_info($this->handle), 'tls_info');
+    }
+
+    /** A close_notify inside TLS, then the socket and the handle; a second close is a no-op. */
+    public function close(): void
+    {
+        if ($this->closed || $this->handle === null) {
+            return;
+        }
+        $this->rci->ffi->rci_session_close($this->handle);
+        $this->closed = true;
+        $this->handle = null;
+    }
+
+    public function __destruct()
+    {
+        $this->close();
+    }
+}
+
 class Rci
 {
+
     /** @var FFI */
     public $ffi;
     public $libraryPath;
@@ -386,6 +511,7 @@ class Rci
 typedef struct RciClient RciClient;
 typedef struct RciRequestJob RciRequestJob;
 typedef struct RciTlsStream RciTlsStream;
+typedef struct RciSession RciSession;
 typedef unsigned int uint32_t;
 typedef unsigned long size_t;
 typedef unsigned char uint8_t;
@@ -456,6 +582,29 @@ char *rci_protocol_run(const char *profile, const char *url, const char *action_
 const char *rci_last_error(void);
 char *rci_load_fingerprints(const char *json);
 void rci_string_free(char *text);
+
+char *rci_libraries(void);
+char *rci_library_records(const char *library);
+char *rci_library_version(const char *library, const char *version);
+RciClient *rci_client_new_from_pool(const char *library, const char *rule, const char *min_version, const char *max_version);
+char *rci_client_direct_queries(RciClient *handle);
+char *rci_provider_list(void);
+char *rci_provider_remove(const char *id);
+char *rci_provider_refresh(void);
+char *rci_provider_of(const char *name);
+
+char *rci_profile_install(const char *document);
+char *rci_profile_register(const char *name, const char *base);
+char *rci_profile_headers_after_negotiation(const char *profile, int64_t http3);
+char *rci_tls_info(RciTlsStream *stream);
+RciSession *rci_session_open(const char *profile, const char *kind, const char *url, const char *options_json);
+char *rci_session_send(RciSession *session, const char *line);
+char *rci_session_send_nl(RciSession *session, const char *line);
+char *rci_session_recv(RciSession *session, int64_t timeout_ms);
+char *rci_session_take(RciSession *session, uint32_t length);
+char *rci_session_take_line(RciSession *session);
+char *rci_session_starttls(RciSession *session, const char *sni);
+void rci_session_close(RciSession *session);
 C, $this->libraryPath);
 
         $this->abiVersion = $this->ffi->rci_version();
@@ -467,6 +616,36 @@ C, $this->libraryPath);
                 RCI_ABI_VERSION
             ));
         }
+        $this->checkOptionKeys();
+    }
+
+    /**
+     * Refuse to load when the library's `handle` option keys no longer include
+     * one this binding names. A rename in the ABI then fails here, at load, and
+     * not as a setting that is silently ignored on every request.
+     */
+    private function checkOptionKeys(): void
+    {
+        $known = array_flip($this->optionKeys()['handle'] ?? []);
+        $stale = [];
+        foreach (RCI_NAMED_OPTION_KEYS as $key) {
+            if (!isset($known[$key])) {
+                $stale[] = $key;
+            }
+        }
+        if ($stale !== []) {
+            throw new RciError(sprintf(
+                'this binding names %s, which the library (ABI %d) does not accept',
+                implode(', ', $stale),
+                $this->abiVersion
+            ));
+        }
+    }
+
+    /** The keys each entry point accepts (rci_option_keys, ABI 3). */
+    public function optionKeys(): array
+    {
+        return $this->json($this->ffi->rci_option_keys(), 'option_keys');
     }
 
     public static function libraryName(): string
@@ -624,6 +803,121 @@ C, $this->libraryPath);
     public function loadFingerprints(string $document): void
     {
         $this->json($this->ffi->rci_load_fingerprints($document), 'load_fingerprints');
+    }
+
+    // -- ABI 12: the library catalogue and the provider registry ---------------
+
+    /** Every request library the built-in records distinguish. */
+    public function libraries(): array
+    {
+        return $this->json($this->ffi->rci_libraries(), 'libraries')['libraries'] ?? [];
+    }
+
+    /** One library's catalogue: its versions and every entry that can name it. */
+    public function libraryRecords(string $library): array
+    {
+        return $this->json($this->ffi->rci_library_records($library), 'library_records');
+    }
+
+    /** The entry that covers one version of a library, and every capture of its shape. */
+    public function libraryVersion(string $library, string $version): array
+    {
+        return $this->json($this->ffi->rci_library_version($library, $version), 'library_version');
+    }
+
+    /**
+     * Create a client from a library's version pool. `$rule` is "newest",
+     * "random_shape", "random_version" or "fixed"; the bounds are optional.
+     * This handle shares nothing with other clients.
+     */
+    public function clientFromPool(string $library, string $rule = 'newest', ?string $minVersion = null, ?string $maxVersion = null): RciClient
+    {
+        $handle = $this->ffi->rci_client_new_from_pool($library, $rule, $minVersion, $maxVersion);
+        if ($handle === null) {
+            $message = $this->lastError();
+            throw new RciError($message !== '' ? $message : 'rci_client_new_from_pool returned NULL');
+        }
+        return new RciClient($this, $handle, $library);
+    }
+
+    /** Every registered provider, in registration order (rci_provider_list). */
+    public function providers(): array
+    {
+        return $this->json($this->ffi->rci_provider_list(), 'provider_list')['providers'] ?? [];
+    }
+
+    /** The provider whose records win $name right now, or {"error":...,"kind":"unknown_name"}. */
+    public function providerOf(string $name): array
+    {
+        return $this->json($this->ffi->rci_provider_of($name), 'provider_of');
+    }
+
+    /** Remove a run-time provider by its id; the embedded library answers "builtin_locked". */
+    public function removeProvider(string $id): void
+    {
+        $this->json($this->ffi->rci_provider_remove($id), 'provider_remove');
+    }
+
+    /** Reload every provider except the embedded library: {"refreshed":[...],"errors":[...]}. */
+    public function refreshProviders(): array
+    {
+        return $this->json($this->ffi->rci_provider_refresh(), 'provider_refresh');
+    }
+
+    // -- ABI 14: custom targets, negotiation, a protocol session ---------------
+
+    /** Install a caller-written profile record from a ProfileSpec JSON document. */
+    public function installProfile(string $document): array
+    {
+        return $this->json($this->ffi->rci_profile_install($document), 'profile_install');
+    }
+
+    /** Register $name as another way to select $base. */
+    public function registerProfile(string $name, string $base): array
+    {
+        return $this->json($this->ffi->rci_profile_register($name, $base), 'profile_register');
+    }
+
+    /**
+     * The header set a profile sends when a protocol is negotiated:
+     * {"http3":true|false,"headers":[[name,value],...]}. `$http3` asks for the
+     * QUIC field set; a profile without one falls back to the regular list.
+     */
+    public function profileHeadersAfterNegotiation(string $profile, bool $http3 = false): array
+    {
+        return $this->json(
+            $this->ffi->rci_profile_headers_after_negotiation($profile, $http3 ? 1 : 0),
+            'profile_headers_after_negotiation'
+        );
+    }
+
+    /** What a TLS stream from tls_connect() negotiated (rci_tls_info). */
+    public function tlsInfo($stream): array
+    {
+        return $this->json($this->ffi->rci_tls_info($stream), 'tls_info');
+    }
+
+    /**
+     * Open an SMTP/IMAP/POP3/LDAP/MQTT/RTSP session and keep it open. `$options`
+     * is ['sni' => ..., 'ca_pem' => ...] or []; the URL's scheme names the
+     * protocol and its TLS form. Nothing is read at open.
+     */
+    public function sessionOpen(string $profile, string $kind, string $url, array $options = []): RciSession
+    {
+        if (!in_array($kind, RCI_SESSION_KINDS, true)) {
+            throw new RciError('unknown session kind ' . $kind . '; one of ' . implode(', ', RCI_SESSION_KINDS));
+        }
+        $handle = $this->ffi->rci_session_open(
+            $profile,
+            $kind,
+            $url,
+            $options === [] ? null : json_encode($options)
+        );
+        if ($handle === null) {
+            $message = $this->lastError();
+            throw new RciError($message !== '' ? $message : 'rci_session_open returned NULL');
+        }
+        return new RciSession($this, $handle, $kind, $url);
     }
 
     public static function encodeOptions(array $options): ?string

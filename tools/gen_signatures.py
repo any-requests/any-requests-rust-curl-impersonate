@@ -142,6 +142,89 @@ def go_block(functions):
     return "\n".join(lines)
 
 
+GO = os.path.join(ROOT, "bindings", "ffi", "go", "cgo.go")
+
+
+def go_preamble(text):
+    """The `/* ... */` block above `import "C"` in a cgo file."""
+    start = text.find("/*")
+    end = text.find("*/", start)
+    if start < 0 or end < 0:
+        return ""
+    return text[start:end]
+
+
+def go_parameters(line):
+    """Split a C parameter list on its top-level commas (a callback parameter
+    carries its own parenthesis)."""
+    parts, depth, current = [], 0, ""
+    for char in line:
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        if char == "," and depth == 0:
+            parts.append(current)
+            current = ""
+        else:
+            current += char
+    parts.append(current)
+    return [part.strip() for part in parts if part.strip() and part.strip() != "void"]
+
+
+GO_EXTERN = re.compile(r"extern\s+([^;{}]*);")
+GO_EXTERN_NAME = re.compile(r"(rci_[a-z0-9_]+)\s*\(")
+
+
+def go_declarations(text):
+    """{name: arity} for every `extern` prototype in a cgo preamble.
+
+    The parenthesis is scanned with a depth counter because a callback
+    parameter (`long long (*read)(void *, char *, size_t)`) carries its own
+    pair, and a flattened match would swallow the next extern with it.
+    """
+    stage = go_preamble(text)
+    declarations = {}
+    for match in GO_EXTERN.finditer(stage):
+        declaration = match.group(1)
+        named = GO_EXTERN_NAME.search(declaration)
+        if not named:
+            continue
+        open_index = named.end() - 1
+        depth, index = 0, open_index
+        while index < len(declaration):
+            if declaration[index] == "(":
+                depth += 1
+            elif declaration[index] == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            index += 1
+        declarations[named.group(1)] = len(go_parameters(declaration[open_index + 1:index]))
+    return declarations
+
+
+def check_go(functions):
+    """The Go binding keeps its own spelling, so the comparison is the set of
+    declared functions and their arity — the two facts cgo itself needs."""
+    if not os.path.exists(GO):
+        return [f"{GO} is missing"]
+    declared = go_declarations(open(GO, encoding="utf-8").read())
+    wanted = {name: len(arguments) for _, name, arguments in functions}
+    problems = []
+    for name, arity in wanted.items():
+        if name not in declared:
+            problems.append(f"Go cgo.go does not declare {name}")
+        elif declared[name] != arity:
+            problems.append(
+                f"Go cgo.go declares {name} with {declared[name]} arguments, rci.h has {arity}"
+            )
+    for name in declared:
+        if name not in wanted:
+            problems.append(f"Go cgo.go declares {name}, which rci.h does not")
+    return problems
+
+
 # -- main -----------------------------------------------------------------
 
 
@@ -168,12 +251,13 @@ def main():
     if args.go:
         print(go_block(functions))
     if args.check:
-        problems = check_java(functions)
+        problems = check_java(functions) + check_go(functions)
         if problems:
             print("\n".join(problems), file=sys.stderr)
             sys.exit(1)
         print(f"rci.h and {os.path.relpath(JAVA, ROOT)} agree on "
-              f"{len(functions)} functions")
+              f"{len(functions)} functions; {os.path.relpath(GO, ROOT)} agrees on "
+              f"{len(go_declarations(open(GO, encoding='utf-8').read()))}")
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ const LIB_NAMES = {
   win32: 'rust_curl_impersonate_ffi.dll',
   linux: 'librust_curl_impersonate_ffi.so',
 };
-const ABI_VERSION = 13;
+const ABI_VERSION = 14;
 
 function libraryName() {
   return LIB_NAMES[process.platform] || LIB_NAMES.linux;
@@ -66,7 +66,7 @@ function resolveLibrary(explicit) {
   );
 }
 
-// The 50 declarations, exactly as rci.h declares them. `char *` returns are
+// The 73 declarations, exactly as rci.h declares them. `char *` returns are
 // declared `void *` so koffi hands back the raw pointer; declaring them `char *`
 // would let koffi copy and drop it, and rci_string_free would then free memory
 // the library never allocated for us.
@@ -125,7 +125,44 @@ const DECLARATIONS = {
   rci_last_error: ['const char *', []],
   rci_load_fingerprints: ['void *', ['const char *']],
   rci_string_free: ['void', ['void *']],
+  // ABI 12: the library catalogue and the provider registry.
+  rci_libraries: ['void *', []],
+  rci_library_records: ['void *', ['const char *']],
+  rci_library_version: ['void *', ['const char *', 'const char *']],
+  rci_client_new_from_pool: ['void *', ['const char *', 'const char *', 'const char *', 'const char *']],
+  rci_client_direct_queries: ['void *', ['void *']],
+  rci_provider_list: ['void *', []],
+  rci_provider_remove: ['void *', ['const char *']],
+  rci_provider_refresh: ['void *', []],
+  rci_provider_of: ['void *', ['const char *']],
+  // ABI 14: custom targets, the protocol session, and the negotiated TLS
+  // facts. RciSession is an opaque pointer here, as RciClient already is.
+  rci_profile_install: ['void *', ['const char *']],
+  rci_profile_register: ['void *', ['const char *', 'const char *']],
+  rci_profile_headers_after_negotiation: ['void *', ['const char *', 'int64_t']],
+  rci_tls_info: ['void *', ['void *']],
+  rci_session_open: ['void *', ['const char *', 'const char *', 'const char *', 'const char *']],
+  rci_session_send: ['void *', ['void *', 'const char *']],
+  rci_session_send_nl: ['void *', ['void *', 'const char *']],
+  rci_session_recv: ['void *', ['void *', 'int64_t']],
+  rci_session_take: ['void *', ['void *', 'uint32_t']],
+  rci_session_take_line: ['void *', ['void *']],
+  rci_session_starttls: ['void *', ['void *', 'const char *']],
+  rci_session_close: ['void', ['void *']],
 };
+
+// NAMED_OPTION_KEYS is what the typed fields in encodeOptions spell. The
+// constructor checks them against rci_option_keys once, so a key the library
+// stops accepting fails at load rather than at the first request that uses it.
+const NAMED_OPTION_KEYS = [
+  'timeout_ms', 'read_timeout_ms', 'local_address', 'follow_redirects',
+  'follow_safe', 'split_cookies', 'http1_only', 'no_system_proxy',
+  'default_headers', 'base_headers', 'ech_config', 'pool_max_idle_per_host',
+  'http2_pseudo_order', 'retry_delay_ms', 'proxies', 'proxy',
+];
+
+// SESSION_KINDS are the protocols rci_session_open speaks.
+const SESSION_KINDS = ['smtp', 'imap', 'pop3', 'ldap', 'mqtt', 'rtsp'];
 
 class Rci {
   constructor(ffi, library, libraryPath) {
@@ -140,6 +177,26 @@ class Rci {
       throw new Error(`library at ${libraryPath} reports ABI ${version}, this binding needs >= ${ABI_VERSION}`);
     }
     this.abiVersion = version;
+    this.checkOptionKeys();
+  }
+
+  // checkOptionKeys reads rci_option_keys once and fails on a named key the
+  // library no longer accepts. Without it the stale key would be copied through
+  // encodeOptions and only the library would complain, at the first request.
+  checkOptionKeys() {
+    const known = new Set(this.optionKeys().handle || []);
+    const stale = NAMED_OPTION_KEYS.filter((key) => !known.has(key));
+    if (stale.length) {
+      throw new Error(
+        `this binding names ${stale.join(', ')}, which the library (ABI ${this.abiVersion}) does not accept`,
+      );
+    }
+  }
+
+  // optionKeys is rci_option_keys: the keys each entry point accepts. `handle`
+  // is what client() reads, `request` what the options-carrying requests read.
+  optionKeys() {
+    return this.decodeJSON(this.fn.rci_option_keys(), 'option_keys');
   }
 
   // formBoundary is rci_form_boundary: the multipart boundary a profile's
@@ -248,6 +305,212 @@ class Rci {
   loadFingerprints(document) {
     this.decodeJSON(this.fn.rci_load_fingerprints(document), 'load_fingerprints');
     return true;
+  }
+
+  // libraries is rci_libraries: every request library the records
+  // distinguish, for a caller that filters by stack rather than by name.
+  libraries() {
+    return this.decodeJSON(this.fn.rci_libraries(), 'libraries').libraries;
+  }
+
+  // libraryRecords is rci_library_records: one library's versions and the
+  // entries that can name each of them, newest first.
+  libraryRecords(library) {
+    return this.decodeJSON(this.fn.rci_library_records(library), 'library_records');
+  }
+
+  // libraryVersion is rci_library_version: the entry covering one version
+  // and every capture sharing its ClientHello.
+  libraryVersion(library, version) {
+    return this.decodeJSON(this.fn.rci_library_version(library, version), 'library_version');
+  }
+
+  // providers is rci_provider_list: every registered provider, in
+  // registration order, with the names each takes over.
+  providers() {
+    return this.decodeJSON(this.fn.rci_provider_list(), 'provider_list').providers;
+  }
+
+  // providerOf is rci_provider_of: which provider's record wins `name` now.
+  providerOf(name) {
+    return this.decodeJSON(this.fn.rci_provider_of(name), 'provider_of');
+  }
+
+  // removeProvider is rci_provider_remove: undo a run-time registration by
+  // the id providers() reported.
+  removeProvider(id) {
+    this.decodeJSON(this.fn.rci_provider_remove(id), 'provider_remove');
+  }
+
+  // refreshProviders is rci_provider_refresh: reload every provider except
+  // the embedded library, keeping a failing one's previous records.
+  refreshProviders() {
+    return this.decodeJSON(this.fn.rci_provider_refresh(), 'provider_refresh');
+  }
+
+  // clientFromPool is rci_client_new_from_pool: a handle picked out of a
+  // library's versions. `rule` is newest/random_shape/random_version/fixed;
+  // minVersion and maxVersion are null for no bound.
+  clientFromPool(library, rule = 'newest', minVersion = null, maxVersion = null) {
+    const handle = this.fn.rci_client_new_from_pool(library, rule, minVersion, maxVersion);
+    if (!handle) {
+      throw new Error(this.errorText() || 'rci_client_new_from_pool returned NULL');
+    }
+    return new Client(this, handle, library);
+  }
+
+  // installProfile is rci_profile_install: a caller-written ProfileSpec
+  // document, selectable with client() immediately. Returns the record.
+  installProfile(document) {
+    return this.decodeJSON(this.fn.rci_profile_install(document), 'profile_install');
+  }
+
+  // registerProfile is rci_profile_register: `name` becomes another way to
+  // select `base`, without copying the capture.
+  registerProfile(name, base) {
+    this.decodeJSON(this.fn.rci_profile_register(name, base), 'profile_register');
+  }
+
+  // profileHeadersAfterNegotiation is rci_profile_headers_after_negotiation:
+  // the header set a profile sends once a protocol is negotiated. `http3`
+  // asks for the HTTP/3 list; the reply's http3 field says whether it got one.
+  profileHeadersAfterNegotiation(profile, http3 = false) {
+    return this.decodeJSON(
+      this.fn.rci_profile_headers_after_negotiation(profile, http3 ? 1 : 0),
+      'profile_headers_after_negotiation',
+    );
+  }
+
+  // sessionOpen is rci_session_open: an SMTP/IMAP/POP3/LDAP/MQTT/RTSP
+  // conversation kept open across calls. `options` is {sni, caPem} or null;
+  // nothing is read at open, the greeting is the first recv().
+  sessionOpen(profile, kind, url, options = null) {
+    if (!SESSION_KINDS.includes(kind)) {
+      throw new Error(`unknown session kind ${kind}; one of ${SESSION_KINDS.join(', ')}`);
+    }
+    let encoded = null;
+    if (options) {
+      const payload = encodeSessionOptions(options);
+      if (Object.keys(payload).length) encoded = JSON.stringify(payload);
+    }
+    const handle = this.fn.rci_session_open(profile, kind, url, encoded);
+    if (!handle) {
+      throw new Error(this.errorText() || 'rci_session_open returned NULL');
+    }
+    return new Session(this, handle, kind, url);
+  }
+
+  // tlsInfo is rci_tls_info: what a TLS stream's handshake negotiated. `stream`
+  // is a pointer from rci_tls_connect, or a Session that upgraded with
+  // starttls(); both are RciTlsStream-compatible on the wire.
+  tlsInfo(stream) {
+    const handle = stream instanceof Session ? stream.handle : stream;
+    return this.decodeJSON(this.fn.rci_tls_info(handle), 'tls_info');
+  }
+
+  // tlsConnect is rci_tls_connect: a bare TCP socket carrying the profile's
+  // TLS handshake. `alpn` is a list or null for the profile's own one; caPem
+  // (PEM text) adds trust roots. Free it with tlsFree.
+  tlsConnect(profile, host, port, sni = null, alpn = null, caPem = null) {
+    let handle;
+    if (caPem) {
+      handle = this.fn.rci_tls_connect_with_ca(
+        profile, host, port, sni || host, alpn ? JSON.stringify(alpn) : null, caPem,
+      );
+    } else {
+      handle = this.fn.rci_tls_connect(profile, host, port, sni || host, alpn ? JSON.stringify(alpn) : null);
+    }
+    if (!handle) throw new Error(this.errorText() || 'rci_tls_connect returned NULL');
+    return handle;
+  }
+
+  // tlsFree is rci_tls_free: a null pointer is a no-op.
+  tlsFree(stream) {
+    const handle = stream instanceof Session ? stream.handle : stream;
+    if (handle) this.fn.rci_tls_free(handle);
+  }
+}
+
+// encodeSessionOptions maps a session's camelCase options to the ABI's keys.
+// Any other key is copied through unchanged (snake_case, as rci.h spells it),
+// so the library — not this binding — is the one that rejects an unknown key.
+function encodeSessionOptions(options) {
+  const payload = {};
+  for (const [key, value] of Object.entries(options)) {
+    if (value === undefined) continue;
+    if (key === 'caPem') payload.ca_pem = value;
+    else payload[key] = value;
+  }
+  return payload;
+}
+
+// Session is an open protocol conversation (rci_session_open, ABI 14).
+class Session {
+  constructor(rci, handle, kind, url) {
+    this.rci = rci;
+    this.handle = handle;
+    this.kind = kind;
+    this.url = url;
+    this.closed = false;
+  }
+
+  check() {
+    if (this.closed || !this.handle) throw new Error('rci: session is closed');
+  }
+
+  // send is rci_session_send: write one line and read the next one. line null
+  // reads without writing (the reply to an earlier sendLine()).
+  send(line = null) {
+    this.check();
+    return this.rci.decodeJSON(this.rci.fn.rci_session_send(this.handle, line), 'session_send');
+  }
+
+  // sendLine is rci_session_send_nl: write one line without reading its reply.
+  sendLine(line) {
+    this.check();
+    return this.rci.decodeJSON(this.rci.fn.rci_session_send_nl(this.handle, line), 'session_send_nl');
+  }
+
+  // recv is rci_session_recv: the next bytes the server sends, whatever they
+  // are. timeoutMs -1 waits indefinitely, 0 returns only what is buffered.
+  recv(timeoutMs = -1) {
+    this.check();
+    return this.rci.decodeJSON(this.rci.fn.rci_session_recv(this.handle, timeoutMs), 'session_recv');
+  }
+
+  // take is rci_session_take: exactly length bytes, waiting for the rest of
+  // the frame; 0 answers with what the channel holds right now.
+  take(length) {
+    this.check();
+    return this.rci.decodeJSON(this.rci.fn.rci_session_take(this.handle, length), 'session_take');
+  }
+
+  // takeLine is rci_session_take_line: what the server pushed past the last
+  // consumed byte, terminators intact. Nothing is read from the socket.
+  takeLine() {
+    this.check();
+    return this.rci.decodeJSON(this.rci.fn.rci_session_take_line(this.handle), 'session_take_line');
+  }
+
+  // starttls is rci_session_starttls: upgrade a plain session in place with
+  // the protocol's own ask. A refusal leaves the session plain and usable.
+  starttls(sni = null) {
+    this.check();
+    return this.rci.decodeJSON(this.rci.fn.rci_session_starttls(this.handle, sni), 'session_starttls');
+  }
+
+  // tlsInfo is rci_tls_info for this session's TLS channel (ABI 14).
+  tlsInfo() {
+    this.check();
+    return this.rci.decodeJSON(this.rci.fn.rci_tls_info(this.handle), 'tls_info');
+  }
+
+  // close is rci_session_close: a close_notify inside TLS, then the socket.
+  close() {
+    if (this.closed || !this.handle) return;
+    this.rci.fn.rci_session_close(this.handle);
+    this.closed = true;
+    this.handle = null;
   }
 }
 
@@ -611,4 +874,7 @@ function keepAlive(value) {
   }
 }
 
-module.exports = { Rci, Client, Job, WebSocket, ABI_VERSION, libraryName, resolveLibrary, candidatePaths };
+module.exports = {
+  Rci, Client, Job, WebSocket, Session, SESSION_KINDS, NAMED_OPTION_KEYS,
+  ABI_VERSION, libraryName, resolveLibrary, candidatePaths,
+};

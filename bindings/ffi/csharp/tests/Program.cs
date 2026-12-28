@@ -56,14 +56,18 @@ namespace RciTests
         private static int Main()
         {
             // -- 1. declarations against rci.h ---------------------------------
+            // The test project runs from bindings/ffi/csharp/tests, so the header
+            // that ships with the library is two levels up.
             var headerPath = Environment.GetEnvironmentVariable("RCI_HEADER")
-                             ?? Path.Combine("..", "rci.h");
+                             ?? (File.Exists(Path.Combine("..", "..", "rci.h"))
+                                 ? Path.Combine("..", "..", "rci.h")
+                                 : Path.Combine("..", "rci.h"));
             if (File.Exists(headerPath))
             {
                 var header = File.ReadAllText(headerPath);
                 var declared = Regex.Matches(header, @"rci_[a-z0-9_]+(?=\()")
                     .Select(match => match.Value).Distinct().ToList();
-                var binding = File.ReadAllText("Rci.cs");
+                var binding = File.ReadAllText(Path.Combine("..", "Rci.cs"));
                 // The binding binds with dlsym, so names are string literals
                 // passed to Function("..."); collect them straight from the
                 // source instead of trying to match both declaration shapes.
@@ -71,10 +75,11 @@ namespace RciTests
                     .Select(match => match.Value)
                     .Where(name => binding.Contains($"Function(\"{name}\")"))
                     .Distinct().ToList();
-                Check("51 functions are imported",
+                Check("the header's functions are all imported",
                       declared.Except(bound).Any() == false,
                       string.Join(", ", declared.Except(bound)));
-                Check("rci.h exposes 51 functions", declared.Count == 51, declared.Count.ToString());
+                Check("73 functions are imported", declared.Except(bound).Any() == false && declared.Count == 73, declared.Count.ToString());
+                Check("rci.h exposes 73 functions", declared.Count == 73, declared.Count.ToString());
             }
             else
             {
@@ -279,7 +284,106 @@ namespace RciTests
                 Expect<RciException>("an unbuildable record is rejected", "NO_CIPHER_MATCH", () =>
                     library.LoadFingerprints("[{\"name\":\"csharp_bad\",\"tls\":{\"ciphers\":\"NOT_A_CIPHER\"}}]"));
 
-                // -- optional network check ----------------------------------
+                // -- the named keys survive the ABI (rci_option_keys) ---------
+                var keys = library.OptionKeys();
+                Check("the handle option keys are readable",
+                      keys.ContainsKey("handle") && keys["handle"].ValueKind == JsonValueKind.Array,
+                      string.Join(", ", keys.Keys));
+                var known = keys["handle"].EnumerateArray().Select(k => k.GetString()).ToHashSet();
+                var stale = NamedOptionKeys.All.Where(k => !known.Contains(k)).ToList();
+                Check("every named option key is one the library accepts", stale.Count == 0, string.Join(", ", stale));
+                Check("the handle table names over 90 keys", known.Count >= 90, known.Count.ToString());
+
+                // -- ABI 12: the catalogue and the provider registry ----------
+                Check("libraries are enumerated", library.Libraries().Contains("webkit"));
+                var records = library.LibraryRecords("webkit");
+                Check("a library catalogues its versions", records["versions"].GetArrayLength() > 0);
+                var cover = library.LibraryVersion("webkit", "26.0");
+                Check("a version resolves to its entry", cover["name"].GetString() == "ios_safari26",
+                      cover["name"].ToString());
+                Expect<RciException>("an unknown library is refused", "unknown_library",
+                    () => library.LibraryRecords("no-such-library"));
+                using (var pooled = library.ClientFromPool("webkit", "newest"))
+                {
+                    Check("a pooled client names a profile", pooled.WireProfile().Length > 0, pooled.WireProfile());
+                }
+                var providers = library.Providers();
+                Check("the embedded provider is first", providers[0]["id"].GetString() == "builtin");
+                Check("provider_of names the builtin library for a family",
+                      library.ProviderOf("chrome")["id"].GetString() == "builtin");
+                Check("refresh reports a list",
+                      library.RefreshProviders()["refreshed"].ValueKind == JsonValueKind.Array);
+                // The earlier `client` was disposed on purpose; this one is live.
+                using (var queried = library.Client("chrome150"))
+                {
+                    Check("a direct DNS lookup is reportable", queried.DirectQueries().Count >= 0);
+                }
+
+                // -- ABI 14: custom targets, negotiation ----------------------
+                var installed = library.InstallProfile(
+                    JsonSerializer.Serialize(new Dictionary<string, object>
+                    {
+                        ["name"] = "csharp_installed",
+                        ["cipher_list"] = "ECDHE-RSA-AES128-GCM-SHA256",
+                    }));
+                Check("installProfile answers the record", installed["name"].GetString() == "csharp_installed",
+                      installed["name"].ToString());
+                Check("an installed record is selectable", library.ProfileInfo("csharp_installed")["wire"].GetString() == "csharp_installed");
+                Expect<RciException>("a built-in name is refused", "built-in",
+                    () => library.InstallProfile("{\"name\":\"chrome150\"}"));
+                var alias = library.RegisterProfile("csharp_alias", "csharp_installed");
+                Check("registerProfile answers the alias", alias["name"].GetString() == "csharp_alias");
+                var negotiated = library.ProfileHeadersAfterNegotiation("chrome150", http3: true);
+                Check("the negotiated header set names http3", negotiated["http3"].GetBoolean());
+                Check("the negotiated header set has headers", negotiated["headers"].GetArrayLength() > 0);
+                Expect<RciException>("an unknown profile has no header set", "unknown profile",
+                    () => library.ProfileHeadersAfterNegotiation("no-such-profile"));
+
+                // -- Options: the newly named fields reach the library --------
+                using (var named = library.Client("chrome150", new Options
+                       {
+                           ReadTimeoutMs = 7000,
+                           LocalAddress = "127.0.0.1",
+                           RetryDelayMs = 250,
+                           Extra = new Dictionary<string, object?> { ["http2_pseudo_order"] = "m,a,s,p" },
+                       }))
+                {
+                    var options = JsonDocument.Parse(named.Options()).RootElement;
+                    var namedOptions = options.GetProperty("options");
+                    Check("a named read timeout reaches the library", namedOptions.GetProperty("read_timeout_ms").GetInt64() == 7000,
+                          namedOptions.ToString());
+                    Check("a named local address reaches the library", namedOptions.GetProperty("local_address").GetString() == "127.0.0.1",
+                          namedOptions.ToString());
+                    Check("a named retry delay reaches the library", namedOptions.GetProperty("retry_delay_ms").GetInt64() == 250,
+                          namedOptions.ToString());
+                    Check("Extra passes http2_pseudo_order through", namedOptions.TryGetProperty("http2_pseudo_order", out _),
+                          namedOptions.ToString());
+                }
+
+                // -- ABI 14: a protocol session ------------------------------
+                var port = SmtpFixture.Start();
+                using (var session = library.SessionOpen("chrome150", "smtp", $"smtp://127.0.0.1:{port}", sni: "localhost"))
+                {
+                    var greeting = session.Recv(-1);
+                    Check("the session greeting is the first recv", greeting["text"].GetString() == "220 lab ESMTP\r\n",
+                          greeting["text"].ToString());
+                    var ehloReply = session.Send("EHLO localhost");
+                    Check("send reads the first line of a multi-line reply",
+                          ehloReply["line"].GetString()!.StartsWith("250-"), ehloReply["line"].ToString());
+                    var pushed = session.TakeLine();
+                    Check("takeLine reports the pushed second line", pushed["text"].GetString() == "250 OK\r\n",
+                          pushed["text"].ToString());
+                    var noop = session.Send("NOOP");
+                    Check("send reads the single-line reply", noop["line"].GetString() == "250 ok", noop["line"].ToString());
+                    Check("recv(0) does not block on an idle peer", session.Recv(0)["length"].GetInt64() == 0);
+                    Check("take(0) answers what is buffered", session.Take(0)["length"].GetInt64() == 0);
+                    session.Send("QUIT");
+                }
+                Expect<RciException>("a kind the scheme does not speak is refused", "does not speak",
+                    () => library.SessionOpen("chrome150", "imap", "smtp://127.0.0.1:1"));
+                Expect<RciException>("an unknown session kind is refused", "unknown session kind",
+                    () => library.SessionOpen("chrome150", "smtp2", "smtp://127.0.0.1:1"));
+
                 if (Environment.GetEnvironmentVariable("CSHARP_NETWORK") is not null)
                 {
                     using var http1 = library.Client("chrome150", new Options { Http1Only = true });
@@ -301,5 +405,49 @@ namespace RciTests
             return Failures.Count == 0 ? 0 : 1;
         }
 
+    }
+
+    /// <summary>
+    /// A one-connection SMTP server in its own thread. rci_session_open connects
+    /// synchronously, so the accepting socket cannot live on the calling thread
+    /// without deadlocking.
+    /// </summary>
+    internal static class SmtpFixture
+    {
+        public static int Start()
+        {
+            var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            listener.Start();
+            var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+            var thread = new System.Threading.Thread(() =>
+            {
+                try
+                {
+                    using var socket = listener.AcceptTcpClient();
+                    using var stream = socket.GetStream();
+                    void Write(string line)
+                    {
+                        var bytes = System.Text.Encoding.ASCII.GetBytes(line + "\r\n");
+                        stream.Write(bytes, 0, bytes.Length);
+                        stream.Flush();
+                    }
+                    Write("220 lab ESMTP");
+                    using var reader = new System.IO.StreamReader(stream, System.Text.Encoding.ASCII, false, 1024, leaveOpen: true);
+                    string? line;
+                    while ((line = reader.ReadLine()) is not null)
+                    {
+                        if (line == "EHLO localhost") { Write("250-lab"); Write("250 OK"); }
+                        else if (line == "QUIT") { Write("221 bye"); break; }
+                        else Write("250 ok");
+                    }
+                }
+                catch (Exception)
+                {
+                    // The listener is closed when the test finishes; the thread ends there.
+                }
+            }) { IsBackground = true };
+            thread.Start();
+            return port;
+        }
     }
 }

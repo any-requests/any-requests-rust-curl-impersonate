@@ -5,6 +5,7 @@ package rci
 import (
 	"encoding/base64"
 	"fmt"
+	"strings"
 	"sync"
 )
 
@@ -791,6 +792,539 @@ func LoadFingerprints(document string) error {
 	return nil
 }
 
+// -- ABI 12: the request-library catalogue, the provider registry ----------
+
+// Libraries is rci_libraries: every request-library name the built-in
+// records distinguish ({"libraries":[...]}).
+func Libraries() ([]string, error) {
+	var reply struct {
+		Libraries []string `json:"libraries"`
+	}
+	text := cLibraries()
+	if err := jsonUnmarshal(text, &reply); err != nil {
+		return nil, fmt.Errorf("libraries: %w (%s)", err, text)
+	}
+	if message, ok := errorField(text); ok {
+		return nil, fmt.Errorf("%s", message)
+	}
+	return reply.Libraries, nil
+}
+
+// LibraryRecord is one entry in a library's catalogue: the name a client
+// selects and the library version it stands for.
+type LibraryRecord struct {
+	Name     string `json:"name"`
+	Version  string `json:"version"`
+	Library  string `json:"library"`
+	IsPreset bool   `json:"preset"`
+}
+
+// LibraryCatalogue is rci_library_records: every version a library was
+// captured at and every entry that can name it.
+type LibraryCatalogue struct {
+	Library  string          `json:"library"`
+	Versions []string        `json:"versions"`
+	Entries  []LibraryRecord `json:"entries"`
+}
+
+// LibraryRecords is rci_library_records for one library.
+func LibraryRecords(library string) (*LibraryCatalogue, error) {
+	text := cLibraryRecords(library)
+	var reply map[string]any
+	if err := jsonUnmarshal(text, &reply); err != nil {
+		return nil, fmt.Errorf("library_records: %w (%s)", err, text)
+	}
+	if message, ok := reply["error"].(string); ok {
+		return nil, fmt.Errorf("%s", message)
+	}
+	var catalogue LibraryCatalogue
+	if err := jsonUnmarshal(text, &catalogue); err != nil {
+		return nil, err
+	}
+	return &catalogue, nil
+}
+
+// LibraryVersionCover is rci_library_version: the entry that covers one
+// version of a library, and every capture sharing its ClientHello. A version
+// no capture covers reports an empty Name and no covering versions.
+type LibraryVersionCover struct {
+	Library          string   `json:"library"`
+	Version          string   `json:"version"`
+	Name             *string  `json:"name"`
+	CoveringVersions []string `json:"covering_versions"`
+	Wire             bool     `json:"wire"`
+}
+
+// LibraryVersion is rci_library_version for one (library, version) pair.
+func LibraryVersion(library, version string) (*LibraryVersionCover, error) {
+	text := cLibraryVersion(library, version)
+	var reply map[string]any
+	if err := jsonUnmarshal(text, &reply); err != nil {
+		return nil, fmt.Errorf("library_version: %w (%s)", err, text)
+	}
+	if message, ok := reply["error"].(string); ok {
+		return nil, fmt.Errorf("%s", message)
+	}
+	var cover LibraryVersionCover
+	if err := jsonUnmarshal(text, &cover); err != nil {
+		return nil, err
+	}
+	return &cover, nil
+}
+
+// PoolRule is the rci_client_new_from_pool selection rule.
+type PoolRule string
+
+const (
+	// PoolNewest picks the newest entry.
+	PoolNewest PoolRule = "newest"
+	// PoolRandomShape is uniform over distinct ClientHellos.
+	PoolRandomShape PoolRule = "random_shape"
+	// PoolRandomVersion is uniform over captures.
+	PoolRandomVersion PoolRule = "random_version"
+	// PoolFixed behaves like PoolNewest.
+	PoolFixed PoolRule = "fixed"
+)
+
+// NewClientFromPool is rci_client_new_from_pool: a handle picked out of a
+// library's versions. minVersion/maxVersion are "" for no bound.
+func NewClientFromPool(library string, rule PoolRule, minVersion, maxVersion string) (*Client, error) {
+	handle, message := cClientNewFromPool(library, string(rule), minVersion, maxVersion)
+	if handle == nil {
+		if message == "" {
+			message = "rci_client_new_from_pool returned NULL"
+		}
+		return nil, fmt.Errorf("%s", message)
+	}
+	return &Client{handle: handle, profile: library}, nil
+}
+
+// DirectQueries is rci_client_direct_queries: the ClientHello settings behind
+// exactly `count` fresh connections this handle's profile sends.
+func (c *Client) DirectQueries(count int) (map[string]any, error) {
+	if err := c.check(); err != nil {
+		return nil, err
+	}
+	text := cClientDirectQueries(c.handle)
+	var reply map[string]any
+	if err := jsonUnmarshal(text, &reply); err != nil {
+		return nil, fmt.Errorf("client_direct_queries: %w (%s)", err, text)
+	}
+	if message, ok := reply["error"].(string); ok {
+		return nil, fmt.Errorf("%s", message)
+	}
+	reply["count"] = count
+	return reply, nil
+}
+
+// Provider is one entry in the provider registry.
+type Provider struct {
+	ID          string   `json:"id"`
+	Description string   `json:"description"`
+	Priority    int      `json:"priority"`
+	Records     int      `json:"records"`
+	Overrides   []string `json:"overrides"`
+}
+
+// Providers is rci_provider_list: every registered provider, in registration
+// order, with the names each takes over from a lower-priority one.
+func Providers() ([]Provider, error) {
+	text := cProviderList()
+	var reply struct {
+		Providers []Provider `json:"providers"`
+	}
+	if err := jsonUnmarshal(text, &reply); err != nil {
+		return nil, fmt.Errorf("provider_list: %w (%s)", err, text)
+	}
+	if message, ok := errorField(text); ok {
+		return nil, fmt.Errorf("%s", message)
+	}
+	return reply.Providers, nil
+}
+
+// ProviderOf is rci_provider_of: which provider's record wins `name` right now.
+func ProviderOf(name string) (*Provider, error) {
+	text := cProviderOf(name)
+	var reply map[string]any
+	if err := jsonUnmarshal(text, &reply); err != nil {
+		return nil, fmt.Errorf("provider_of: %w (%s)", err, text)
+	}
+	if message, ok := reply["error"].(string); ok {
+		return nil, fmt.Errorf("%s", message)
+	}
+	var provider Provider
+	if err := jsonUnmarshal(text, &provider); err != nil {
+		return nil, err
+	}
+	return &provider, nil
+}
+
+// ProviderRemove is rci_provider_remove: drop a provider by the id
+// LoadFingerprints reported and rebuild the merged view.
+func ProviderRemove(id string) error {
+	return replyObject(cProviderRemove(id), "provider_remove")
+}
+
+// ProviderRefreshError names a provider whose reload failed.
+type ProviderRefreshError struct {
+	ID    string `json:"id"`
+	Error string `json:"error"`
+}
+
+// ProviderRefreshResult is rci_provider_refresh.
+type ProviderRefreshResult struct {
+	Refreshed []string               `json:"refreshed"`
+	Errors    []ProviderRefreshError `json:"errors"`
+}
+
+// ProviderRefresh is rci_provider_refresh: reload every provider but the
+// embedded library. A provider that fails keeps its previous records.
+func ProviderRefresh() (*ProviderRefreshResult, error) {
+	text := cProviderRefresh()
+	var reply map[string]any
+	if err := jsonUnmarshal(text, &reply); err != nil {
+		return nil, fmt.Errorf("provider_refresh: %w (%s)", err, text)
+	}
+	if message, ok := reply["error"].(string); ok {
+		return nil, fmt.Errorf("%s", message)
+	}
+	var result ProviderRefreshResult
+	if err := jsonUnmarshal(text, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// -- ABI 14: caller-written records, the negotiated header set -------------
+
+// InstallProfile is rci_profile_install: a caller-written record, selectable
+// with NewClient immediately. Returns the installed record.
+func InstallProfile(document string) (*ProfileInfo, error) {
+	text := cInstallProfile(document)
+	var reply map[string]any
+	if err := jsonUnmarshal(text, &reply); err != nil {
+		return nil, fmt.Errorf("install_profile: %w (%s)", err, text)
+	}
+	if message, ok := reply["error"].(string); ok {
+		return nil, fmt.Errorf("%s", message)
+	}
+	var info ProfileInfo
+	if err := jsonUnmarshal(text, &info); err != nil {
+		return nil, err
+	}
+	return &info, nil
+}
+
+// RegisterProfile is rci_profile_register: `name` becomes another way to
+// select `base`, without copying the capture.
+func RegisterProfile(name, base string) error {
+	return replyObject(cRegisterProfile(name, base), "register_profile")
+}
+
+// NegotiatedHeaders is rci_profile_headers_after_negotiation: the header set
+// a profile sends once a protocol is negotiated. `http3` asks for the HTTP/3
+// list; the reply's Http3 field says whether it got one.
+type NegotiatedHeaders struct {
+	HTTP3   bool        `json:"http3"`
+	Headers [][2]string `json:"headers"`
+}
+
+// ProfileHeadersAfterNegotiation is rci_profile_headers_after_negotiation.
+func ProfileHeadersAfterNegotiation(profile string, http3 bool) (*NegotiatedHeaders, error) {
+	text := cProfileHeadersAfterNegotiation(profile, http3)
+	var reply map[string]any
+	if err := jsonUnmarshal(text, &reply); err != nil {
+		return nil, fmt.Errorf("profile_headers_after_negotiation: %w (%s)", err, text)
+	}
+	if message, ok := reply["error"].(string); ok {
+		return nil, fmt.Errorf("%s", message)
+	}
+	var headers NegotiatedHeaders
+	if err := jsonUnmarshal(text, &headers); err != nil {
+		return nil, err
+	}
+	return &headers, nil
+}
+
+// replyObject decodes the "{} means success, {"error":...} means failure"
+// shape the mutating entries share and returns only the error.
+func replyObject(text, label string) error {
+	var reply map[string]any
+	if err := jsonUnmarshal(text, &reply); err != nil {
+		return fmt.Errorf("%s: %w (%s)", label, err, text)
+	}
+	if message, ok := reply["error"].(string); ok {
+		return fmt.Errorf("%s", message)
+	}
+	return nil
+}
+
+// TLSStream is a bare TCP socket carrying the profile's TLS handshake
+// (rci_tls_connect, ABI 6). It speaks a protocol this library does not; the
+// handshake is the profile's. Close it with Free.
+type TLSStream struct {
+	handle cTls
+	freed  bool
+}
+
+// DialTLS is rci_tls_connect. alpn is the ALPN list ("smtp"); nil keeps the
+// profile's own browser list, an empty non-nil slice sends none. caPEM
+// (PEM text, not a path) adds trust roots; "" means none.
+func DialTLS(profile, host string, port int, sni string, alpn []string, caPEM string) (*TLSStream, error) {
+	if sni == "" {
+		sni = host
+	}
+	alpnJSON := ""
+	if alpn != nil {
+		encoded, err := jsonMarshal(alpn)
+		if err != nil {
+			return nil, err
+		}
+		alpnJSON = encoded
+	}
+	handle, message := cTLSConnect(profile, host, port, sni, alpnJSON, caPEM)
+	if handle == nil {
+		if message == "" {
+			message = "rci_tls_connect returned NULL"
+		}
+		return nil, fmt.Errorf("%s", message)
+	}
+	return &TLSStream{handle: handle}, nil
+}
+
+// Info is rci_tls_info (ABI 14): what this handshake negotiated (`version`,
+// `alpn`, `cipher`, `sni`, `verified`, `peer_certificate_sha256`,
+// `peer_certificate_chain_sha256`). A freed stream answers the "closed" error
+// the library reports.
+func (t *TLSStream) Info() (map[string]any, error) {
+	if t.freed {
+		return nil, fmt.Errorf("the TLS stream is closed")
+	}
+	text := cTLSInfo(t.handle)
+	var reply map[string]any
+	if err := jsonUnmarshal(text, &reply); err != nil {
+		return nil, fmt.Errorf("tls_info: %w (%s)", err, text)
+	}
+	if message, ok := reply["error"].(string); ok {
+		return nil, fmt.Errorf("%s", message)
+	}
+	return reply, nil
+}
+
+// Free is rci_tls_free.
+func (t *TLSStream) Free() {
+	if t.freed {
+		return
+	}
+	cTLSFree(t.handle)
+	t.freed = true
+}
+
+// -- ABI 11: the option key reflection table ------------------------------
+
+// OptionKeys is rci_option_keys: the keys each entry point accepts. "handle"
+// is what NewClient reads; "request" is what the options-carrying entries
+// read. Both come from the ABI's own structs.
+func OptionKeys() (map[string][]string, error) {
+	text := cOptionKeys()
+	var reply map[string][]string
+	if err := jsonUnmarshal(text, &reply); err != nil {
+		return nil, fmt.Errorf("option_keys: %w (%s)", err, text)
+	}
+	return reply, nil
+}
+
+// NativeOptionKeys are the keys this binding spells in Options and in the
+// helpers; a stale key here would be rejected by the library per request, so
+// Load fails once with the missing key instead.
+var NativeOptionKeys = []string{
+	"timeout_ms", "read_timeout_ms", "local_address", "follow_redirects",
+	"follow_safe", "split_cookies", "http1_only", "no_system_proxy",
+	"default_headers", "base_headers", "ech_config", "pool_max_idle_per_host",
+	"http2_pseudo_order", "retry_delay_ms", "proxies", "proxy",
+}
+
+// checkNativeOptionKeys is the startup gate the audit asks every binding for:
+// one rci_option_keys call at Load, and a stale named key stops the process
+// at load rather than at the first request that uses it.
+func checkNativeOptionKeys() error {
+	table, err := OptionKeys()
+	if err != nil {
+		return err
+	}
+	known := map[string]bool{}
+	for _, key := range table["handle"] {
+		known[key] = true
+	}
+	var stale []string
+	for _, key := range NativeOptionKeys {
+		if !known[key] {
+			stale = append(stale, key)
+		}
+	}
+	if len(stale) > 0 {
+		return fmt.Errorf("this binding names %s, which the library (ABI %d) does not accept; the handles are %s",
+			strings.Join(stale, ", "), Version(), strings.Join(table["handle"], ", "))
+	}
+	return nil
+}
+
+// -- ABI 14: a protocol session that stays open ----------------------------
+
+// Session is an SMTP/IMAP/POP3/LDAP/MQTT/RTSP conversation kept open across
+// calls (rci_session_open). Close it once; a second Close is a no-op.
+type Session struct {
+	handle cSession
+	closed bool
+}
+
+// SessionKind names the protocol a session speaks.
+type SessionKind string
+
+const (
+	SessionSMTP SessionKind = "smtp"
+	SessionIMAP SessionKind = "imap"
+	SessionPOP3 SessionKind = "pop3"
+	SessionLDAP SessionKind = "ldap"
+	SessionMQTT SessionKind = "mqtt"
+	SessionRTSP SessionKind = "rtsp"
+)
+
+// OpenSession is rci_session_open. optionsJSON is {"sni":...,"ca_pem":...} or
+// "" for none. Nothing is read at open: the greeting is the first Receive.
+func OpenSession(profile string, kind SessionKind, url, optionsJSON string) (*Session, error) {
+	handle, message := cSessionOpen(profile, string(kind), url, optionsJSON)
+	if handle == nil {
+		if message == "" {
+			message = "rci_session_open returned NULL"
+		}
+		return nil, fmt.Errorf("%s", message)
+	}
+	return &Session{handle: handle}, nil
+}
+
+// Chunk is the object the reading calls return: the bytes in hex, their
+// length, and a UTF-8 view that is empty when the chunk is not text.
+type Chunk struct {
+	Bytes  string `json:"bytes"`
+	Length int    `json:"length"`
+	Hex    string `json:"hex"`
+	Text   string `json:"text"`
+}
+
+// LineReply is what Send and SendLine return.
+type LineReply struct {
+	Line   string `json:"line"`
+	Sent   string `json:"sent"`
+	Length int    `json:"length"`
+}
+
+// Send is rci_session_send: write line and read the next line. A "" line
+// reads without writing, which is the reply to an earlier SendLine.
+func (s *Session) Send(line string) (*LineReply, error) {
+	return decodeLineReply(cSessionSend(s.handle, line), "session_send")
+}
+
+// SendLine is rci_session_send_nl: write line without reading its reply.
+func (s *Session) SendLine(line string) (*LineReply, error) {
+	return decodeLineReply(cSessionSendNL(s.handle, line), "session_send_nl")
+}
+
+// Receive is rci_session_recv: the next bytes the server sends, whatever they
+// are. timeoutMS -1 waits indefinitely, 0 returns only what is buffered.
+func (s *Session) Receive(timeoutMS int64) (*Chunk, error) {
+	text := cSessionRecv(s.handle, timeoutMS)
+	var chunk Chunk
+	if err := jsonUnmarshal(text, &chunk); err != nil {
+		return nil, fmt.Errorf("session_recv: %w (%s)", err, text)
+	}
+	if message, ok := errorField(text); ok {
+		return nil, fmt.Errorf("%s", message)
+	}
+	return &chunk, nil
+}
+
+// Take is rci_session_take: exactly length bytes, waiting for the rest of the
+// frame. 0 answers with what the channel holds right now.
+func (s *Session) Take(length uint32) (*Chunk, error) {
+	text := cSessionTake(s.handle, length)
+	var chunk Chunk
+	if err := jsonUnmarshal(text, &chunk); err != nil {
+		return nil, fmt.Errorf("session_take: %w (%s)", err, text)
+	}
+	if message, ok := errorField(text); ok {
+		return nil, fmt.Errorf("%s", message)
+	}
+	return &chunk, nil
+}
+
+// TakeLine is rci_session_take_line: what the server pushed past the last
+// consumed byte, terminators intact. Nothing is read from the socket.
+func (s *Session) TakeLine() (*Chunk, error) {
+	text := cSessionTakeLine(s.handle)
+	var chunk Chunk
+	if err := jsonUnmarshal(text, &chunk); err != nil {
+		return nil, fmt.Errorf("session_take_line: %w (%s)", err, text)
+	}
+	if message, ok := errorField(text); ok {
+		return nil, fmt.Errorf("%s", message)
+	}
+	return &chunk, nil
+}
+
+// StartTLS is rci_session_starttls: upgrade a plain session in place with the
+// protocol's own ask. A refusal leaves the session plain and usable.
+func (s *Session) StartTLS(sni string) (map[string]any, error) {
+	text := cSessionStartTLS(s.handle, sni)
+	var reply map[string]any
+	if err := jsonUnmarshal(text, &reply); err != nil {
+		return nil, fmt.Errorf("session_starttls: %w (%s)", err, text)
+	}
+	if message, ok := reply["error"].(string); ok {
+		return nil, fmt.Errorf("%s", message)
+	}
+	return reply, nil
+}
+
+// Close is rci_session_close: a close_notify when it was inside TLS, then the
+// socket and the handle. Idempotent.
+func (s *Session) Close() {
+	if s.closed || s.handle == nil {
+		return
+	}
+	cSessionClose(s.handle)
+	s.closed = true
+}
+
+// TLSInfo is rci_tls_info on this session's channel (ABI 14): what the
+// StartTLS handshake negotiated. A closed session answers the library's
+// "null session" error.
+func (s *Session) TLSInfo() (map[string]any, error) {
+	if s.closed || s.handle == nil {
+		return nil, fmt.Errorf("rci: session is closed")
+	}
+	text := cSessionTLSInfo(s.handle)
+	var reply map[string]any
+	if err := jsonUnmarshal(text, &reply); err != nil {
+		return nil, fmt.Errorf("tls_info: %w (%s)", err, text)
+	}
+	if message, ok := reply["error"].(string); ok {
+		return nil, fmt.Errorf("%s", message)
+	}
+	return reply, nil
+}
+
+func decodeLineReply(text, label string) (*LineReply, error) {
+	var reply LineReply
+	if err := jsonUnmarshal(text, &reply); err != nil {
+		return nil, fmt.Errorf("%s: %w (%s)", label, err, text)
+	}
+	if message, ok := errorField(text); ok {
+		return nil, fmt.Errorf("%s", message)
+	}
+	return &reply, nil
+}
+
 func decodeResponse(text string) (*Response, error) {
 	var response Response
 	if err := jsonUnmarshal(text, &response); err != nil {
@@ -811,5 +1345,8 @@ func Load(path string) error {
 	if err != nil {
 		return err
 	}
-	return loadAt(resolved)
+	if err := loadAt(resolved); err != nil {
+		return err
+	}
+	return checkNativeOptionKeys()
 }

@@ -46,7 +46,9 @@ if File.exist?(HEADER)
   bound = Rci::DECLARATIONS.keys.map(&:to_s).uniq
   check('the binding declares every function rci.h declares', (declared - bound).empty?,
         (declared - bound).join(', '))
-  check('rci.h exposes 51 functions', declared.size == 51, declared.size.to_s)
+  check('rci.h exposes 73 functions', declared.size == 73, declared.size.to_s)
+  check('the declaration table names every header prototype',
+        (bound - declared).empty?, (bound - declared).join(', '))
 else
   check('rci.h is available to compare against', false, HEADER)
 end
@@ -227,6 +229,106 @@ rci.load_fingerprints('[{"name":"ruby_test_client","extends":"chrome150","family
 check('a registered record resolves', rci.profile_info('ruby_test_client')['wire'] == 'chrome150')
 expect_error('an unbuildable record is rejected', /NO_CIPHER_MATCH/) do
   rci.load_fingerprints('[{"name":"ruby_bad","tls":{"ciphers":"NOT_A_CIPHER"}}]')
+end
+
+# -- 6b. ABI 12 and 14 surface ----------------------------------------------
+
+catalogue = rci.libraries
+check('the catalogue names at least one request library', !catalogue.empty?, catalogue.join(','))
+records = rci.library_records('webkit')
+check('a library record carries its versions and entries',
+      records['library'] == 'webkit' && !records['versions'].to_a.empty? && !records['entries'].to_a.empty?,
+      records.keys.join(','))
+version = rci.library_version('webkit', records['versions'].first)
+check('a version resolves to the entry that covers it',
+      version['version'] == records['versions'].first && !version['name'].to_s.empty?,
+      version.to_s)
+expect_error('an unknown library says so', /unknown_library/) do
+  rci.library_records('no-such-library')
+end
+
+before = rci.providers.map { |provider| provider['id'] }
+check('the embedded library is a provider', before.include?('builtin'), before.join(','))
+check('a name resolves to the provider that wins it', rci.provider_of('chrome')['id'] == 'builtin')
+rci.load_fingerprints('[{"name":"ruby_registry_client","extends":"chrome150","family":"chrome","platform":"linux"}]')
+added = rci.providers.map { |provider| provider['id'] } - before
+check('a registered document becomes a provider', added.size == 1, added.join(','))
+check('the new provider wins its own name', rci.provider_of('ruby_registry_client')['id'] == added.first)
+check('refresh keeps the user provider', rci.provider_refresh['refreshed'].include?(added.first))
+check('the user provider can be removed', rci.provider_remove(added.first).empty?)
+expect_error('the embedded library refuses removal', /builtin_locked/) do
+  rci.provider_remove('builtin')
+end
+
+pooled = rci.client_from_pool('webkit')
+check('a pool client is a full client', pooled.get("#{BASE}/index.html").status == 200)
+check('the webkit profile reports its wire', !pooled.wire_profile.to_s.empty?, pooled.wire_profile)
+check('direct queries are reported as a list', rci.direct_queries(pooled)['names'].is_a?(Array))
+pooled.close
+expect_error('an empty range is a bound no version satisfies', /no candidates/) do
+  rci.client_from_pool('webkit', 'newest', '', '')
+end
+expect_error('an unknown rule says so', /no-such-rule|unknown|rule/) do
+  rci.client_from_pool('webkit', 'no-such-rule')
+end
+
+installed = rci.install_profile({ 'name' => 'ruby_installed', 'cipher_list' => 'ECDHE-RSA-AES128-GCM-SHA256' })
+check('an installed record is selectable at once', rci.profile_info('ruby_installed')['wire'] == 'ruby_installed',
+      installed.to_s)
+rci.register_profile('ruby_alias', 'ruby_installed')
+check('a registered alias resolves to its base', rci.profile_info('ruby_alias')['wire'] == 'ruby_installed')
+negotiated = rci.profile_headers_after_negotiation('chrome150')
+check('the negotiated header set is the capture order', negotiated['headers'].first[0] == 'sec-ch-ua',
+      negotiated['headers'].first.inspect)
+check('the HTTP/3 header set differs from HTTP/2', rci.profile_headers_after_negotiation('chrome150', http3: true)['http3'] == true)
+expect_error('an unknown profile is refused', /unknown profile/) do
+  rci.profile_headers_after_negotiation('no-such-profile')
+end
+
+require 'socket'
+listener = TCPServer.new('127.0.0.1', 0)
+port = listener.addr[1]
+talker = Thread.new do
+  connection = listener.accept
+  begin
+    connection.write("220 ruby ESMTP\r\n")
+    buffer = +''
+    loop do
+      chunk = connection.readpartial(4096)
+      buffer << chunk
+      while (index = buffer.index("\r\n"))
+        line = buffer.slice!(0, index + 2).chomp
+        case line
+        when 'EHLO localhost' then connection.write("250-ruby\r\n250 OK\r\n")
+        when 'QUIT' then connection.write("221 bye\r\n"); raise IOError, 'done'
+        else connection.write("250 ok\r\n")
+        end
+      end
+    end
+  rescue EOFError, IOError, Errno::ECONNRESET
+    nil
+  ensure
+    connection.close unless connection.closed?
+  end
+end
+session = rci.session_open('chrome150', 'smtp', "smtp://127.0.0.1:#{port}", { 'sni' => 'localhost' })
+check('a session delivers the greeting', session.recv(-1)['text'] == "220 ruby ESMTP\r\n")
+check('a session writes a command and reads one reply line', session.send('EHLO localhost')['line'].start_with?('250-'))
+check('the multi-line tail stays buffered', session.take_line['text'] == "250 OK\r\n")
+check('a lone line read answers the echo', session.send('NOOP')['line'] == '250 ok')
+check('an empty buffer reads nothing', session.recv(0)['length'].zero?)
+session.send_line('QUIT')
+check('the QUIT reply arrives', session.recv(-1)['text'] == "221 bye\r\n")
+session.close
+session.close
+expect_error('a closed session refuses every call', /closed/) { session.recv(-1) }
+talker.join(5)
+listener.close
+expect_error('a scheme the kind does not speak is refused', /does not speak/) do
+  rci.session_open('chrome150', 'imap', 'smtp://127.0.0.1:1')
+end
+expect_error('an unknown profile is refused by session_open', /unknown profile/) do
+  rci.session_open('no-such-profile', 'smtp', 'smtp://127.0.0.1:1')
 end
 
 # -- 7. optional network check ---------------------------------------------

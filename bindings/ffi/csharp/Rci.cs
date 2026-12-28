@@ -1,4 +1,4 @@
-// A C# binding for the rust-curl-impersonate C ABI (ABI v11), with P/Invoke
+// A C# binding for the rust-curl-impersonate C ABI (ABI 14), with P/Invoke
 // from the BCL — no NuGet package, no native wrapper.
 //
 //     using Rci;
@@ -18,6 +18,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Text;
@@ -88,6 +89,10 @@ namespace Rci
     public sealed class Options
     {
         public int? TimeoutMs { get; set; }
+        /// <summary>Per-read idle limit, in milliseconds (rci.h's read_timeout_ms).</summary>
+        public int? ReadTimeoutMs { get; set; }
+        /// <summary>The local address the connection's source is bound to (local_address).</summary>
+        public string? LocalAddress { get; set; }
         public string? Proxy { get; set; }
         public Dictionary<string, string>? Proxies { get; set; }
         public List<string>? ProxyAuth { get; set; }
@@ -101,7 +106,28 @@ namespace Rci
         public bool? DefaultHeaders { get; set; }
         public bool? BaseHeaders { get; set; }
         public string? EchConfig { get; set; }
+        /// <summary>The HTTP/2 pseudo-header order a profile's browser uses (http2_pseudo_order).</summary>
+        public List<string>? PseudoOrder { get; set; }
+        /// <summary>Base delay between retries, in milliseconds (retry_delay_ms).</summary>
+        public int? RetryDelayMs { get; set; }
         public Dictionary<string, object?>? Extra { get; set; }
+    }
+
+    /// <summary>
+    /// The handle option keys this binding names in its own surface. The Library
+    /// constructor reads rci_option_keys and refuses a name the library no
+    /// longer accepts, so an ABI rename fails at load rather than as a setting
+    /// that is silently ignored on every request.
+    /// </summary>
+    public static class NamedOptionKeys
+    {
+        public static readonly string[] All = new[]
+        {
+            "timeout_ms", "read_timeout_ms", "local_address", "follow_redirects",
+            "follow_safe", "split_cookies", "http1_only", "no_system_proxy",
+            "default_headers", "base_headers", "ech_config", "pool_max_idle_per_host",
+            "http2_pseudo_order", "retry_delay_ms", "proxies", "proxy",
+        };
     }
 
     /// <summary>One handle: a profile, a connection pool and a cookie jar. Dispose it once.</summary>
@@ -305,6 +331,26 @@ namespace Rci
         }
 
         /// <summary>
+        /// The names this handle handed to the system resolver (ABI 12). Empty
+        /// when origin DNS was delegated or answered by a custom resolver.
+        /// </summary>
+        public List<string> DirectQueries()
+        {
+            Check();
+            var text = Library.TakeString(Native.rci_client_direct_queries(_handle));
+            var value = Library.DecodeObjectOfElements(text, "direct_queries");
+            var names = new List<string>();
+            if (value.TryGetValue("names", out var list) && list.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var name in list.EnumerateArray())
+                {
+                    if (name.ValueKind == JsonValueKind.String) names.Add(name.GetString() ?? "");
+                }
+            }
+            return names;
+        }
+
+        /// <summary>
         /// Releases the handle exactly once, whichever thread gets there first.
         /// A SafeHandle was tried and removed: its finalizer can release the
         /// pointer while the library is still finishing a request that threw,
@@ -339,6 +385,44 @@ namespace Rci
             {
                 throw new RciException($"library at {LibraryPath} reports ABI {AbiVersion}, needs >= {RequiredAbiVersion}");
             }
+            CheckOptionKeys();
+        }
+
+        /// <summary>
+        /// Refuses to load when the library's `handle` option keys no longer
+        /// include one this binding names, so an ABI rename fails here rather
+        /// than as a setting that is silently ignored on every request.
+        /// </summary>
+        private void CheckOptionKeys()
+        {
+            var text = TakeString(Native.rci_option_keys());
+            var root = DecodeObjectOfElements(text, "option_keys");
+            var known = new HashSet<string>(StringComparer.Ordinal);
+            if (root.TryGetValue("handle", out var handle) && handle.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var key in handle.EnumerateArray())
+                {
+                    if (key.ValueKind == JsonValueKind.String) known.Add(key.GetString() ?? "");
+                }
+            }
+            var stale = NamedOptionKeys.All.Where(key => !known.Contains(key)).ToList();
+            if (stale.Count > 0)
+            {
+                throw new RciException(
+                    $"this binding names {string.Join(", ", stale)}, which the library (ABI {AbiVersion}) does not accept");
+            }
+        }
+
+        /// <summary>The keys each entry point accepts (rci_option_keys, ABI 3).</summary>
+        public Dictionary<string, JsonElement> OptionKeys()
+        {
+            var text = TakeString(Native.rci_option_keys());
+            var root = DecodeObjectOfElements(text, "option_keys");
+            if (root.TryGetValue("error", out var error) && error.ValueKind == JsonValueKind.String)
+            {
+                throw new RciException(error.GetString() ?? "unknown error");
+            }
+            return root;
         }
 
         public string LibraryPath { get; }
@@ -488,7 +572,7 @@ namespace Rci
             return value;
         }
 
-        private static Dictionary<string, JsonElement> DecodeObjectOfElements(string text, string label)
+        internal static Dictionary<string, JsonElement> DecodeObjectOfElements(string text, string label)
         {
             try
             {
@@ -507,6 +591,178 @@ namespace Rci
         }
 
         public string LastError() => Native.rci_last_error();
+
+        // -- ABI 12: the library catalogue and the provider registry -----------
+
+        /// <summary>
+        /// Every request library the built-in records distinguish. The library
+        /// answers {"libraries":[...]}; this returns just the names.
+        /// </summary>
+        public List<string> Libraries()
+        {
+            var root = DecodeObjectOfElements(TakeString(Native.rci_libraries()), "libraries");
+            if (!root.TryGetValue("libraries", out var names) || names.ValueKind != JsonValueKind.Array)
+            {
+                throw new RciException("libraries: no libraries array");
+            }
+            return names.EnumerateArray()
+                .Select(name => name.GetString() ?? "")
+                .ToList();
+        }
+
+        /// <summary>One library's catalogue: its versions and every entry that can name it.</summary>
+        public Dictionary<string, JsonElement> LibraryRecords(string library)
+        {
+            var text = TakeString(Native.WithUtf8(library, l => Native.rci_library_records(l)));
+            var value = DecodeObjectOfElements(text, "library_records");
+            if (value.TryGetValue("error", out var error) && error.ValueKind == JsonValueKind.String)
+            {
+                throw new RciException(error.GetString() ?? "unknown error");
+            }
+            return value;
+        }
+
+        /// <summary>The entry that covers one version of a library, and every capture of its shape.</summary>
+        public Dictionary<string, JsonElement> LibraryVersion(string library, string version)
+        {
+            var pointer = Native.WithUtf8(library, l => Native.WithUtf8(version, v => Native.rci_library_version(l, v)));
+            var value = DecodeObjectOfElements(TakeString(pointer), "library_version");
+            if (value.TryGetValue("error", out var error) && error.ValueKind == JsonValueKind.String)
+            {
+                throw new RciException(error.GetString() ?? "unknown error");
+            }
+            return value;
+        }
+
+        /// <summary>
+        /// Creates a client from a library's version pool. `rule` is "newest",
+        /// "random_shape", "random_version" or "fixed"; the bounds are optional.
+        /// </summary>
+        public Client ClientFromPool(string library, string rule = "newest", string? minVersion = null, string? maxVersion = null)
+        {
+            var handle = Native.WithUtf8(library, l => Native.WithUtf8(rule, r => Native.WithUtf8OrNull(minVersion, min =>
+                Native.WithUtf8OrNull(maxVersion, max => Native.rci_client_new_from_pool(l, r, min, max)))));
+            if (handle == IntPtr.Zero)
+            {
+                var message = LastError();
+                throw new RciException(string.IsNullOrEmpty(message) ? "rci_client_new_from_pool returned NULL" : message);
+            }
+            return new Client(handle, library);
+        }
+
+        /// <summary>Every registered provider, in registration order (rci_provider_list).</summary>
+        public List<Dictionary<string, JsonElement>> Providers()
+        {
+            var text = TakeString(Native.rci_provider_list());
+            var root = DecodeObjectOfElements(text, "provider_list");
+            if (!root.TryGetValue("providers", out var providers) || providers.ValueKind != JsonValueKind.Array)
+            {
+                throw new RciException("provider_list: no providers array");
+            }
+            var rows = new List<Dictionary<string, JsonElement>>();
+            foreach (var row in providers.EnumerateArray())
+            {
+                var entry = new Dictionary<string, JsonElement>();
+                foreach (var property in row.EnumerateObject()) entry[property.Name] = property.Value.Clone();
+                rows.Add(entry);
+            }
+            return rows;
+        }
+
+        /// <summary>The provider whose records win `name` right now, or throws "unknown name".</summary>
+        public Dictionary<string, JsonElement> ProviderOf(string name)
+        {
+            var value = DecodeObjectOfElements(TakeString(Native.WithUtf8(name, n => Native.rci_provider_of(n))), "provider_of");
+            if (value.TryGetValue("error", out var error) && error.ValueKind == JsonValueKind.String)
+            {
+                throw new RciException(error.GetString() ?? "unknown error");
+            }
+            return value;
+        }
+
+        /// <summary>Removes a run-time provider by id; the embedded library answers "builtin_locked".</summary>
+        public void RemoveProvider(string id)
+        {
+            var value = DecodeObjectOfElements(TakeString(Native.WithUtf8(id, i => Native.rci_provider_remove(i))), "provider_remove");
+            if (value.TryGetValue("error", out var error) && error.ValueKind == JsonValueKind.String)
+            {
+                throw new RciException(error.GetString() ?? "unknown error");
+            }
+        }
+
+        /// <summary>Reloads every provider except the embedded library: refreshed / errors.</summary>
+        public Dictionary<string, JsonElement> RefreshProviders() =>
+            DecodeObjectOfElements(TakeString(Native.rci_provider_refresh()), "provider_refresh");
+
+        // -- ABI 14: custom targets, negotiation, a protocol session -----------
+
+        /// <summary>Installs a caller-written profile record from a ProfileSpec JSON document.</summary>
+        public Dictionary<string, JsonElement> InstallProfile(string document)
+        {
+            var value = DecodeObjectOfElements(TakeString(Native.WithUtf8(document, d => Native.rci_profile_install(d))), "profile_install");
+            if (value.TryGetValue("error", out var error) && error.ValueKind == JsonValueKind.String)
+            {
+                throw new RciException(error.GetString() ?? "unknown error");
+            }
+            return value;
+        }
+
+        /// <summary>Registers `name` as another way to select `base`.</summary>
+        public Dictionary<string, JsonElement> RegisterProfile(string name, string baseProfile)
+        {
+            var pointer = Native.WithUtf8(name, n => Native.WithUtf8(baseProfile, b => Native.rci_profile_register(n, b)));
+            var value = DecodeObjectOfElements(TakeString(pointer), "profile_register");
+            if (value.TryGetValue("error", out var error) && error.ValueKind == JsonValueKind.String)
+            {
+                throw new RciException(error.GetString() ?? "unknown error");
+            }
+            return value;
+        }
+
+        /// <summary>The header set a profile sends once a protocol is negotiated.</summary>
+        public Dictionary<string, JsonElement> ProfileHeadersAfterNegotiation(string profile, bool http3 = false)
+        {
+            var pointer = Native.WithUtf8(profile, p => Native.rci_profile_headers_after_negotiation(p, http3 ? 1 : 0));
+            var value = DecodeObjectOfElements(TakeString(pointer), "profile_headers_after_negotiation");
+            if (value.TryGetValue("error", out var error) && error.ValueKind == JsonValueKind.String)
+            {
+                throw new RciException(error.GetString() ?? "unknown error");
+            }
+            return value;
+        }
+
+        /// <summary>What a TLS stream from rci_tls_connect negotiated (rci_tls_info).</summary>
+        public Dictionary<string, JsonElement> TlsInfo(IntPtr stream) =>
+            DecodeObjectOfElements(TakeString(Native.rci_tls_info(stream)), "tls_info");
+
+        /// <summary>
+        /// Opens an SMTP/IMAP/POP3/LDAP/MQTT/RTSP session and keeps it open.
+        /// `sni` and `caPem` are the two options rci.h accepts; nothing is read
+        /// at open.
+        /// </summary>
+        public Session SessionOpen(string profile, string kind, string url, string? sni = null, string? caPem = null)
+        {
+            if (!Session.Kinds.Contains(kind))
+            {
+                throw new RciException($"unknown session kind {kind}; one of {string.Join(", ", Session.Kinds)}");
+            }
+            string? options = null;
+            if (sni is not null || caPem is not null)
+            {
+                var payload = new Dictionary<string, object?>();
+                if (sni is not null) payload["sni"] = sni;
+                if (caPem is not null) payload["ca_pem"] = caPem;
+                options = JsonSerializer.Serialize(payload);
+            }
+            var handle = Native.WithUtf8(profile, p => Native.WithUtf8(kind, k => Native.WithUtf8(url, u =>
+                Native.WithUtf8(options, o => Native.rci_session_open(p, k, u, o)))));
+            if (handle == IntPtr.Zero)
+            {
+                var message = LastError();
+                throw new RciException(string.IsNullOrEmpty(message) ? "rci_session_open returned NULL" : message);
+            }
+            return new Session(handle, kind, url);
+        }
 
         public Client Client(string profile, Options? options = null)
         {
@@ -546,6 +802,8 @@ namespace Rci
             if (options is null) return null;
             var payload = new Dictionary<string, object?>();
             if (options.TimeoutMs is { } timeout) payload["timeout_ms"] = timeout;
+            if (options.ReadTimeoutMs is { } readTimeout) payload["read_timeout_ms"] = readTimeout;
+            if (options.LocalAddress is { } local) payload["local_address"] = local;
             if (options.Proxy is { } proxy) payload["proxy"] = proxy;
             if (options.Proxies is { Count: > 0 } proxies) payload["proxies"] = proxies;
             if (options.ProxyAuth is { Count: > 0 } auth) payload["proxy_auth"] = auth;
@@ -559,6 +817,8 @@ namespace Rci
             if (options.DefaultHeaders is { } defaultHeaders) payload["default_headers"] = defaultHeaders;
             if (options.BaseHeaders is { } baseHeaders) payload["base_headers"] = baseHeaders;
             if (options.EchConfig is { } ech) payload["ech_config"] = ech;
+            if (options.PseudoOrder is { Count: > 0 } pseudo) payload["http2_pseudo_order"] = pseudo;
+            if (options.RetryDelayMs is { } retry) payload["retry_delay_ms"] = retry;
             if (options.Extra is { } extra)
             {
                 foreach (var (key, value) in extra)
@@ -625,6 +885,98 @@ namespace Rci
     /// The declarations mirror rci.h; the test project compares the 17 names
     /// against the header.
     /// </summary>
+    /// <summary>
+    /// An open protocol conversation (rci_session_open, ABI 14): one socket
+    /// kept across calls for an SMTP message loop, a paged IMAP search, an
+    /// MQTT subscribe. The greeting is the first Recv(), not the open.
+    /// </summary>
+    public sealed class Session : IDisposable
+    {
+        public static readonly string[] Kinds = new[] { "smtp", "imap", "pop3", "ldap", "mqtt", "rtsp" };
+
+        private IntPtr _handle;
+        private int _disposed;
+
+        internal Session(IntPtr handle, string kind, string url)
+        {
+            _handle = handle;
+            Kind = kind;
+            Url = url;
+        }
+
+        public string Kind { get; }
+        public string Url { get; }
+
+        private void Check()
+        {
+            if (Volatile.Read(ref _disposed) != 0) throw new RciException("rci: session is closed");
+        }
+
+        /// <summary>Writes one line and reads the next one; null reads without writing.</summary>
+        public Dictionary<string, JsonElement> Send(string? line = null)
+        {
+            Check();
+            var pointer = Native.WithUtf8(line, l => Native.rci_session_send(_handle, l));
+            return Library.DecodeObjectOfElements(Library.TakeString(pointer), "session_send");
+        }
+
+        /// <summary>Writes one line without reading its reply (rci_session_send_nl).</summary>
+        public Dictionary<string, JsonElement> SendLine(string line)
+        {
+            Check();
+            var pointer = Native.WithUtf8(line, l => Native.rci_session_send_nl(_handle, l));
+            return Library.DecodeObjectOfElements(Library.TakeString(pointer), "session_send_nl");
+        }
+
+        /// <summary>The next bytes the server sends; -1 waits, 0 returns only buffered.</summary>
+        public Dictionary<string, JsonElement> Recv(long timeoutMs = -1)
+        {
+            Check();
+            var pointer = Native.rci_session_recv(_handle, timeoutMs);
+            return Library.DecodeObjectOfElements(Library.TakeString(pointer), "session_recv");
+        }
+
+        /// <summary>Exactly `length` bytes, waiting for the rest of the frame; 0 answers what is held.</summary>
+        public Dictionary<string, JsonElement> Take(uint length = 0)
+        {
+            Check();
+            var pointer = Native.rci_session_take(_handle, length);
+            return Library.DecodeObjectOfElements(Library.TakeString(pointer), "session_take");
+        }
+
+        /// <summary>What the server pushed past the last consumed byte; nothing is read from the socket.</summary>
+        public Dictionary<string, JsonElement> TakeLine()
+        {
+            Check();
+            var pointer = Native.rci_session_take_line(_handle);
+            return Library.DecodeObjectOfElements(Library.TakeString(pointer), "session_take_line");
+        }
+
+        /// <summary>Upgrades a plain session to TLS in place with the protocol's own ask.</summary>
+        public Dictionary<string, JsonElement> StartTls(string? sni = null)
+        {
+            Check();
+            var pointer = Native.WithUtf8(sni, s => Native.rci_session_starttls(_handle, s));
+            return Library.DecodeObjectOfElements(Library.TakeString(pointer), "session_starttls");
+        }
+
+        /// <summary>What this session's TLS channel negotiated (rci_tls_info).</summary>
+        public Dictionary<string, JsonElement> TlsInfo()
+        {
+            Check();
+            var pointer = Native.rci_tls_info(_handle);
+            return Library.DecodeObjectOfElements(Library.TakeString(pointer), "tls_info");
+        }
+
+        /// <summary>A close_notify inside TLS, then the socket; a second Dispose is a no-op.</summary>
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            Native.rci_session_close(_handle);
+            _handle = IntPtr.Zero;
+        }
+    }
+
     /// <summary>
     /// A request running off the calling thread. Poll returns null while it
     /// runs and the reply once finished; disposing a running job detaches it,
@@ -808,6 +1160,38 @@ namespace Rci
         internal static IntPtr rci_protocol_run(IntPtr profile, IntPtr url, IntPtr action, IntPtr caPem) =>
             Marshal.GetDelegateForFunctionPointer<FourStringFn>(Function("rci_protocol_run"))(profile, url, action, caPem);
 
+        // ABI 12: the library catalogue, the version pool, the provider registry.
+        private delegate IntPtr HandleU32Fn(IntPtr handle, uint value);
+        private delegate IntPtr HandleI64Fn(IntPtr handle, long value);
+        private delegate IntPtr StringI64Fn(IntPtr text, long value);
+
+        internal static IntPtr rci_libraries() => Marshal.GetDelegateForFunctionPointer<NoArgStringFn>(Function("rci_libraries"))();
+        internal static IntPtr rci_library_records(IntPtr library) => Marshal.GetDelegateForFunctionPointer<OneStringFn>(Function("rci_library_records"))(library);
+        internal static IntPtr rci_library_version(IntPtr library, IntPtr version) => Marshal.GetDelegateForFunctionPointer<TwoStringFn>(Function("rci_library_version"))(library, version);
+        internal static IntPtr rci_client_new_from_pool(IntPtr library, IntPtr rule, IntPtr minVersion, IntPtr maxVersion) =>
+            Marshal.GetDelegateForFunctionPointer<FourStringFn>(Function("rci_client_new_from_pool"))(library, rule, minVersion, maxVersion);
+        internal static IntPtr rci_client_direct_queries(IntPtr handle) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_client_direct_queries"))(handle);
+        internal static IntPtr rci_provider_list() => Marshal.GetDelegateForFunctionPointer<NoArgStringFn>(Function("rci_provider_list"))();
+        internal static IntPtr rci_provider_remove(IntPtr id) => Marshal.GetDelegateForFunctionPointer<OneStringFn>(Function("rci_provider_remove"))(id);
+        internal static IntPtr rci_provider_refresh() => Marshal.GetDelegateForFunctionPointer<NoArgStringFn>(Function("rci_provider_refresh"))();
+        internal static IntPtr rci_provider_of(IntPtr name) => Marshal.GetDelegateForFunctionPointer<OneStringFn>(Function("rci_provider_of"))(name);
+
+        // ABI 14: custom targets, the negotiated header set, TLS info, a session.
+        internal static IntPtr rci_profile_install(IntPtr document) => Marshal.GetDelegateForFunctionPointer<OneStringFn>(Function("rci_profile_install"))(document);
+        internal static IntPtr rci_profile_register(IntPtr name, IntPtr baseProfile) => Marshal.GetDelegateForFunctionPointer<TwoStringFn>(Function("rci_profile_register"))(name, baseProfile);
+        internal static IntPtr rci_profile_headers_after_negotiation(IntPtr profile, long http3) =>
+            Marshal.GetDelegateForFunctionPointer<StringI64Fn>(Function("rci_profile_headers_after_negotiation"))(profile, http3);
+        internal static IntPtr rci_tls_info(IntPtr stream) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_tls_info"))(stream);
+        internal static IntPtr rci_session_open(IntPtr profile, IntPtr kind, IntPtr url, IntPtr options) =>
+            Marshal.GetDelegateForFunctionPointer<FourStringFn>(Function("rci_session_open"))(profile, kind, url, options);
+        internal static IntPtr rci_session_send(IntPtr session, IntPtr line) => Marshal.GetDelegateForFunctionPointer<TwoHandleStringFn>(Function("rci_session_send"))(session, line);
+        internal static IntPtr rci_session_send_nl(IntPtr session, IntPtr line) => Marshal.GetDelegateForFunctionPointer<TwoHandleStringFn>(Function("rci_session_send_nl"))(session, line);
+        internal static IntPtr rci_session_recv(IntPtr session, long timeoutMs) => Marshal.GetDelegateForFunctionPointer<HandleI64Fn>(Function("rci_session_recv"))(session, timeoutMs);
+        internal static IntPtr rci_session_take(IntPtr session, uint length) => Marshal.GetDelegateForFunctionPointer<HandleU32Fn>(Function("rci_session_take"))(session, length);
+        internal static IntPtr rci_session_take_line(IntPtr session) => Marshal.GetDelegateForFunctionPointer<OneHandleFn>(Function("rci_session_take_line"))(session);
+        internal static IntPtr rci_session_starttls(IntPtr session, IntPtr sni) => Marshal.GetDelegateForFunctionPointer<TwoHandleStringFn>(Function("rci_session_starttls"))(session, sni);
+        internal static void rci_session_close(IntPtr session) => Marshal.GetDelegateForFunctionPointer<OneHandleVoidFn>(Function("rci_session_close"))(session);
+
         /// <summary>
         /// rci_request_upload's body source, as an unmanaged function pointer:
         /// the reply is a byte count (0 ends the body, a negative value fails).
@@ -844,6 +1228,20 @@ namespace Rci
             {
                 Marshal.FreeHGlobal(buffer);
             }
+        }
+
+        /// <summary>
+        /// Like <see cref="WithUtf8{T}"/>, but a null `text` reaches the library
+        /// as a null pointer. rci.h reads a NULL bound as "no bound", while an
+        /// empty string is a bound no version satisfies.
+        /// </summary>
+        internal static T WithUtf8OrNull<T>(string? text, Func<IntPtr, T> body)
+        {
+            if (text is null)
+            {
+                return body(IntPtr.Zero);
+            }
+            return WithUtf8(text, body);
         }
     }
 }

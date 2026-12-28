@@ -1,4 +1,4 @@
-// A Dart binding for the rust-curl-impersonate C ABI (ABI v10), with dart:ffi
+// A Dart binding for the rust-curl-impersonate C ABI (ABI 14), with dart:ffi
 // from the SDK — no package dependency.
 //
 //   import 'rci.dart';
@@ -75,6 +75,25 @@ typedef _FourDart = Pointer<Utf8> Function(
 
 typedef _FreeStringNative = Void Function(Pointer);
 typedef _FreeStringDart = void Function(Pointer);
+
+// ABI 12/14: a handle returned from four strings, a JSON string from a
+// handle plus one string, and a plain `char *` from a handle.
+typedef _HandleFourNative = Pointer Function(
+    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+typedef _HandleFourDart = Pointer Function(
+    Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+
+typedef _HandleCStringNative = Pointer<Utf8> Function(Pointer, Pointer<Utf8>);
+typedef _HandleCStringDart = Pointer<Utf8> Function(Pointer, Pointer<Utf8>);
+
+typedef _HandleI64Native = Pointer<Utf8> Function(Pointer, Int64);
+typedef _HandleI64Dart = Pointer<Utf8> Function(Pointer, int);
+
+typedef _HandleU32Native = Pointer<Utf8> Function(Pointer, Uint32);
+typedef _HandleU32Dart = Pointer<Utf8> Function(Pointer, int);
+
+typedef _StringI64Native = Pointer<Utf8> Function(Pointer<Utf8>, Int64);
+typedef _StringI64Dart = Pointer<Utf8> Function(Pointer<Utf8>, int);
 
 // rci_request_upload's body source: byte count (0 ends, negative fails).
 // The exceptional return has to be a compile-time constant, so it is named.
@@ -595,6 +614,100 @@ class RciJob {
   }
 }
 
+/// An SMTP/IMAP/POP3/LDAP/MQTT/RTSP conversation that stays open (ABI 14).
+/// One handle, one thread: no method may run while another is inside the
+/// library on the same session.
+class Session {
+  Session(this._library, this._handle);
+
+  final RciLibrary _library;
+  Pointer _handle;
+  bool _closed = false;
+
+  /// The protocols rci_session_open speaks.
+  static const List<String> kinds = ['smtp', 'imap', 'pop3', 'ldap', 'mqtt', 'rtsp'];
+
+  void _check() {
+    if (_closed) throw RciException('rci: session is closed');
+  }
+
+  /// Write one line and read the next one the server sends. A null [line]
+  /// reads without writing (the reply to an earlier [sendLine]).
+  Map<String, dynamic> send([String? line]) {
+    _check();
+    final pointer = line == null ? nullptr.cast<Utf8>() : line.toNativeUtf8();
+    try {
+      return _library.decodeJson(
+          _library.takeString(_library._sessionSend(_handle, pointer)), 'session_send');
+    } finally {
+      if (pointer != nullptr) malloc.free(pointer);
+    }
+  }
+
+  /// Write one line without reading its reply, for a command answered later.
+  Map<String, dynamic> sendLine(String line) {
+    _check();
+    final pointer = line.toNativeUtf8();
+    try {
+      return _library.decodeJson(
+          _library.takeString(_library._sessionSendNl(_handle, pointer)), 'session_send_nl');
+    } finally {
+      malloc.free(pointer);
+    }
+  }
+
+  /// The next bytes the server sends. -1 waits indefinitely, 0 answers with
+  /// what the buffer holds now.
+  Map<String, dynamic> recv([int timeoutMs = -1]) {
+    _check();
+    return _library.decodeJson(
+        _library.takeString(_library._sessionRecv(_handle, timeoutMs)), 'session_recv');
+  }
+
+  /// Exactly [length] bytes, waiting for the rest of the frame.
+  Map<String, dynamic> take(int length) {
+    _check();
+    return _library.decodeJson(
+        _library.takeString(_library._sessionTake(_handle, length)), 'session_take');
+  }
+
+  /// What the server pushed past the last consumed byte. Reads nothing.
+  Map<String, dynamic> takeLine() {
+    _check();
+    return _library.decodeJson(
+        _library.takeString(_library._sessionTakeLine(_handle)), 'session_take_line');
+  }
+
+  /// Upgrade a plain conversation to TLS with the protocol's own command.
+  Map<String, dynamic> startTls([String? sni]) {
+    _check();
+    final pointer = sni == null ? nullptr.cast<Utf8>() : sni.toNativeUtf8();
+    try {
+      return _library.decodeJson(
+          _library.takeString(_library._sessionStarttls(_handle, pointer)), 'session_starttls');
+    } finally {
+      if (pointer != nullptr) malloc.free(pointer);
+    }
+  }
+
+  /// What this session's TLS channel negotiated; only valid after startTls
+  /// or on an smtps/imaps/pop3s connection.
+  Map<String, dynamic> tlsInfo() {
+    _check();
+    return _library.decodeJson(
+        _library.takeString(_library._tlsInfo(_handle)), 'tls_info');
+  }
+
+  /// A close_notify when it was inside TLS, then the socket and the handle.
+  /// A second close is a no-op, as rci.h promises.
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    _library._sessionClose(_handle);
+    _handle = nullptr;
+  }
+}
+
 /// The library: version, profile queries, client construction, registration.
 class RciLibrary {
   RciLibrary._(this.libraryPath, this.dynamicLibrary) {
@@ -603,9 +716,21 @@ class RciLibrary {
       throw RciException(
           'library at $libraryPath reports ABI $abiVersion, this binding needs >= $requiredAbiVersion');
     }
+    checkOptionKeys();
   }
 
-  static const int requiredAbiVersion = 11;
+  static const int requiredAbiVersion = 14;
+
+  /// The handle keys this file names; `checkOptionKeys` verifies them against
+  /// rci_option_keys at load, so a key the library retired fails here rather
+  /// than inside the first request.
+  static const List<String> namedOptionKeys = [
+    'timeout_ms', 'read_timeout_ms', 'local_address', 'follow_redirects',
+    'follow_safe', 'split_cookies', 'http1_only', 'no_system_proxy',
+    'default_headers', 'base_headers', 'ech_config',
+    'pool_max_idle_per_host', 'http2_pseudo_order', 'retry_delay_ms',
+    'proxies', 'proxy',
+  ];
 
   final String libraryPath;
   final DynamicLibrary dynamicLibrary;
@@ -627,7 +752,6 @@ class RciLibrary {
       dynamicLibrary.lookupFunction<_FreeHandleNative, _FreeHandleDart>('rci_client_free');
   late final _IdDart _profile =
       dynamicLibrary.lookupFunction<_IdNative, _IdDart>('rci_client_profile');
-  // ignore: unused_field
   late final Pointer<Utf8> Function() _optionKeys = dynamicLibrary
       .lookupFunction<Pointer<Utf8> Function(), Pointer<Utf8> Function()>(
           'rci_option_keys');
@@ -650,6 +774,50 @@ class RciLibrary {
       dynamicLibrary.lookupFunction<_CStringNative, _CStringDart>('rci_load_fingerprints');
   late final _FreeStringDart _stringFree =
       dynamicLibrary.lookupFunction<_FreeStringNative, _FreeStringDart>('rci_string_free');
+  // ABI 12: catalogue, providers, direct queries.
+  late final _StringDart _libraries =
+      dynamicLibrary.lookupFunction<_StringNative, _StringDart>('rci_libraries');
+  late final _CStringDart _libraryRecords =
+      dynamicLibrary.lookupFunction<_CStringNative, _CStringDart>('rci_library_records');
+  late final _TwoCStringDart _libraryVersion =
+      dynamicLibrary.lookupFunction<_TwoCStringNative, _TwoCStringDart>('rci_library_version');
+  late final _HandleFourDart _clientFromPool = dynamicLibrary
+      .lookupFunction<_HandleFourNative, _HandleFourDart>('rci_client_new_from_pool');
+  late final _StringDart _providerList =
+      dynamicLibrary.lookupFunction<_StringNative, _StringDart>('rci_provider_list');
+  late final _CStringDart _providerOf =
+      dynamicLibrary.lookupFunction<_CStringNative, _CStringDart>('rci_provider_of');
+  late final _CStringDart _providerRemove =
+      dynamicLibrary.lookupFunction<_CStringNative, _CStringDart>('rci_provider_remove');
+  late final _StringDart _providerRefresh =
+      dynamicLibrary.lookupFunction<_StringNative, _StringDart>('rci_provider_refresh');
+  late final _IdDart _directQueries =
+      dynamicLibrary.lookupFunction<_IdNative, _IdDart>('rci_client_direct_queries');
+  // ABI 14: custom targets, negotiation, sessions.
+  late final _CStringDart _profileInstall =
+      dynamicLibrary.lookupFunction<_CStringNative, _CStringDart>('rci_profile_install');
+  late final _TwoCStringDart _profileRegister =
+      dynamicLibrary.lookupFunction<_TwoCStringNative, _TwoCStringDart>('rci_profile_register');
+  late final _StringI64Dart _profileHeadersAfterNegotiation = dynamicLibrary
+      .lookupFunction<_StringI64Native, _StringI64Dart>('rci_profile_headers_after_negotiation');
+  late final _IdDart _tlsInfo =
+      dynamicLibrary.lookupFunction<_IdNative, _IdDart>('rci_tls_info');
+  late final _HandleFourDart _sessionOpen = dynamicLibrary
+      .lookupFunction<_HandleFourNative, _HandleFourDart>('rci_session_open');
+  late final _HandleCStringDart _sessionSend =
+      dynamicLibrary.lookupFunction<_HandleCStringNative, _HandleCStringDart>('rci_session_send');
+  late final _HandleCStringDart _sessionSendNl =
+      dynamicLibrary.lookupFunction<_HandleCStringNative, _HandleCStringDart>('rci_session_send_nl');
+  late final _HandleI64Dart _sessionRecv =
+      dynamicLibrary.lookupFunction<_HandleI64Native, _HandleI64Dart>('rci_session_recv');
+  late final _HandleU32Dart _sessionTake =
+      dynamicLibrary.lookupFunction<_HandleU32Native, _HandleU32Dart>('rci_session_take');
+  late final _IdDart _sessionTakeLine =
+      dynamicLibrary.lookupFunction<_IdNative, _IdDart>('rci_session_take_line');
+  late final _HandleCStringDart _sessionStarttls =
+      dynamicLibrary.lookupFunction<_HandleCStringNative, _HandleCStringDart>('rci_session_starttls');
+  late final void Function(Pointer) _sessionClose =
+      dynamicLibrary.lookupFunction<Void Function(Pointer), void Function(Pointer)>('rci_session_close');
   // ABI 3: the callback types are opaque pointers here; a Dart caller that
   // wants the chunked body uses the raw function pointer form. These lookups
   // exist so the parity check covers every header function; no facade method
@@ -789,6 +957,191 @@ class RciLibrary {
               Pointer<Utf8>, Pointer<Utf8>)>('rci_ftp_get');
   late final Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>) _protocolRun =
       dynamicLibrary.lookupFunction<_FourNative, _FourDart>('rci_protocol_run');
+
+  // -- ABI 12: the catalogue and the provider registry ------------------
+
+  /// Every request library the built-in records distinguish.
+  List<String> libraries() {
+    final decoded = decodeJson(takeString(_libraries()), 'libraries');
+    final names = decoded['libraries'];
+    if (names is! List) throw RciException('libraries: no libraries array');
+    return names.cast<String>();
+  }
+
+  /// One library's versions and every entry that names it, newest first.
+  Map<String, dynamic> libraryRecords(String library) {
+    final pointer = library.toNativeUtf8();
+    try {
+      return decodeJson(takeString(_libraryRecords(pointer)), 'library_records');
+    } finally {
+      malloc.free(pointer);
+    }
+  }
+
+  /// The entry covering a version, and every capture sharing its shape.
+  Map<String, dynamic> libraryVersion(String library, String version) {
+    final name = library.toNativeUtf8();
+    final wanted = version.toNativeUtf8();
+    try {
+      return decodeJson(
+          takeString(_libraryVersion(name, wanted)), 'library_version');
+    } finally {
+      malloc.free(name);
+      malloc.free(wanted);
+    }
+  }
+
+  /// Creates a handle from a library's pool. [rule] is `newest`,
+  /// `random_shape`, `random_version` or `fixed`; the bounds are optional.
+  Client clientFromPool(String library, [String rule = 'newest',
+      String? minVersion, String? maxVersion]) {
+    final name = library.toNativeUtf8();
+    final wanted = rule.toNativeUtf8();
+    // A NULL bound means "no bound" in rci.h; an empty string is a bound no
+    // version satisfies, so the Dart null must reach the library as NULL.
+    final lowest = minVersion == null ? nullptr.cast<Utf8>() : minVersion.toNativeUtf8();
+    final highest = maxVersion == null ? nullptr.cast<Utf8>() : maxVersion.toNativeUtf8();
+    try {
+      final handle =
+          _clientFromPool(name, wanted, lowest, highest);
+      if (handle == nullptr) {
+        final message = lastError();
+        throw RciException(
+            message.isEmpty ? 'rci_client_new_from_pool returned NULL' : message);
+      }
+      return Client(this, handle, library);
+    } finally {
+      malloc.free(name);
+      malloc.free(wanted);
+      if (lowest != nullptr) malloc.free(lowest);
+      if (highest != nullptr) malloc.free(highest);
+    }
+  }
+
+  /// Every registered provider in registration order (rci_provider_list).
+  List<Map<String, dynamic>> providers() {
+    final decoded = decodeJson(takeString(_providerList()), 'provider_list');
+    final rows = decoded['providers'];
+    if (rows is! List) throw RciException('provider_list: no providers array');
+    return rows.cast<Map<String, dynamic>>();
+  }
+
+  /// Which provider's records win [name] right now.
+  Map<String, dynamic> providerOf(String name) {
+    final pointer = name.toNativeUtf8();
+    try {
+      return decodeJson(takeString(_providerOf(pointer)), 'provider_of');
+    } finally {
+      malloc.free(pointer);
+    }
+  }
+
+  /// Unregisters a run-time provider by id; the embedded library answers
+  /// `builtin_locked`.
+  Map<String, dynamic> removeProvider(String id) {
+    final pointer = id.toNativeUtf8();
+    try {
+      return decodeJson(takeString(_providerRemove(pointer)), 'provider_remove');
+    } finally {
+      malloc.free(pointer);
+    }
+  }
+
+  /// Reloads every provider but the embedded library.
+  Map<String, dynamic> refreshProviders() =>
+      decodeJson(takeString(_providerRefresh()), 'provider_refresh');
+
+  /// The host names a handle handed to the system resolver.
+  List<String> directQueries(Client client) {
+    final decoded =
+        decodeJson(takeString(_directQueries(client.handle)), 'direct_queries');
+    final names = decoded['names'];
+    if (names is! List) throw RciException('direct_queries: no names array');
+    return names.cast<String>();
+  }
+
+  // -- ABI 14: custom targets, negotiation, a protocol session -----------
+
+  /// Installs a caller-written profile record from a ProfileSpec document.
+  Map<String, dynamic> installProfile(String document) {
+    final pointer = document.toNativeUtf8();
+    try {
+      return decodeJson(takeString(_profileInstall(pointer)), 'profile_install');
+    } finally {
+      malloc.free(pointer);
+    }
+  }
+
+  /// Registers [name] as another way to select [base].
+  Map<String, dynamic> registerProfile(String name, String base) {
+    final alias = name.toNativeUtf8();
+    final target = base.toNativeUtf8();
+    try {
+      return decodeJson(
+          takeString(_profileRegister(alias, target)), 'profile_register');
+    } finally {
+      malloc.free(alias);
+      malloc.free(target);
+    }
+  }
+
+  /// The header set a profile sends once a protocol is negotiated.
+  Map<String, dynamic> profileHeadersAfterNegotiation(String profile,
+      {bool http3 = false}) {
+    final pointer = profile.toNativeUtf8();
+    try {
+      return decodeJson(
+          takeString(_profileHeadersAfterNegotiation(pointer, http3 ? 1 : 0)),
+          'profile_headers_after_negotiation');
+    } finally {
+      malloc.free(pointer);
+    }
+  }
+
+  /// What a TLS stream from rci_tls_connect negotiated.
+  Map<String, dynamic> tlsInfo(Pointer stream) =>
+      decodeJson(takeString(_tlsInfo(stream)), 'tls_info');
+
+  /// Opens an SMTP/IMAP/POP3/LDAP/MQTT/RTSP session and keeps it open.
+  /// `options` carries rci.h's `sni` and `ca_pem` only.
+  Session sessionOpen(String profile, String kind, String url,
+      {String? sni, String? caPem}) {
+    final name = profile.toNativeUtf8();
+    final protocol = kind.toNativeUtf8();
+    final address = url.toNativeUtf8();
+    final payload = <String, dynamic>{};
+    if (sni != null) payload['sni'] = sni;
+    if (caPem != null) payload['ca_pem'] = caPem;
+    final encoded = payload.isEmpty ? nullptr.cast<Utf8>() : jsonEncode(payload).toNativeUtf8();
+    try {
+      final handle = _sessionOpen(name, protocol, address, encoded);
+      if (handle == nullptr) {
+        final message = lastError();
+        throw RciException(
+            message.isEmpty ? 'rci_session_open returned NULL' : message);
+      }
+      return Session(this, handle);
+    } finally {
+      malloc.free(name);
+      malloc.free(protocol);
+      malloc.free(address);
+      if (encoded != nullptr) malloc.free(encoded);
+    }
+  }
+
+  /// The option keys each entry point accepts (ABI 11).
+  Map<String, dynamic> optionKeys() => decodeJson(takeString(_optionKeys()), 'option_keys');
+
+  /// Fails when a key this binding names is no longer in rci_option_keys, so a
+  /// stale name becomes a load-time error instead of a per-request one.
+  void checkOptionKeys() {
+    final known = (optionKeys()['handle'] as List?)?.cast<String>() ?? const [];
+    final stale = namedOptionKeys.where((key) => !known.contains(key)).toList();
+    if (stale.isNotEmpty) {
+      throw RciException(
+          'this binding names ${stale.join(', ')}, which the library (ABI $abiVersion) does not accept');
+    }
+  }
 
   static String libraryName() {
     if (Platform.isMacOS) return 'librust_curl_impersonate_ffi.dylib';
