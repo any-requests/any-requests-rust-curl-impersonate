@@ -67,7 +67,12 @@ namespace RciTests
                 var header = File.ReadAllText(headerPath);
                 var declared = Regex.Matches(header, @"rci_[a-z0-9_]+(?=\()")
                     .Select(match => match.Value).Distinct().ToList();
-                var binding = File.ReadAllText(Path.Combine("..", "Rci.cs"));
+                // The binding sits next to the header in the repository
+                // (`bindings/ffi/rci.h` + `bindings/ffi/csharp/Rci.cs`), so the
+                // binding is found from the header's own directory; the
+                // process starts in the repository root, not the project.
+                var binding = File.ReadAllText(
+                    Path.Combine(Path.GetDirectoryName(headerPath)!, "csharp", "Rci.cs"));
                 // The binding binds with dlsym, so names are string literals
                 // passed to Function("..."); collect them straight from the
                 // source instead of trying to match both declaration shapes.
@@ -425,18 +430,22 @@ namespace RciTests
                 {
                     using var socket = listener.AcceptTcpClient();
                     using var stream = socket.GetStream();
-                    void Write(string line)
+                    void WriteRaw(string text)
                     {
-                        var bytes = System.Text.Encoding.ASCII.GetBytes(line + "\r\n");
+                        var bytes = System.Text.Encoding.ASCII.GetBytes(text);
                         stream.Write(bytes, 0, bytes.Length);
                         stream.Flush();
                     }
+                    void Write(string line) => WriteRaw(line + "\r\n");
                     Write("220 lab ESMTP");
                     using var reader = new System.IO.StreamReader(stream, System.Text.Encoding.ASCII, false, 1024, leaveOpen: true);
                     string? line;
                     while ((line = reader.ReadLine()) is not null)
                     {
-                        if (line == "EHLO localhost") { Write("250-lab"); Write("250 OK"); }
+                        // One write, like the Ruby and Go fixtures: `takeLine`
+                        // reports only what is buffered, so a reply split over
+                        // two segments would race the second line's arrival.
+                        if (line == "EHLO localhost") { WriteRaw("250-lab\r\n250 OK\r\n"); }
                         else if (line == "QUIT") { Write("221 bye"); break; }
                         else Write("250 ok");
                     }

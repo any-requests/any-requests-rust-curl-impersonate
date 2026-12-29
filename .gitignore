@@ -42,3 +42,6 @@ server-url.txt
 
 # upstream source the profile generator reads (curl-impersonate patches/curl.patch)
 /patches/curl.patch
+
+# local packaging output (scripts/package_artifact.py --out dist)
+/dist/

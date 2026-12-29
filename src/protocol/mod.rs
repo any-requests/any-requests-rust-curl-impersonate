@@ -588,14 +588,350 @@ mod tests {
     #[test]
     fn a_tls_stream_is_returned_unchanged_by_a_second_starttls() {
         // Drive a handshake, then call `starttls` again on the already-TLS
-        // stream: the `Stream::Tls` arm returns it without a second handshake.
+        // stream: the `Stream::Tls` arm returns it without a second handshake,
+        // so the same encrypted socket still answers a line.
+        let (port, pem, handle) = crate::quic::testserver::serve_tls(|server| {
+            let Some(first) = server.read_line() else { return };
+            assert_eq!(first, "one");
+            let Some(second) = server.read_line() else { return };
+            assert_eq!(second, "two");
+            server.write_all(b"done\r\n");
+        });
+        let store = crate::quic::testserver::test_cert_store(&pem);
+        let tls = tls().with_cert_store(store).unwrap();
+        let answer = block_on(async move {
+            let tcp = connect_tcp("localhost", port, Duration::from_secs(5)).await.unwrap();
+            let stream = Stream::Plain(tcp).starttls(&tls, "localhost").await.unwrap();
+            assert!(stream.is_tls());
+            assert!(!stream.is_closed());
+            // A second `starttls` hands the same socket back: no second handshake.
+            let mut stream = stream.starttls(&tls, "localhost").await.unwrap();
+            assert!(stream.is_tls());
+            stream.write_line("one", "\r\n").await.unwrap();
+            stream.write_line("two", "\r\n").await.unwrap();
+            let mut buffer = [0u8; 6];
+            stream.read_exact(&mut buffer).await.unwrap();
+            stream.shutdown().await.unwrap();
+            buffer
+        });
+        assert_eq!(&answer[..4], b"done");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_closed_stream_reports_every_read_and_write_as_gone() {
+        // `Stream::Closed` is a state, not a socket: every async method and
+        // trait arm reports it, and shutdown is the one that is not an error.
+        let mut closed = Stream::Closed;
+        assert!(closed.is_closed());
+        assert!(!closed.is_tls());
+        let read = block_on(async { closed.read(&mut [0u8; 8]).await });
+        assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::NotConnected);
+        let written = block_on(async { closed.write_all(b"x").await });
+        assert!(written.unwrap_err().to_string().contains("the connection is closed"));
+        let flushed = block_on(async { closed.flush().await });
+        assert!(flushed.is_err());
+        let line = block_on(async { closed.write_line("x", "\r\n").await });
+        assert!(line.is_err());
+        let starttls = block_on(async { Stream::Closed.starttls(&tls(), "localhost").await });
+        assert!(starttls.is_err());
+        let in_place = block_on(async { closed.starttls_in_place(&tls(), "localhost").await });
+        assert!(in_place.is_err());
+        // The direct poll arms: read/write/flush fail, shutdown is `Ok(())`.
+        let poll_read = block_on(std::future::poll_fn(|cx| {
+            use tokio::io::AsyncRead;
+            let mut buffer = [0u8; 4];
+            let mut source = tokio::io::ReadBuf::new(&mut buffer);
+            std::pin::Pin::new(&mut closed).poll_read(cx, &mut source)
+        }));
+        assert!(poll_read.is_err());
+        let poll_write = block_on(std::future::poll_fn(|cx| {
+            use tokio::io::AsyncWrite;
+            std::pin::Pin::new(&mut closed).poll_write(cx, b"x")
+        }));
+        assert!(poll_write.is_err());
+        let poll_flush = block_on(std::future::poll_fn(|cx| {
+            use tokio::io::AsyncWrite;
+            std::pin::Pin::new(&mut closed).poll_flush(cx)
+        }));
+        assert!(poll_flush.is_err());
+        let poll_shutdown = block_on(std::future::poll_fn(|cx| {
+            use tokio::io::AsyncWrite;
+            std::pin::Pin::new(&mut closed).poll_shutdown(cx)
+        }));
+        assert!(poll_shutdown.is_ok());
+    }
+
+    #[test]
+    fn a_byte_channel_reads_drains_and_upgrades() {
+        // One plain conversation drives every `ByteChannel` method: the buffer
+        // `take`/`drain`/`take_buffered` consume, the peer-closed arms, and the
+        // in-place upgrade from plain to TLS.
+        let (port, pem, handle) = crate::quic::testserver::serve_starttls(
+            b"220 hi\r\n",
+            |server| {
+                let Some(line) = server.read_line() else { return };
+                assert_eq!(line, "STARTTLS");
+            },
+            b"220 go ahead\r\n",
+            |server| {
+                server.write_all(b"frame");
+                let Some(line) = server.read_line() else { return };
+                assert_eq!(line, "HELO");
+            },
+        );
+        let store = crate::quic::testserver::test_cert_store(&pem);
+        let tls = tls().with_cert_store(store).unwrap();
+        let observed = block_on(async move {
+            let tcp = connect_tcp("localhost", port, Duration::from_secs(5)).await.unwrap();
+            let mut channel = ByteChannel::new(Stream::Plain(tcp));
+            assert!(!channel.is_tls());
+            assert_eq!(channel.buffered(), 0);
+            let greeting = channel.read_line().await.unwrap();
+            assert_eq!(greeting, "220 hi");
+            // The plain request and its reply, then the upgrade with an empty
+            // buffer: `starttls` consumes the channel and hands back the TLS one.
+            channel.write_raw(b"STARTTLS\r\n").await.unwrap();
+            let go = channel.read_line().await.unwrap();
+            assert_eq!(go, "220 go ahead");
+            let mut channel = channel.starttls(&tls, "localhost").await.unwrap();
+            assert!(channel.is_tls());
+            // `write_raw` then `read_some` drive the same channel.
+            channel.write_raw(b"HELO\r\n").await.unwrap();
+            assert!(channel.read_some().await.unwrap());
+            assert_eq!(channel.buffered(), 5);
+            // `read` with bytes buffered hands them back without a socket read.
+            let frame = channel.read(64).await.unwrap();
+            assert_eq!(frame, b"frame".to_vec());
+            // `take(0)` and `drain(0)` consume nothing.
+            let none = channel.take(0).await.unwrap();
+            let drained = channel.drain(0);
+            let tail = channel.take_buffered();
+            (greeting, go, frame, none, drained, tail)
+        });
+        assert_eq!(observed.0, "220 hi");
+        assert_eq!(observed.1, "220 go ahead");
+        assert_eq!(observed.2, b"frame".to_vec());
+        assert!(observed.3.is_empty());
+        assert!(observed.4.is_empty());
+        // Nothing was pushed past the last consumed byte.
+        assert!(observed.5.is_empty());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_byte_channel_refuses_an_upgrade_with_unread_bytes() {
+        // `starttls` and `upgrade` both refuse when the buffer still holds
+        // bytes: those bytes would be lost under the new record layer.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().unwrap().port();
-        let handle = std::thread::spawn(move || Ok::<_, ()>(()));
-        let _ = (port, handle);
-        // The arm is reached by the same helper the protocols use; asserting on
-        // a live socket would need a second handshake the server cannot answer.
-        // The invariant is exercised by the FTP/IMAP STARTTLS tests above.
+        let handle = std::thread::spawn(move || {
+            use std::io::Write;
+            // Two peers, so each refusal is asserted on a fresh channel.
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept() else { return };
+                let _ = socket.write_all(b"220 hi\r\nleftover");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let tls = tls();
+        block_on(async move {
+            let tcp = connect_tcp("127.0.0.1", port, Duration::from_secs(2)).await.unwrap();
+            let mut channel = ByteChannel::new(Stream::Plain(tcp));
+            assert!(channel.read_some().await.unwrap());
+            assert!(channel.buffered() >= 10);
+            let err = channel.upgrade(&tls, "localhost").await.expect_err("pending bytes").to_string();
+            assert!(err.contains("unread bytes before STARTTLS"), "{err}");
+            // `drain(0)` consumes nothing and `take_pending` clears the buffer.
+            assert!(channel.drain(0).is_empty());
+            assert!(!channel.take_pending().is_empty());
+            assert_eq!(channel.buffered(), 0);
+            // `starttls` takes the channel, so the refusal needs its own peer.
+            let tcp = connect_tcp("127.0.0.1", port, Duration::from_secs(2)).await.unwrap();
+            let mut channel = ByteChannel::new(Stream::Plain(tcp));
+            while channel.buffered() < 10 {
+                assert!(channel.read_some().await.unwrap());
+            }
+            let err = match channel.starttls(&tls, "localhost").await {
+                Ok(_) => panic!("pending bytes must be refused"),
+                Err(error) => error.to_string(),
+            };
+            assert!(err.contains("unread bytes before STARTTLS"), "{err}");
+        });
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn an_upgrade_in_place_leaves_the_channel_inside_tls() {
+        // The successful `upgrade` arm: the channel keeps its buffer while the
+        // same stream is lifted into TLS, so the following line is encrypted.
+        let (port, pem, handle) = crate::quic::testserver::serve_starttls(
+            b"220 hi\r\n",
+            |server| {
+                let Some(line) = server.read_line() else { return };
+                assert_eq!(line, "STARTTLS");
+            },
+            b"220 go ahead\r\n",
+            |server| {
+                let Some(line) = server.read_line() else { return };
+                assert_eq!(line, "HELO");
+                server.write_all(b"250 ok\r\n");
+            },
+        );
+        let store = crate::quic::testserver::test_cert_store(&pem);
+        let tls = tls().with_cert_store(store).unwrap();
+        let answer = block_on(async move {
+            let tcp = connect_tcp("localhost", port, Duration::from_secs(5)).await.unwrap();
+            let mut channel = ByteChannel::new(Stream::Plain(tcp));
+            let greeting = channel.read_line().await.unwrap();
+            assert_eq!(greeting, "220 hi");
+            channel.write_raw(b"STARTTLS\r\n").await.unwrap();
+            let go = channel.read_line().await.unwrap();
+            assert_eq!(go, "220 go ahead");
+            assert_eq!(channel.buffered(), 0);
+            channel.upgrade(&tls, "localhost").await.unwrap();
+            assert!(channel.is_tls());
+            channel.write_raw(b"HELO\r\n").await.unwrap();
+            channel.read_line().await.unwrap()
+        });
+        assert_eq!(answer, "250 ok");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_tls_stream_is_unchanged_in_place_and_a_closed_one_refuses() {
+        // A second `starttls_in_place` on the upgraded stream is the
+        // `Stream::Tls(_)` arm: it reports success and does not handshake
+        // again. A closed stream is the other early return.
+        let (port, pem, handle) = crate::quic::testserver::serve_starttls(
+            b"220 there\r\n",
+            |server| {
+                let Some(line) = server.read_line() else { return };
+                assert_eq!(line, "STARTTLS");
+            },
+            b"221 bye\r\n",
+            |server| {
+                let Some(line) = server.read_line() else { return };
+                assert_eq!(line, "QUIT");
+                server.write_all(b"250 fine\r\n");
+            },
+        );
+        let store = crate::quic::testserver::test_cert_store(&pem);
+        let upgraded_tls = tls().with_cert_store(store).unwrap();
+        block_on(async move {
+            let plain = connect_tcp("localhost", port, Duration::from_secs(5)).await.unwrap();
+            let mut stream = Stream::Plain(plain);
+            let mut greeting = [0u8; 11];
+            stream.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(&greeting, b"220 there\r\n");
+            stream.write_line("STARTTLS", "\r\n").await.unwrap();
+            let mut go = [0u8; 9];
+            stream.read_exact(&mut go).await.unwrap();
+            assert_eq!(&go, b"221 bye\r\n");
+            stream.starttls_in_place(&upgraded_tls, "localhost").await.unwrap();
+            assert!(stream.is_tls());
+            stream.starttls_in_place(&upgraded_tls, "localhost").await.expect("a TLS stream is unchanged in place");
+            let mut closed = Stream::Closed;
+            assert!(closed.starttls_in_place(&upgraded_tls, "localhost").await.is_err());
+            stream.write_line("QUIT", "\r\n").await.unwrap();
+            let mut reply = [0u8; 10];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"250 fine\r\n", "the upgraded stream still carries lines");
+        });
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_read_capacity_and_a_close_are_both_reported() {
+        // The peer sends two bytes and closes: `take` names the short count,
+        // `take(0)` returns empty, and `read` reports the close.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::Write;
+            let _ = socket.write_all(b"ab");
+        });
+        let observed = block_on(async move {
+            let tcp = connect_tcp("127.0.0.1", port, Duration::from_secs(2)).await.unwrap();
+            let mut channel = ByteChannel::new(Stream::Plain(tcp));
+            let short = channel.take(4).await.expect_err("the peer closed").to_string();
+            assert!(short.contains("the peer closed after 2 of 4 bytes"), "{short}");
+            let zero = channel.take(0).await.unwrap();
+            // Every buffered byte is spent, so the next read meets the close.
+            let _ = channel.take_pending();
+            let closed = channel.read(64).await.expect_err("the peer closed").to_string();
+            assert!(closed.contains("the peer closed the connection"), "{closed}");
+            zero
+        });
+        assert!(observed.is_empty());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_byte_channel_drains_and_takes_what_the_peer_pushed() {
+        // The pushed-bytes arm: one read fills the buffer, then `drain`,
+        // `read`'s buffered branch and `take_buffered` consume it in turn.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::Write;
+            let _ = socket.write_all(b"0123456789");
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        let values = block_on(async move {
+            let tcp = connect_tcp("127.0.0.1", port, Duration::from_secs(2)).await.unwrap();
+            let mut channel = ByteChannel::new(Stream::Plain(tcp));
+            assert!(channel.read_some().await.unwrap());
+            assert_eq!(channel.buffered(), 10);
+            let drained = channel.drain(4);
+            // `read` with the rest buffered hands it all back at once.
+            let rest = channel.read(64).await.unwrap();
+            let tail = channel.take_buffered();
+            (drained, rest, tail)
+        });
+        assert_eq!(&values.0, b"0123");
+        assert_eq!(&values.1, b"456789");
+        assert!(values.2.is_empty());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_line_channel_bytes_view_and_command_share_the_socket() {
+        // `LineChannel::bytes` exposes the byte view so a line protocol can
+        // consume a frame that arrived after its reply.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            use std::io::{BufRead, BufReader, Write};
+            let _ = socket.write_all(b"200 ok\r\n");
+            let mut reader = BufReader::new(socket.try_clone().expect("clone"));
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            // A raw frame the server pushes after the command line.
+            let _ = socket.write_all(b"frame");
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        let values = block_on(async move {
+            let tcp = connect_tcp("127.0.0.1", port, Duration::from_secs(2)).await.unwrap();
+            let mut channel = LineChannel::new(Stream::Plain(tcp), "\r\n");
+            let reply = channel.command("GET").await.unwrap();
+            assert_eq!(reply, "200 ok");
+            // The frame bytes arrive behind the reply line, through the byte view.
+            let mut frame = Vec::new();
+            while frame.len() < 5 {
+                let bytes = channel.bytes().read(64).await.unwrap();
+                frame.extend(bytes);
+            }
+            let pending = channel.take_pending();
+            (reply, frame, pending)
+        });
+        assert_eq!(values.0, "200 ok");
+        assert_eq!(values.1, b"frame");
+        assert!(values.2.is_empty(), "the frame arrived in one read");
+        handle.join().unwrap();
     }
 
     #[test]
@@ -708,5 +1044,59 @@ mod async_io_tests {
         // (An unroutable address on this host either connects through a
         // transparent proxy or resets; the timeout arm is only reachable with
         // a firewall drop, documented as an unreachable guard.)
+    }
+    #[test]
+    fn a_byte_channel_reads_the_next_bytes_and_reports_a_dead_stream() {
+        // One peer answers the first read with bytes; a channel over a
+        // [`Stream::Closed`] is the other half: the read arm returns the
+        // bytes the peer sent, and both error arms report the dead stream
+        // instead of a closed one.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            use std::io::Write;
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            let _ = socket.write_all(b"frame");
+            std::thread::sleep(Duration::from_millis(100));
+        });
+        block_on(async move {
+            let tcp = connect_tcp("127.0.0.1", port, Duration::from_secs(2)).await.unwrap();
+            let mut channel = ByteChannel::new(Stream::Plain(tcp));
+            let bytes = channel.read(64).await.unwrap();
+            assert_eq!(bytes, b"frame");
+            // A channel whose stream this library already closed reports the
+            // read error rather than waiting on nothing.
+            let mut dead = ByteChannel::new(Stream::Closed);
+            let error = dead.read(64).await.unwrap_err().to_string();
+            assert!(error.contains("read:"), "the closed stream is a read error: {error}");
+            let error = dead.read_some().await.unwrap_err().to_string();
+            assert!(error.contains("read:"), "the closed stream reaches read_once: {error}");
+        });
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_byte_channel_answers_read_some_from_what_it_holds() {
+        // A push that arrived while a line was read stays buffered: `read_some`
+        // answers true without touching the socket, then hands the bytes out
+        // through `read`.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            use std::io::Write;
+            let Ok((mut socket, _)) = listener.accept() else { return };
+            let _ = socket.write_all(b"200 ok\r\nframe");
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        block_on(async move {
+            let tcp = connect_tcp("127.0.0.1", port, Duration::from_secs(2)).await.unwrap();
+            let mut channel = ByteChannel::new(Stream::Plain(tcp));
+            assert_eq!(channel.read_line().await.unwrap(), "200 ok");
+            // The frame is buffered past the line.
+            assert!(channel.read_some().await.unwrap(), "the buffered frame answers without a read");
+            let bytes = channel.read(64).await.unwrap();
+            assert_eq!(bytes, b"frame");
+        });
+        handle.join().unwrap();
     }
 }

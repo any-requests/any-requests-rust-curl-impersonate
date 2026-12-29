@@ -896,8 +896,7 @@ fn wire_snapshot(name: &str) -> (String, Vec<(String, String)>) {
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// Whether this BoringSSL accepts ML-DSA signature codepoints.
-///
+/// Whether this BoringSSL accepts ML-DSA signature codepoints.///
 /// Stock BoringSSL rejects them; scripts/boringssl/chrome4832.patch makes them
 /// pass through. Probing keeps the test suite meaningful under both builds.
 fn sigalgs_installable(list: &str) -> bool {
@@ -928,4 +927,114 @@ fn http1_only_override_narrows_the_offered_alpn() {
         Some(&[][..]),
         "an empty list must not gain an entry"
     );
+}
+
+/// One HTTP/1.1 server on `127.0.0.1:0`, answering every request with `body`.
+async fn ok_server(body: &'static str) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
+/// The source-address and read-bound setters reach the connector: a bound
+/// `read_timeout` and a per-family `local_address`/`local_addresses` pair both
+/// apply to a real exchange, and the mirror of the pair is what the QUIC
+/// endpoint is handed.
+#[tokio::test]
+async fn source_address_and_read_timeout_reach_the_connector() {
+    let port = ok_server("ok").await;
+    let profile = Profile::find("chrome150").unwrap();
+
+    let bound = Client::builder(profile)
+        .read_timeout(Duration::from_millis(500))
+        .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 9)))
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let response = bound.get(format!("http://127.0.0.1:{port}/")).send().await.expect("a bound exchange");
+    assert!(response.status().is_success());
+    assert_eq!(
+        bound.h3_bind(false, None).expect("chrome150 has HTTP/3").local_address,
+        Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 9)))
+    );
+
+    // A v6 address takes the v6 half of the pair; the v4 half stays empty.
+    let v6 = Client::builder(profile).local_address(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)).build().unwrap();
+    assert_eq!(
+        v6.h3_bind(false, None).expect("chrome150 has HTTP/3").local_address,
+        Some(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
+    );
+
+    // Both families set explicitly; the v4 half is the one the TCP connector
+    // reported and the one the QUIC bind carries.
+    let both = Client::builder(profile)
+        .local_addresses(Some(std::net::Ipv4Addr::new(127, 0, 0, 8)), Some(std::net::Ipv6Addr::LOCALHOST))
+        .build()
+        .unwrap();
+    assert_eq!(
+        both.h3_bind(false, None).expect("chrome150 has HTTP/3").local_address,
+        Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 8)))
+    );
+    let response = both.get(format!("http://127.0.0.1:{port}/")).send().await.expect("a two-family exchange");
+    assert!(response.status().is_success());
+}
+
+/// The read bound is a gap, not a total: a peer that sends its body late
+/// trips it even when the exchange's own `timeout` would not.
+#[tokio::test]
+async fn a_stalled_body_trips_the_read_timeout() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = socket.read(&mut buf).await {
+            request.extend_from_slice(&buf[..n]);
+            if n == 0 || request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n").await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let _ = socket.write_all(b"ok").await;
+    });
+
+    let profile = Profile::find("chrome150").unwrap();
+    let client = Client::builder(profile).read_timeout(Duration::from_millis(300)).timeout(Duration::from_secs(10)).build().unwrap();
+    // `send()` returns once the head arrives; the read bound is on the body,
+    // so reading it is what has to trip.
+    let response = client.get(format!("http://127.0.0.1:{port}/")).send().await.expect("the head arrived");
+    assert!(response.status().is_success());
+    let error = response.text().await.expect_err("the body stalled");
+    let text = error.to_string();
+    assert!(text.to_ascii_lowercase().contains("timed"), "{text}");
 }

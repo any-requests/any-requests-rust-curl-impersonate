@@ -1,6 +1,6 @@
 {
   "name": "rust-curl-impersonate-native",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Embed any-requests-rust-curl-impersonate's C ABI from any language: download the right archive, verify the ABI, generate declarations, and prove the fingerprint reaches the wire.",
   "author": {
     "name": "any-requests",

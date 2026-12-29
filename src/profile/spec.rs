@@ -1166,6 +1166,21 @@ mod json_tests {
         assert!(error.contains("`record_size_limit` must fit in 16 bits"), "{error}");
         let error = ProfileSpec::from_json(r#"{"name":"lab-json-type","headers":[{"name":"x"}]}"#).unwrap_err();
         assert!(error.contains("`value`"), "{error}");
+        let error = ProfileSpec::from_json(r#"{"name":"lab-json-type","headers":[{"value":"v"}]}"#).unwrap_err();
+        assert!(error.contains("string `name`"), "{error}");
+    }
+
+    #[test]
+    fn a_spec_reports_whether_it_wants_http3() {
+        // `has_http3` is the pre-install answer; it must agree with `install`
+        // on every spec, so a record with any HTTP/3 field answers true and
+        // one without answers false.
+        let plain = ProfileSpec::new("lab-spec-no-http3").cipher_list(CIPHERS);
+        assert!(!plain.has_http3());
+        let plain = plain.install().unwrap();
+        assert!(!plain.has_http3(), "the installed record agrees");
+        let quic = ProfileSpec::new("lab-spec-http3").cipher_list(CIPHERS).http3_curves("X25519");
+        assert!(quic.has_http3());
     }
 
     #[test]

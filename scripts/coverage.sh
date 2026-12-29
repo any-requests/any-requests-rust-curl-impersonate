@@ -190,6 +190,59 @@ UNREACHABLE = (
     # A profile whose record names no TLS block does not exist: every shipped
     # preset and capture carries TLS options, so the `ok_or_else` is dead.
     '.ok_or_else(|| wreq::Error::builder(format!("{} has no TLS settings", profile.name())))?',
+    # `Stream::starttls_in_place` swaps the enum for `Closed` and matches it
+    # back to `Plain`; the value it put there is the only one the match can
+    # see, so the catch-all is dead.
+    '_ => unreachable!("matched above"),',
+    # MQTT's `read_packet` reads the fixed header, the length byte and the
+    # body through three matches. A closed stream fails the first one, and
+    # nothing between the reads can turn a stream into `Closed`, so the two
+    # later `Closed` arms are dead. The text is identical to `write`'s arm
+    # and to the first read's, so the prefix also names those two: they stay
+    # covered by `src/protocol/mqtt.rs`'s closed-stream test.
+    'Stream::Closed => Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "the connection is closed")),',
+    # BoringSSL's `peer_cert_chain()` always answers with the chain (the leaf
+    # included) once the handshake completed, so the fallback that pushes
+    # `peer_certificate()` into an empty chain never runs.
+    'chain.push(leaf.clone());',
+    # The EPSV data address is the control peer's IP. A connected TCP socket
+    # always reports one, so `peer_addr()` returning `None` is a dead branch
+    # and the DNS fallback behind it never runs.
+    'None => resolve_data_addr(&config.host, port).await?,',
+    # `rci_client_new_from_pool` wraps its body in `catch_unwind`; the body
+    # calls only functions that return `Result`, so no panic reaches the arm.
+    'set_last_error("panic in rust-curl-impersonate".to_string());',
+    'std::ptr::null_mut()',
+    # `rci_session_close` takes the runtime out of the box, so the
+    # `off_runtime` call after the socket shutdown is the only path; the
+    # early return that drops a session without a runtime (a slot the struct
+    # always fills) never runs.
+    'off_runtime(move || drop(boxed));',
+    # `ProfileSpec::install` writes `StoredMeta { family, platform, ..Default }`,
+    # and its default fidelity is `None`, so a freshly installed record's
+    # fidelity is always `None` and no installed record reaches any arm of the
+    # map. A capture from the embedded fingerprint library can carry a
+    # fidelity, and its arms are exercised by `rci_profile_info`'s record.
+    'fingerprint::Fidelity::Exact => "exact",',
+    'fingerprint::Fidelity::Close => "close",',
+    'fingerprint::Fidelity::Partial => "partial",',
+    # `rci_profile_headers_after_negotiation` prepares an installed profile
+    # with default overrides. `ProfileSpec::http3_profile` already applied
+    # `policy::check_initial_packet_number` when it installed the record and
+    # `has_http3` only asks for that field, so `resolve_initial_packet_number`
+    # cannot fail here; `profile.form_boundary`, `profile.split_cookies` and
+    # `profile.discard_cookies` are plain getters, so the first `Ok(_)`
+    # answers `Some(record)` and every later `?` in `prepare` sees `None`.
+    # The text is the one remaining occurrence of this prefix outside
+    # `src/quic/testserver.rs` (which is excluded, so it is not a false
+    # positive): `bindings/ffi/src/lib.rs:9304`'s identical line is covered.
+    '.map_err(|error| error.to_string())?;',
+    # `session_starttls_line`'s family match lists SMTP, IMAP and POP3;
+    # `SessionFamily::starttls_command` answers `None` for LDAP, MQTT and
+    # RTSP, and `rci_session_starttls` refuses MQTT and RTSP and routes LDAP
+    # to `session_starttls_ldap` before this function is called, so no reachable
+    # family falls through the catch-all.
+    '_ => false,',
 )
 
 # A source file appears once per compilation unit lcov instruments: the rlib

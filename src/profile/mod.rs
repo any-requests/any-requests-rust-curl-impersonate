@@ -567,6 +567,33 @@ mod edge_tests {
         let profile = insert_spec("lab-deviation-meta", record.emulation().unwrap(), None, None, meta).unwrap();
         assert_eq!(profile.deviation_note(), Some("drops something"));
     }
+
+    #[test]
+    fn a_profile_reports_the_http3_record_it_carries() {
+        // A preset with an HTTP/3 profile answers `true` from the generated
+        // table; one without answers `false`.
+        assert!(Profile::find("chrome150").unwrap().has_http3());
+        assert!(!Profile::find("firefox133").unwrap().has_http3());
+        // A record installed through `insert_spec` reports the block it was
+        // given, not the wire base's.
+        let record = crate::fingerprint::parse_json(
+            r#"{"name":"lab-http3-flag","tls":{"ciphers":"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:TLS_AES_128_GCM_SHA256"}}"#,
+        )
+        .unwrap()
+        .remove(0);
+        let emulation = record.emulation().unwrap();
+        let without = insert_spec("lab-http3-flag", emulation.clone(), None, None, StoredMeta::default()).unwrap();
+        assert!(!without.has_http3(), "a record installed without an http3 block");
+        let with = insert_spec(
+            "lab-http3-flag-yes",
+            emulation,
+            http3("chrome150"),
+            Some(true),
+            StoredMeta::default(),
+        )
+        .unwrap();
+        assert!(with.has_http3(), "a record installed with an http3 block");
+    }
 }
 
 #[cfg(test)]

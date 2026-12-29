@@ -26,13 +26,16 @@ fact you need is behind one of the links below.
   parameters taken from actual captures.
 - Every other language reaches it through **one C ABI**: `rci.h` plus a shared
   library (`.so` / `.dylib` / `.dll`) or a static one (`.a` / `.lib`).
-  **ABI version 13, 61 exported functions.** One family — `rci_request_start` /
+  **ABI version 14, 73 exported functions.** One family — `rci_request_start` /
   `rci_request_poll` / `rci_request_job_free` — runs a request off the calling
   thread; `rci_request_upload` streams the body from a callback. The rest block.
   ABI 12 added the library catalogue (`rci_libraries`/`rci_library_records`/
   `rci_library_version`), pool-built handles (`rci_client_new_from_pool`) and
   provider lifecycle (`rci_provider_list`/`remove`/`refresh`/`of`); ABI 13 gave
-  every entry point one response shape.
+  every entry point one response shape; ABI 14 adds custom target records
+  (`rci_profile_install`/`rci_profile_register`), the negotiated header set
+  (`rci_profile_headers_after_negotiation`), `rci_tls_info`, and the eight
+  `rci_session_` calls that keep SMTP/IMAP/POP3/LDAP/MQTT/RTSP open across calls.
 - `char *` results are owned by the library (`rci_string_free`); a handle is owned
   by the caller (`rci_client_free`); `rci_last_error()` is borrowed. Getting this
   backwards compiles and then crashes.
@@ -90,7 +93,7 @@ network that blocks raw.githubusercontent.com or github.com still works.
 | The plugin manifest | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/.claude-plugin/plugin.json` |
 | The procedure (5 steps, decisions, hard rules) | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/SKILL.md` |
 | The native API reference: every function, prototype, ownership, options, JSON keys | `https://any-requests.github.io/any-requests-rust-curl-impersonate/docs/native-api.md` |
-| The C ABI contract: 61 functions, JSON shapes, ownership | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/references/api.md` |
+| The C ABI contract: 73 functions, JSON shapes, ownership | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/references/api.md` |
 | Symptom → cause | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/references/troubleshooting.md` |
 | Per-language notes (python, java, go, node, php, csharp, swift, android, c, rust) | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/references/languages/<language>.md` |
 | Authoritative C header | `https://any-requests.github.io/any-requests-rust-curl-impersonate/rci.h` |

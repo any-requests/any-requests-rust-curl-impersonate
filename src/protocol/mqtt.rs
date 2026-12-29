@@ -536,3 +536,28 @@ mod tls_length_tests {
         handle.join().unwrap();
     }
 }
+
+#[cfg(test)]
+mod closed_stream_tests {
+    use super::*;
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn a_closed_stream_reports_the_write_and_every_read_arm() {
+        // `write` and `read_packet` each match on the stream; a `Closed` one
+        // reports its state instead of a socket error. The length extension
+        // and body arms are only reached once the fixed header was read, so
+        // the packet is read off a plain stream that then closes.
+        let mut closed = Stream::Closed;
+        let error = block_on(write(&mut closed, &[0x10, 0x00])).unwrap_err().to_string();
+        assert!(
+            error.contains("MQTT write") && error.contains("the connection is closed"),
+            "{error}"
+        );
+        let error = block_on(read_packet(&mut closed)).unwrap_err().to_string();
+        assert!(error.contains("MQTT read") && error.contains("the connection is closed"), "{error}");
+    }
+}

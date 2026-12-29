@@ -200,3 +200,52 @@ mod tests {
         assert!(tls.options().cipher_list.is_some());
     }
 }
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    use crate::profile::Profile;
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn a_negotiated_report_names_the_version_cipher_and_certificates() {
+        // Drive a real handshake and read the report off the finished stream:
+        // version, cipher and the leaf digest come from the session, SNI and
+        // the verify result from the caller.
+        let (port, pem, handle) = crate::quic::testserver::serve_tls(|server| {
+            let Some(line) = server.read_line() else { return };
+            assert_eq!(line, "ping");
+            server.write_all(b"pong\r\n");
+        });
+        let store = crate::quic::testserver::test_cert_store(&pem);
+        let profile = Profile::find("chrome150").unwrap();
+        let tls = TlsProfile::from_profile(profile).unwrap().with_cert_store(store).unwrap();
+        let report = block_on(async move {
+            let tcp = tokio::net::TcpStream::connect(("localhost", port)).await.unwrap();
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tls.connect("localhost", tcp).await.unwrap();
+            stream.write_all(b"ping\r\n").await.unwrap();
+            let mut buffer = [0u8; 6];
+            AsyncReadExt::read_exact(&mut stream, &mut buffer).await.unwrap();
+            assert_eq!(&buffer[..4], b"pong");
+            negotiated(&stream, "localhost")
+        });
+        assert!(report.version.starts_with("TLS"), "{}", report.version);
+        assert!(!report.cipher.is_empty(), "the session names a cipher");
+        assert!(report.verified);
+        assert_eq!(report.sni, "localhost");
+        assert_eq!(report.peer_certificate_sha256.len(), 64, "a SHA-256 digest spelled as hex");
+        assert!(!report.peer_certificate_chain_sha256.is_empty(), "the leaf is in the chain");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn hex_lower_spells_a_digest_the_abi_way() {
+        assert_eq!(hex_lower(&[0x00, 0x0f, 0xff, 0xab]), "000fffab");
+        assert_eq!(hex_lower(&[]), "");
+    }
+}

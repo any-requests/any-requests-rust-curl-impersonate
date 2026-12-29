@@ -131,7 +131,7 @@ def expect(label, value):
 
 
 print("abi version:", lib.rci_version())
-check("abi version is 13", lib.rci_version() == 13)
+check("abi version is 14", lib.rci_version() == 14)
 
 targets = take(lib.rci_targets())
 expect("48 targets", len(targets) == 48)
@@ -374,4 +374,4 @@ if failures:
     for label in failures:
         print(" -", label)
     sys.exit(1)
-print("\nall C ABI v13 checks passed")
+print("\nall C ABI v14 checks passed")

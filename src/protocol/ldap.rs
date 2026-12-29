@@ -517,3 +517,23 @@ mod malformed_result_tests {
         assert!(error.contains("LDAP bind result"), "{error}");
     }
 }
+
+#[cfg(test)]
+mod closed_stream_tests {
+    use super::*;
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn a_closed_stream_reports_the_ber_write_as_gone() {
+        // `write_ber` matches the stream; a `Closed` one names its state.
+        let mut closed = Stream::Closed;
+        let error = block_on(write_ber(&mut closed, &[0x30, 0x00])).unwrap_err().to_string();
+        assert!(
+            error.contains("LDAP write") && error.contains("the connection is closed"),
+            "{error}"
+        );
+    }
+}

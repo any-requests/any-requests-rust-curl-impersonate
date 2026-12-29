@@ -11930,3 +11930,443 @@ fn direct_queries_reports_what_the_system_resolver_saw() {
     );
     rci_client_free(handle);
 }
+
+// ======================================================================
+// The session handle's error surface and its binary-protocol upgrades.
+// ======================================================================
+
+#[test]
+fn a_session_url_without_a_port_takes_the_family_default() {
+    // `smtp://127.0.0.1` names no port, so the family's default (25) is
+    // used: the connect fails, and the failure is reported as NULL with
+    // `rci_last_error` naming the host and port it tried.
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"smtp".as_ptr(),
+        c"smtp://127.0.0.1".as_ptr(),
+        std::ptr::null(),
+    );
+    assert!(session.is_null(), "nothing listens on the SMTP default here");
+    let error = unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy().to_string();
+    assert!(error.contains("127.0.0.1:25"), "the default port was used: {error}");
+}
+
+#[test]
+fn a_session_options_string_that_is_null_or_empty_means_no_options() {
+    // Three opens need three connections, so the listener accepts and holds
+    // each socket until all three sessions have been closed.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            if let Ok((socket, _)) = listener.accept() {
+                held.push(socket);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    });
+    for text in ["null", "", "   "] {
+        let session = rci_session_open(
+            c"chrome150".as_ptr(),
+            c"smtp".as_ptr(),
+            cstr(&format!("smtp://127.0.0.1:{port}")).as_ptr(),
+            cstr(text).as_ptr(),
+        );
+        // The listener answers once; a second connection would sit unaccepted
+        // but the handshake-free open still returns a handle.
+        // Each spelling means "no options" and opens the same session: the
+        // handle is not refused as bad JSON, it is a live session that closes
+        // cleanly.
+        assert!(
+            !session.is_null(),
+            "`{text}` must open: {}",
+            unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+        );
+        rci_session_close(session);
+    }
+}
+
+#[test]
+fn a_session_options_that_is_not_an_object_is_refused_by_its_shape() {
+    let refused = |options: &str| {
+        let session = rci_session_open(
+            c"chrome150".as_ptr(),
+            c"smtp".as_ptr(),
+            c"smtp://127.0.0.1:9".as_ptr(),
+            cstr(options).as_ptr(),
+        );
+        assert!(session.is_null(), "`{options}` must not open");
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy().to_string()
+    };
+    let error = refused("[]");
+    assert!(error.contains("options_json is not an object"), "{error}");
+    let error = refused("{\"proxy\":\"socks5://127.0.0.1:1\"}");
+    assert!(error.contains("unknown options key proxy"), "{error}");
+    let error = refused("{\"ca_pem\":7}");
+    assert!(error.contains("ca_pem is not a string"), "{error}");
+    let error = refused("{\"sni\":[]}");
+    assert!(error.contains("sni is not a string"), "{error}");
+}
+
+#[test]
+fn a_session_names_a_profile_that_must_exist() {
+    let session = rci_session_open(
+        c"no-such-profile".as_ptr(),
+        c"smtp".as_ptr(),
+        c"smtp://127.0.0.1:9".as_ptr(),
+        std::ptr::null(),
+    );
+    assert!(session.is_null());
+    let error = unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy().to_string();
+    assert!(error.contains("unknown profile"), "{error}");
+}
+
+#[test]
+fn a_session_take_of_nothing_answers_with_what_is_buffered() {
+    // `take(0)` is the buffered-only form: nothing was read yet, so the
+    // chunk is empty instead of waiting on the silent peer.
+    let port = plain_protocol_server(|socket| {
+        use std::io::Write;
+        let _ = socket.write_all(b"220 lab ESMTP\r\n");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    });
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"smtp".as_ptr(),
+        cstr(&format!("smtp://127.0.0.1:{port}")).as_ptr(),
+        std::ptr::null(),
+    );
+    assert!(!session.is_null());
+    let empty = unsafe { take(rci_session_take(session, 0)) };
+    assert_eq!(empty["length"], 0, "nothing had been read yet: {empty}");
+    assert_eq!(empty["bytes"], "", "{empty}");
+    // `recv(0)` is the same buffered-only form for the byte read.
+    let buffered = unsafe { take(rci_session_recv(session, 0)) };
+    assert_eq!(buffered["length"], 0, "nothing was pushed yet: {buffered}");
+    // The greeting is still the next thing read.
+    let greeting = unsafe { take(rci_session_recv(session, -1)) };
+    assert_eq!(greeting["text"], "220 lab ESMTP\r\n", "{greeting}");
+    rci_session_close(session);
+}
+
+#[test]
+fn a_session_recv_that_waits_too_short_times_out() {
+    // The server holds the socket open and sends nothing: a 50 ms wait ends
+    // in the timeout error, not in a hang and not in a close report.
+    let port = plain_protocol_server(|_socket| {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    });
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"smtp".as_ptr(),
+        cstr(&format!("smtp://127.0.0.1:{port}")).as_ptr(),
+        std::ptr::null(),
+    );
+    assert!(!session.is_null());
+    let timed_out = unsafe { take(rci_session_recv(session, 50)) };
+    assert!(
+        timed_out["error"].as_str().unwrap_or("").contains("timed out after 50 ms"),
+        "{timed_out}"
+    );
+    // The session is intact after a timeout: the close still works.
+    rci_session_close(session);
+}
+
+#[test]
+fn a_session_starttls_with_a_name_that_is_not_utf8_stays_usable() {
+    let port = plain_protocol_server(|socket| {
+        use std::io::Write;
+        let _ = socket.write_all(b"220 lab ESMTP\r\n");
+        assert_eq!(read_one_line(socket).as_deref(), Some("NOOP"), "the session survived");
+        let _ = socket.write_all(b"250 ok\r\n");
+    });
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"smtp".as_ptr(),
+        cstr(&format!("smtp://127.0.0.1:{port}")).as_ptr(),
+        std::ptr::null(),
+    );
+    assert!(!session.is_null());
+    let greeting = unsafe { take(rci_session_recv(session, -1)) };
+    assert_eq!(greeting["text"], "220 lab ESMTP\r\n", "{greeting}");
+    // A bogus SNI is an error that leaves the handle in the table, so the
+    // next call speaks the plain conversation instead of finding a null.
+    let bad = CString::new(vec![0xffu8, 0xfe]).unwrap();
+    let refused = unsafe { take(rci_session_starttls(session, bad.as_ptr())) };
+    assert!(refused["error"].is_string(), "the name is not UTF-8: {refused}");
+    let noop = unsafe { take(rci_session_send(session, c"NOOP".as_ptr())) };
+    assert_eq!(noop["line"], "250 ok", "the session is still open: {noop}");
+    rci_session_close(session);
+}
+
+#[test]
+fn a_pop3_session_upgrades_with_stls() {
+    let (port, pem, handle) = rust_curl_impersonate::quic::testserver::serve_starttls(
+        b"+OK lab POP3\r\n",
+        |server| {
+            assert_eq!(server.read_line().as_deref(), Some("STLS"), "the POP3 upgrade command");
+        },
+        b"+OK begin TLS\r\n",
+        |server| {
+            assert_eq!(server.read_line().as_deref(), Some("CAPA"), "the first encrypted command");
+            server.write_all(b"+OK capa done\r\n");
+        },
+    );
+    let options = serde_json::json!({ "sni": "localhost", "ca_pem": pem }).to_string();
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"pop3".as_ptr(),
+        cstr(&format!("pop3://localhost:{port}")).as_ptr(),
+        cstr(&options).as_ptr(),
+    );
+    assert!(
+        !session.is_null(),
+        "open failed: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    let greeting = unsafe { take(rci_session_recv(session, -1)) };
+    assert_eq!(greeting["text"], "+OK lab POP3\r\n", "{greeting}");
+    let upgraded = unsafe { take(rci_session_starttls(session, std::ptr::null())) };
+    assert_eq!(upgraded["tls"], serde_json::json!(true), "{upgraded}");
+    let capa = unsafe { take(rci_session_send(session, c"CAPA".as_ptr())) };
+    assert_eq!(capa["line"], "+OK capa done", "{capa}");
+    rci_session_close(session);
+    handle.join().unwrap();
+}
+
+#[test]
+fn a_ldap_session_upgrades_with_its_ber_extended_request() {
+    let (port, pem, handle) = rust_curl_impersonate::quic::testserver::serve_starttls(
+        b"",
+        |server| {
+            let request = server.read_ber().expect("the StartTLS ExtendedRequest");
+            assert_eq!(
+                &request[..9],
+                &[0x30, 0x1d, 0x02, 0x01, 0x01, 0x77, 0x18, 0x80, 0x16],
+                "{request:02x?}"
+            );
+            assert!(request.ends_with(b"1.3.6.1.4.1.1466.20037"), "{request:02x?}");
+        },
+        &[
+            0x30, 0x0d, 0x02, 0x01, 0x01, 0x78, 0x08, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00,
+        ],
+        |server| {
+            // The simple bind follows inside TLS; the reply is a BindResponse.
+            let _ = server.read_ber();
+            server.write_all(&[0x30, 0x0c, 0x02, 0x01, 0x01, 0x61, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00]);
+        },
+    );
+    let options = serde_json::json!({ "sni": "localhost", "ca_pem": pem }).to_string();
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"ldap".as_ptr(),
+        cstr(&format!("ldap://localhost:{port}")).as_ptr(),
+        cstr(&options).as_ptr(),
+    );
+    assert!(
+        !session.is_null(),
+        "open failed: {}",
+        unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+    );
+    let upgraded = unsafe { take(rci_session_starttls(session, std::ptr::null())) };
+    assert_eq!(upgraded["tls"], serde_json::json!(true), "{upgraded}");
+    assert_eq!(upgraded["sni"], "localhost", "{upgraded}");
+    rci_session_close(session);
+    handle.join().unwrap();
+}
+
+#[test]
+fn websocket_open_with_options_drops_a_pair_a_caller_headers_json_empties() {
+    use rust_curl_impersonate_ffi::{rci_websocket_close, rci_websocket_open_with_options};
+    let port = websocket_server();
+    let url = cstr(&format!("ws://127.0.0.1:{port}/echo"));
+    let handle = rci_client_new(c"chrome150".as_ptr());
+    // The options set `x-dupe`; the `headers_json` pair names it with an
+    // empty value, which is the removal: the merged list has no `x-dupe`.
+    let options = cstr(r#"{"headers":[["x-dupe","one"]],"timeout_ms":5000}"#);
+    let headers = cstr(r#"[["x-dupe",""]]"#);
+    let reply = unsafe {
+        take(rci_websocket_open_with_options(
+            handle,
+            url.as_ptr(),
+            headers.as_ptr(),
+            options.as_ptr(),
+        ))
+    };
+    assert_eq!(reply, serde_json::json!({}), "{reply}");
+    unsafe { take(rci_websocket_close(handle)) };
+    rci_client_free(handle);
+}
+
+/// A one-shot server that answers the LDAP StartTLS request with `reply`
+/// and then closes, so `rci_session_starttls` reports whatever the reply
+/// means. `reply` is everything the server writes: the BER message.
+fn ldap_starttls_reply(reply: &'static [u8]) -> u16 {
+    plain_protocol_server(move |socket| {
+        use std::io::{Read, Write};
+        // Read the request whole (header + length) before answering.
+        let mut head = [0u8; 2];
+        if socket.read_exact(&mut head).is_err() {
+            return;
+        }
+        let mut rest = vec![0u8; head[1] as usize];
+        let _ = socket.read_exact(&mut rest);
+        let _ = socket.write_all(reply);
+    })
+}
+
+#[test]
+fn a_ldap_starttls_reply_that_is_not_a_sequence_is_refused() {
+    let port = ldap_starttls_reply(&[0x31, 0x02, 0x01, 0x01]);
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"ldap".as_ptr(),
+        cstr(&format!("ldap://127.0.0.1:{port}")).as_ptr(),
+        std::ptr::null(),
+    );
+    assert!(!session.is_null());
+    let refused = unsafe { take(rci_session_starttls(session, std::ptr::null())) };
+    let error = refused["error"].as_str().unwrap_or("");
+    assert!(error.contains("not a BER SEQUENCE"), "{refused}");
+    rci_session_close(session);
+}
+
+#[test]
+fn a_ldap_starttls_reply_that_is_not_extended_is_refused() {
+    // A SEQUENCE whose protocol op is a BindResponse (`0x61`), not the
+    // ExtendedResponse (`0x78`).
+    let port = ldap_starttls_reply(&[0x30, 0x0c, 0x02, 0x01, 0x01, 0x61, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00]);
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"ldap".as_ptr(),
+        cstr(&format!("ldap://127.0.0.1:{port}")).as_ptr(),
+        std::ptr::null(),
+    );
+    assert!(!session.is_null());
+    let refused = unsafe { take(rci_session_starttls(session, std::ptr::null())) };
+    let error = refused["error"].as_str().unwrap_or("");
+    assert!(error.contains("carries no protocol op"), "{refused}");
+    rci_session_close(session);
+}
+
+#[test]
+fn a_ldap_starttls_refused_by_result_code_is_reported() {
+    // A well-formed StartTLSResponse with resultCode 53 (unwillingToPerform).
+    let port = ldap_starttls_reply(&[
+        0x30, 0x0d, 0x02, 0x01, 0x01, 0x78, 0x08, 0x0a, 0x01, 0x35, 0x04, 0x00, 0x04, 0x00, 0x00,
+    ]);
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"ldap".as_ptr(),
+        cstr(&format!("ldap://127.0.0.1:{port}")).as_ptr(),
+        std::ptr::null(),
+    );
+    assert!(!session.is_null());
+    let refused = unsafe { take(rci_session_starttls(session, std::ptr::null())) };
+    let error = refused["error"].as_str().unwrap_or("");
+    assert!(error.contains("ldap result code 53"), "{refused}");
+    rci_session_close(session);
+}
+
+#[test]
+fn an_mqtt_or_rtsp_session_refuses_a_starttls_upgrade() {
+    // MQTT and RTSP have no plain form: `rci_session_starttls` reports that
+    // the session is already inside TLS instead of sending a command. The
+    // listener holds the socket so `open` succeeds; nothing is read.
+    for scheme in ["mqtt", "rtsp"] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((socket, _)) = listener.accept() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                drop(socket);
+            }
+        });
+        let session = rci_session_open(
+            c"chrome150".as_ptr(),
+            cstr(scheme).as_ptr(),
+            cstr(&format!("{scheme}://127.0.0.1:{port}")).as_ptr(),
+            std::ptr::null(),
+        );
+        assert!(
+            !session.is_null(),
+            "{scheme} open failed: {}",
+            unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+        );
+        let refused = unsafe { take(rci_session_starttls(session, std::ptr::null())) };
+        let error = refused["error"].as_str().unwrap_or("");
+        assert!(
+            error.contains("has no plain form") && error.contains("already inside TLS"),
+            "{scheme}: {refused}"
+        );
+        rci_session_close(session);
+        let _ = handle.join();
+    }
+}
+
+#[test]
+fn a_ldap_starttls_reply_in_the_long_ber_length_form_is_read() {
+    // A 13-byte body is under 0x80, so a server cannot say so in the short
+    // form: this reply declares its length as `0x81 0x0d`, the long form that
+    // grows by one byte, and the decoder must read it as 13 and hand the
+    // rest of the conversation to TLS.
+    let (port, pem, handle) = rust_curl_impersonate::quic::testserver::serve_starttls(
+        b"",
+        |server| {
+            let _ = server.read_ber();
+        },
+        &[
+            0x30, 0x81, 0x0d, 0x02, 0x01, 0x01, 0x78, 0x08, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00,
+        ],
+        |_server| {},
+    );
+    let options = serde_json::json!({ "sni": "localhost", "ca_pem": pem }).to_string();
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"ldap".as_ptr(),
+        cstr(&format!("ldap://localhost:{port}")).as_ptr(),
+        cstr(&options).as_ptr(),
+    );
+    assert!(!session.is_null());
+    let upgraded = unsafe { take(rci_session_starttls(session, std::ptr::null())) };
+    assert_eq!(upgraded["tls"], serde_json::json!(true), "the long form is a success: {upgraded}");
+    rci_session_close(session);
+    handle.join().unwrap();
+}
+
+#[test]
+fn a_ldap_starttls_reply_without_a_result_code_is_refused() {
+    // The protocol op is present but its first field is an OCTET STRING
+    // (`0x04`), not the resultCode ENUMERATED: nothing to judge the upgrade by.
+    let port = ldap_starttls_reply(&[0x30, 0x07, 0x02, 0x01, 0x01, 0x78, 0x02, 0x04, 0x00]);
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"ldap".as_ptr(),
+        cstr(&format!("ldap://127.0.0.1:{port}")).as_ptr(),
+        std::ptr::null(),
+    );
+    assert!(!session.is_null());
+    let refused = unsafe { take(rci_session_starttls(session, std::ptr::null())) };
+    let error = refused["error"].as_str().unwrap_or("");
+    assert!(error.contains("no result code"), "{refused}");
+    rci_session_close(session);
+}
+
+#[test]
+fn a_ldap_starttls_reply_whose_first_field_is_not_an_integer_is_refused() {
+    // A SEQUENCE whose first field is an OCTET STRING (`0x04`), not the
+    // messageID INTEGER: not an LDAP message at all.
+    let port = ldap_starttls_reply(&[0x30, 0x02, 0x04, 0x00]);
+    let session = rci_session_open(
+        c"chrome150".as_ptr(),
+        c"ldap".as_ptr(),
+        cstr(&format!("ldap://127.0.0.1:{port}")).as_ptr(),
+        std::ptr::null(),
+    );
+    assert!(!session.is_null());
+    let refused = unsafe { take(rci_session_starttls(session, std::ptr::null())) };
+    let error = refused["error"].as_str().unwrap_or("");
+    assert!(error.contains("not an ExtendedResponse"), "{refused}");
+    rci_session_close(session);
+}

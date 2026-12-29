@@ -506,11 +506,11 @@ fn loading_or_refreshing_a_provider_does_not_block_lookups() {
         }
     }
 
-    // Registration's load blocks; lookups must stay responsive.
+    // Registration's load blocks; lookups must stay responsive. The gate
+    // closes before the thread starts: a registration that ran before
+    // `block` was set would return at once and never report a load.
+    gate.lock().unwrap().block = true;
     let register = std::thread::spawn(move || register_provider(FnProvider::new("prov-block", load)));
-    {
-        gate.lock().unwrap().block = true;
-    }
     let (started, go) = wait_for_load(&gate);
     started.send(()).unwrap();
     let t = std::time::Instant::now();
@@ -521,7 +521,11 @@ fn loading_or_refreshing_a_provider_does_not_block_lookups() {
     register.join().unwrap().expect("the blocked provider registers");
     assert_eq!(fingerprint::find("prov_blocked").unwrap().family, "go");
 
-    // The same holds for a refresh whose reload blocks.
+    // The same holds for a refresh whose reload blocks. `refresh` reloads
+    // every registered provider in registration order, so closing the gate
+    // before it starts is what makes it block on `prov-block` rather than
+    // finish its pass with the gate still open.
+    gate.lock().unwrap().block = true;
     let refresh = std::thread::spawn(fingerprint::refresh_providers);
     let (started, go) = wait_for_load(&gate);
     started.send(()).unwrap();

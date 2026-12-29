@@ -82,3 +82,101 @@ impl Client {
         self.prepared.websocket_header_list()
     }
 }
+
+#[cfg(test)]
+mod with_headers_tests {
+
+    /// A TCP server that answers the HTTP/1.1 upgrade and reports the
+    /// request text it saw. `Sec-WebSocket-Accept` is deliberately invalid:
+    /// the test only reads the offer, not the frame layer.
+    async fn upgrade_server() -> (u16, tokio::sync::oneshot::Receiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("one client");
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = socket.read(&mut buf).await {
+                request.extend_from_slice(&buf[..n]);
+                if n == 0 || request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = sender.send(String::from_utf8_lossy(&request).into_owned());
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: invalid\r\n\r\n",
+                )
+                .await;
+        });
+        (port, receiver)
+    }
+
+    #[tokio::test]
+    async fn a_renamed_preset_header_leaves_the_handshake_with_one_value() {
+        // A caller pair replaces the preset's `user-agent`: the merged list
+        // drops the preset name, so `websocket_with_headers` removes it from
+        // the request map before adding the caller's value (the `remove_header`
+        // arm), and the new name is added by the `header` arm.
+        let (port, request) = upgrade_server().await;
+        let client = crate::Client::new(crate::Profile::find("chrome150").unwrap()).unwrap();
+        let headers = vec![
+            ("user-agent".to_string(), "lab-agent".to_string()),
+            ("x-auth".to_string(), "t".to_string()),
+        ];
+        let builder = client.websocket_with_headers(format!("ws://127.0.0.1:{port}/"), &headers, None).unwrap();
+        let response = builder.send().await.expect("the server answered");
+        assert_eq!(response.status(), wreq::StatusCode::SWITCHING_PROTOCOLS);
+        let text = request.await.expect("the server saw the request");
+        let lower = text.to_ascii_lowercase();
+        assert_eq!(lower.matches("user-agent:").count(), 1, "{text}");
+        assert!(lower.contains("user-agent: lab-agent"), "{text}");
+        assert!(lower.contains("x-auth: t"), "{text}");
+        // The preset's other emulated headers are still on the wire.
+        assert!(lower.contains("accept-language:"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn an_ordered_caller_list_is_what_the_handshake_sends() {
+        // A caller order reorders the merged list; an illegal pair is the
+        // caller-visible error, not a panic.
+        let client = crate::Client::new(crate::Profile::find("chrome150").unwrap()).unwrap();
+        let bad = vec![("x-ws".to_string(), "one\ntwo".to_string())];
+        let error = client.websocket_with_headers("ws://127.0.0.1:1/", &bad, None).err().expect("an illegal value");
+        assert!(error.contains("ws_header") && error.contains("value"), "{error}");
+
+        let (port, request) = upgrade_server().await;
+        let headers = vec![("x-first".to_string(), "1".to_string())];
+        let builder = client.websocket_with_headers(format!("ws://127.0.0.1:{port}/"), &headers, Some("x-first,user-agent")).unwrap();
+        let response = builder.send().await.expect("the server answered");
+        assert_eq!(response.status(), wreq::StatusCode::SWITCHING_PROTOCOLS);
+        let text = request.await.expect("the server saw the request");
+        let lower = text.to_ascii_lowercase();
+        assert!(lower.contains("x-first: 1"), "{text}");
+        // The preset's user-agent is kept (it is in the merged list) and not
+        // doubled: the request-level pair carries no `user-agent`.
+        assert_eq!(lower.matches("user-agent:").count(), 1, "{text}");
+        // The emulation's own headers are still on the wire.
+        assert!(lower.contains("sec-ch-ua:"), "{text}");
+        assert!(lower.contains("accept-language:"), "{text}");
+    }
+    #[tokio::test]
+    async fn an_emptied_preset_header_is_removed_from_the_handshake() {
+        // A caller pair with an empty value removes the preset's name: the
+        // merged list no longer has `user-agent`, so the handshake does not
+        // carry it (`remove_header` arm), and the preset's other emulated
+        // headers are still on the wire.
+        let (port, request) = upgrade_server().await;
+        let client = crate::Client::new(crate::Profile::find("chrome150").unwrap()).unwrap();
+        let headers = vec![("user-agent".to_string(), String::new())];
+        let builder = client.websocket_with_headers(format!("ws://127.0.0.1:{port}/"), &headers, None).unwrap();
+        let response = builder.send().await.expect("the server answered");
+        assert_eq!(response.status(), wreq::StatusCode::SWITCHING_PROTOCOLS);
+        let text = request.await.expect("the server saw the request");
+        let lower = text.to_ascii_lowercase();
+        assert!(!lower.contains("user-agent:"), "the removed header is gone: {text}");
+        assert!(lower.contains("accept-language:"), "the rest of the preset is kept: {text}");
+    }
+}

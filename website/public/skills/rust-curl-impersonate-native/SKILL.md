@@ -93,7 +93,7 @@ python3 scripts/verify_abi.py --lib rci/lib --echo     # + a live request
 ```
 
 It proves what wrappers otherwise find out at runtime: every export up to the
-library's own ABI present (61 by ABI 12, 73 at ABI 14),
+library's own ABI present (73 at ABI 14),
 `rci_version() >= 3`, 48 presets, `NULL` handle/string handling, unknown
 profile and unknown option errors, and — with `--echo` — that the JA4 and
 Akamai h2 fingerprints on `tls.peet.ws` match the `chrome150` capture. If the

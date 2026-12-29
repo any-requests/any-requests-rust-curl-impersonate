@@ -644,6 +644,19 @@ mod tests {
     }
 
     #[test]
+    fn a_caller_http3_header_list_replaces_the_regular_one() {
+        // `http3_override` is the caller's `CURLOPT_HTTP3_HTTPHEADER`; once
+        // set it wins over both the profile's list and the regular defaults
+        // (the branch at line 609), even when the profile has its own list.
+        let regular = vec![("user-agent".to_string(), "UA".to_string())];
+        let caller = vec![("x-http3".to_string(), "caller".to_string())];
+        let own: &[(&str, &str)] = &[("user-agent", "QUIC UA")];
+        assert_eq!(negotiated_headers(true, Some(&caller), Some(own), &regular), caller);
+        // Without HTTP/3 the override is not consulted.
+        assert_eq!(negotiated_headers(false, Some(&caller), Some(own), &regular), regular);
+    }
+
+    #[test]
     fn empty_trust_anchors_advertise_nothing_specific() {
         let anchors = trust_anchors("").unwrap();
         assert!(anchors.wire.is_empty());

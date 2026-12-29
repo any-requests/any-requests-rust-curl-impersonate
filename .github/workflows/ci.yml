@@ -155,6 +155,11 @@ jobs:
           shared-key: ci-windows-check
       - name: Windows target std
         run: rustup target add x86_64-pc-windows-gnu
+      # `btls-sys` builds BoringSSL through a C toolchain, and a mingw cross
+      # compiler is what `cc` looks for on the gnu target. Without it the
+      # build script fails before any Rust code is compiled.
+      - name: mingw-w64 cross compiler
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
       - name: Every target compiles for Windows
         run: cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
       # A warning that only appears on another platform is a portability bug

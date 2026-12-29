@@ -1192,6 +1192,122 @@ mod timeout_and_trailer_tests {
         // platform's "unsupported" error) rather than pretending it worked.
         assert!(bind_interface(&socket, Some("no-such-interface")).is_err());
     }
+
+    #[test]
+    fn a_read_timeout_bounds_each_body_gap_on_both_read_paths() {
+        // `read_timeout` is the curl_cffi read half: the whole exchange
+        // `timeout` is generous, the body arrives after the bound, and both
+        // the whole-body path and the streaming path report the gap. Every
+        // attempt binds its own one-shot server first, so the endpoint is
+        // built against the leaf that server just installed.
+        runtime().block_on(async {
+            let _serial = crate::quic::testserver::serial().await;
+
+            // The whole-body path: HEADERS arrive, the DATA frame is late.
+            crate::quic::testserver::clear_test_roots();
+            let (address, running, _peer) =
+                crate::quic::testserver::serve_stalled_body("late", std::time::Duration::from_secs(2)).await.unwrap();
+            let client = crate::Client::new(Profile::find("chrome150").unwrap()).unwrap();
+            let endpoint = client.http3_endpoint().unwrap().with_read_timeout(Some(std::time::Duration::from_millis(300)));
+            let error = endpoint.get(address, "localhost", "/").await.expect_err("the body stalled");
+            assert!(
+                error.contains("read timed out after 300 ms") && error.contains("read_timeout"),
+                "{error}"
+            );
+            drop(running);
+
+            // The streaming path, the same stalled body.
+            crate::quic::testserver::clear_test_roots();
+            let (address, running, _peer) =
+                crate::quic::testserver::serve_stalled_body("late", std::time::Duration::from_secs(2)).await.unwrap();
+            let endpoint = client.http3_endpoint().unwrap().with_read_timeout(Some(std::time::Duration::from_millis(300)));
+            let error =
+                endpoint.stream_request_with_timeout(address, "GET", "localhost", "/", &[], &[], &[], |_h| {}, |_c| Ok(()), None).await;
+            let error = error.expect_err("the stream body stalled");
+            assert!(
+                error.contains("read timed out after 300 ms") && error.contains("read_timeout"),
+                "{error}"
+            );
+            drop(running);
+
+            // A body inside the bound: the `Ok(Ok(Some(n)))` arm of both loops.
+            crate::quic::testserver::clear_test_roots();
+            let (address, running, _peer) =
+                crate::quic::testserver::serve_stalled_body("in time", std::time::Duration::from_millis(50)).await.unwrap();
+            let endpoint = client.http3_endpoint().unwrap().with_read_timeout(Some(std::time::Duration::from_millis(400)));
+            let response = endpoint.get(address, "localhost", "/").await.expect("the body arrived inside the bound");
+            assert_eq!(response.body, b"in time");
+            drop(running);
+
+            crate::quic::testserver::clear_test_roots();
+            let (address, running, _peer) =
+                crate::quic::testserver::serve_stalled_body("in time", std::time::Duration::from_millis(50)).await.unwrap();
+            endpoint
+                .stream_request_with_timeout(address, "GET", "localhost", "/", &[], &[], &[], |_h| {}, |_c| Ok(()), None)
+                .await
+                .expect("the stream body arrived inside the bound");
+            drop(running);
+
+            // A read error inside the bound: the peer disappears between the
+            // HEADERS frame and the DATA frame, so the bounded read reports
+            // the transport error (`Ok(Err(..))`) rather than the clock.
+            crate::quic::testserver::clear_test_roots();
+            let (address, running, _peer) =
+                crate::quic::testserver::serve_stalled_body("never", std::time::Duration::from_secs(5)).await.unwrap();
+            let endpoint = client.http3_endpoint().unwrap().with_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let gone = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                drop(running);
+            });
+            let error = endpoint.get(address, "localhost", "/").await.expect_err("the peer went away");
+            assert!(error.contains("read response:"), "{error}");
+            gone.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_caller_source_address_is_what_the_udp_socket_binds_to() {
+        // `H3Bind::local_address` is the one caller-chosen part of the bind
+        // address; the server records the peer's address, which must be that
+        // source address and not the `H3_BIND` fallback.
+        runtime().block_on(async {
+            let _serial = crate::quic::testserver::serial().await;
+            crate::quic::testserver::clear_test_roots();
+            let (address, running, peer) =
+                crate::quic::testserver::serve_stalled_body("bound", std::time::Duration::from_millis(10)).await.unwrap();
+            let profile = crate::profile::http3("chrome150").unwrap();
+            let local = std::net::Ipv4Addr::new(127, 0, 0, 7);
+            let endpoint = H3Endpoint::bind_with(
+                &profile,
+                None,
+                H3Bind {
+                    tls: super::QuicTls::from_profile(&profile, true).shared(),
+                    transport_parameters: None,
+                    cid_profile: None,
+                    settings: None,
+                    pseudo_order: None,
+                    http3_header_override: None,
+                    regular_headers: Vec::new(),
+                    header_order: None,
+                    split_cookies: true,
+                    insecure: false,
+                    ca_der: None,
+                    interface: None,
+                    local_address: Some(std::net::IpAddr::V4(local)),
+                    read_timeout: None,
+                },
+            )
+            .unwrap();
+            let _ = endpoint.get(address, "localhost", "/").await;
+            let seen = peer.lock().unwrap().expect("the handshake reached the server");
+            assert_eq!(
+                seen.ip(),
+                std::net::IpAddr::V4(local),
+                "the UDP socket bound to the caller's address"
+            );
+            drop(running);
+        });
+    }
 }
 
 #[cfg(test)]

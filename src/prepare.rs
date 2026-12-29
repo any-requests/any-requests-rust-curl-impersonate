@@ -872,6 +872,23 @@ mod tests {
     }
 
     #[test]
+    fn a_websocket_pair_check_reports_a_bad_value_and_accepts_a_clean_pair() {
+        // A syntactically legal name with a value a header cannot carry is
+        // the value arm; a clean pair falls through to `Ok(())`.
+        let error = Prepared::check_websocket_header_pairs(&[("x-ws".to_string(), "one\ntwo".to_string())]).unwrap_err();
+        assert!(error.contains("ws_header") && error.contains("value"), "{error}");
+        Prepared::check_websocket_header_pairs(&[("x-ws".to_string(), "1".to_string())]).expect("a clean pair");
+        Prepared::check_websocket_header_pairs(&[]).expect("no pairs");
+        // A caller list laid over the preset with no order keeps the merge
+        // untouched (the `None` arm of the order switch).
+        let profile = Profile::find("chrome150").unwrap();
+        let prepared = Prepared::prepare(profile, &Overrides::default()).unwrap();
+        let base = prepared.websocket_header_list();
+        let plain = prepared.websocket_header_list_over(&[], None);
+        assert_eq!(plain, base);
+    }
+
+    #[test]
     fn a_websocket_order_without_headers_reorders_the_inherited_list() {
         let profile = Profile::find("chrome150").unwrap();
         let mut overrides = Overrides::default();

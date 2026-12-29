@@ -9693,12 +9693,13 @@ async fn session_starttls_ldap(channel: &mut rust_curl_impersonate::protocol::By
     };
     let body = channel.take(length).await.map_err(|error| error.to_string())?;
     // SEQUENCE { messageID INTEGER, protocolOp [APPLICATION 24] }.
-    if body.first() != Some(&0x02) || body.get(2) != Some(&0x78) {
+    if body.first() != Some(&0x02) {
         return Err(format!(
             "the StartTLS reply is not an ExtendedResponse: {:02x?}",
             &body[..body.len().min(32)]
         ));
     }
+    // The protocol op follows the INTEGER: tag and length, then its value.
     let id_end = 2 + body[1] as usize;
     // StartTLSResponse is `[APPLICATION 24]` (`0x78`) carrying an
     // LDAPResult: resultCode ENUMERATED is the first field.
@@ -9706,7 +9707,8 @@ async fn session_starttls_ldap(channel: &mut rust_curl_impersonate::protocol::By
         Some(response) if response.first() == Some(&0x78) => response,
         _ => return Err("the StartTLS reply carries no protocol op".to_string()),
     };
-    match decode_ber_enumerated(&response[1..]) {
+    // The LDAPResult starts after the app tag and its length byte.
+    match decode_ber_enumerated(&response[2..]) {
         Some(0) => Ok(None),
         Some(code) => Ok(Some(format!("ldap result code {code}"))),
         None => Err("the StartTLS reply has no result code".to_string()),
@@ -12053,6 +12055,9 @@ mod last_arm_tests {
 
 #[cfg(test)]
 mod classification_and_cache_tests {
+    // `temp_path` serves the `#[cfg(unix)]` rename test below only, so a
+    // Windows build must not import it.
+    #[cfg(unix)]
     use super::test_support::temp_path;
     use super::*;
 
@@ -12425,5 +12430,257 @@ mod test_support {
     pub(super) fn temp_path(tag: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.subsec_nanos()).unwrap_or(0);
         std::env::temp_dir().join(format!("rci-{tag}-{}-{nanos}", std::process::id()))
+    }
+}
+
+#[cfg(test)]
+mod session_specs {
+    //! The pure parts of the ABI 14 surface: the session family table, the
+    //! BER decoder, the local-bind parser and the option folds.
+    use super::*;
+
+    fn json_of(pointer: *mut c_char) -> serde_json::Value {
+        assert!(!pointer.is_null(), "the entry point returned NULL");
+        let text = unsafe { CStr::from_ptr(pointer) }.to_string_lossy().to_string();
+        rci_string_free(pointer);
+        serde_json::from_str(&text).unwrap_or_else(|error| panic!("{error}: {text}"))
+    }
+
+    fn text_of(pointer: *mut c_char) -> String {
+        assert!(!pointer.is_null(), "the entry point returned NULL");
+        let text = unsafe { CStr::from_ptr(pointer) }.to_string_lossy().to_string();
+        rci_string_free(pointer);
+        text
+    }
+
+    #[test]
+    fn a_session_error_text_comes_back_and_is_freed() {
+        assert_eq!(text_of(CString::new("plain").unwrap().into_raw()), "plain");
+    }
+
+    #[test]
+    fn every_scheme_names_one_family_and_an_unknown_one_names_none() {
+        for (scheme, family) in [
+            ("smtp", SessionFamily::Smtp),
+            ("smtps", SessionFamily::Smtp),
+            ("imap", SessionFamily::Imap),
+            ("imaps", SessionFamily::Imap),
+            ("pop3", SessionFamily::Pop3),
+            ("pop3s", SessionFamily::Pop3),
+            ("ldap", SessionFamily::Ldap),
+            ("ldaps", SessionFamily::Ldap),
+            ("mqtt", SessionFamily::Mqtt),
+            ("mqtts", SessionFamily::Mqtt),
+            ("rtsp", SessionFamily::Rtsp),
+            ("rtsps", SessionFamily::Rtsp),
+        ] {
+            assert_eq!(SessionFamily::of(scheme), Some(family), "{scheme}");
+        }
+        assert_eq!(SessionFamily::of("http"), None);
+    }
+
+    #[test]
+    fn every_family_reports_its_name_port_alpn_and_plain_form() {
+        // The twelve default ports: each family answers both forms.
+        for (family, plain, implicit) in [
+            (SessionFamily::Smtp, 25, 465),
+            (SessionFamily::Imap, 143, 993),
+            (SessionFamily::Pop3, 110, 995),
+            (SessionFamily::Ldap, 389, 636),
+            (SessionFamily::Mqtt, 1883, 8883),
+            (SessionFamily::Rtsp, 554, 322),
+        ] {
+            assert_eq!(family.default_port(false), plain, "{family:?} plain");
+            assert_eq!(family.default_port(true), implicit, "{family:?} implicit");
+        }
+        assert_eq!(SessionFamily::Smtp.name(), "smtp");
+        assert_eq!(SessionFamily::Imap.name(), "imap");
+        assert_eq!(SessionFamily::Pop3.name(), "pop3");
+        assert_eq!(SessionFamily::Ldap.name(), "ldap");
+        assert_eq!(SessionFamily::Mqtt.name(), "mqtt");
+        assert_eq!(SessionFamily::Rtsp.name(), "rtsp");
+        assert_eq!(SessionFamily::Smtp.alpn(), Some(b"smtp".as_slice()));
+        assert_eq!(SessionFamily::Imap.alpn(), Some(b"imap".as_slice()));
+        assert_eq!(SessionFamily::Pop3.alpn(), Some(b"pop3".as_slice()));
+        assert_eq!(SessionFamily::Ldap.alpn(), Some(b"ldap".as_slice()));
+        assert_eq!(SessionFamily::Mqtt.alpn(), None);
+        assert_eq!(SessionFamily::Rtsp.alpn(), None);
+        assert_eq!(SessionFamily::Smtp.starttls_command(), Some("STARTTLS"));
+        assert_eq!(SessionFamily::Imap.starttls_command(), Some("a000 STARTTLS"));
+        assert_eq!(SessionFamily::Pop3.starttls_command(), Some("STLS"));
+        assert_eq!(SessionFamily::Ldap.starttls_command(), None);
+        assert_eq!(SessionFamily::Mqtt.starttls_command(), None);
+        assert_eq!(SessionFamily::Rtsp.starttls_command(), None);
+    }
+
+    #[test]
+    fn a_kind_and_a_scheme_must_name_the_same_protocol() {
+        assert_eq!(session_family("smtp", "smtps").unwrap(), SessionFamily::Smtp);
+        assert_eq!(session_family("SMTP", "smtp").unwrap(), SessionFamily::Smtp);
+        assert_eq!(session_family("gopher", "smtp").unwrap_err(), "unknown session kind gopher");
+        assert_eq!(session_family("smtp", "gopher").unwrap_err(), "unknown session scheme gopher");
+        assert_eq!(
+            session_family("smtp", "imap").unwrap_err(),
+            "kind smtp does not speak the imap scheme"
+        );
+    }
+
+    #[test]
+    fn a_ber_enumerated_decodes_or_reports_none() {
+        assert_eq!(decode_ber_enumerated(&[0x0a, 0x01, 0x00]), Some(0));
+        assert_eq!(decode_ber_enumerated(&[0x0a, 0x01, 0x31]), Some(0x31));
+        assert_eq!(decode_ber_enumerated(&[0x0a, 0x02, 0x01, 0x02]), Some(258));
+        assert_eq!(decode_ber_enumerated(&[0x02, 0x01, 0x00]), None);
+        assert_eq!(decode_ber_enumerated(&[0x0a]), None);
+        assert_eq!(decode_ber_enumerated(&[0x0a, 0x00]), None);
+        assert_eq!(decode_ber_enumerated(&[0x0a, 0x09, 0x01]), None);
+        assert_eq!(decode_ber_enumerated(&[0x0a, 0x02, 0x01]), None);
+    }
+
+    #[test]
+    fn a_local_bind_takes_v6_from_the_address_and_both_entries() {
+        assert_eq!(parse_local_bind(Some("::1"), None).unwrap(), (None, Some("::1".parse().unwrap())));
+        assert_eq!(
+            parse_local_bind(Some("127.0.0.1"), None).unwrap(),
+            (Some("127.0.0.1".parse().unwrap()), None)
+        );
+        assert_eq!(parse_local_bind(None, None).unwrap(), (None, None));
+        let entries = [Some("127.0.0.1".to_string()), Some("[::1]".to_string())];
+        assert_eq!(
+            parse_local_bind(None, Some(&entries)).unwrap(),
+            (Some("127.0.0.1".parse().unwrap()), Some("::1".parse().unwrap()))
+        );
+        let wrong_first = [Some("[::1]".to_string())];
+        assert!(parse_local_bind(None, Some(&wrong_first)).unwrap_err().contains("local_addresses[0] must be an IPv4"));
+        let wrong_second = [Some("127.0.0.1".to_string()), Some("127.0.0.2".to_string())];
+        assert!(parse_local_bind(None, Some(&wrong_second)).unwrap_err().contains("local_addresses[1] must be an IPv6"));
+        let extra = [Some("127.0.0.1".to_string()), Some("[::1]".to_string()), Some("[::2]".to_string())];
+        assert!(parse_local_bind(None, Some(&extra)).unwrap_err().contains("is extra"));
+    }
+
+    #[test]
+    fn the_request_option_fold_keeps_connect_and_read_timeouts_and_the_bind() {
+        let mut options = RequestOptions {
+            curl_options: Some(
+                [
+                    (78, serde_json::json!(3)),
+                    (156, serde_json::json!(7000)),
+                    (159, serde_json::json!(11)),
+                    (10065, serde_json::json!("127.0.0.1")),
+                ]
+                .iter()
+                .map(|(code, value)| (code.to_string(), value.clone()))
+                .collect(),
+            ),
+            ..Default::default()
+        };
+        options.apply_curl_options().unwrap();
+        assert_eq!(options.connect_timeout_ms, Some(3000), "78 wins over 156");
+        assert_eq!(options.read_timeout_ms, Some(11));
+        assert_eq!(options.local_address.as_deref(), Some("127.0.0.1"));
+    }
+
+    #[test]
+    fn a_header_value_with_a_newline_is_refused() {
+        assert!(validate_header_pairs(vec![("x-lab", "a\nb")], "headers_json").is_err());
+        assert!(validate_header_pairs(vec![("x-lab", "one")], "headers_json").is_ok());
+    }
+
+    #[test]
+    fn an_empty_http3_field_value_is_a_removal() {
+        let options = RequestOptions {
+            http3_header: Some(vec![("accept".to_string(), String::new()), ("x-lab".to_string(), "1".to_string())]),
+            ..Default::default()
+        };
+        let headers = http3_headers(&options, None, None);
+        assert_eq!(
+            headers,
+            vec![("accept".to_string(), None), ("x-lab".to_string(), Some("1".to_string()))]
+        );
+    }
+
+    #[test]
+    fn a_null_direct_queries_handle_is_an_error_object() {
+        let reply = json_of(rci_client_direct_queries(std::ptr::null_mut()));
+        assert!(reply["error"].is_string(), "{reply}");
+    }
+
+    /// A provider that answers once and fails afterwards, so a refresh is
+    /// the call that meets its error. Its text holds a second `"; "`, which
+    /// is what leaves a segment the id parsing cannot split.
+    #[derive(Debug)]
+    struct FlakyProvider {
+        id: String,
+        failing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl fingerprint::FingerprintProvider for FlakyProvider {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        fn load(&self) -> Result<Vec<fingerprint::Fingerprint>, String> {
+            if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("first half; second half".to_string());
+            }
+            fingerprint::parse_json(r#"[{"name":"lab-gap-before","library":"lab","version":"1.0"}]"#)
+        }
+    }
+
+    #[test]
+    fn a_refresh_reports_each_failing_provider_by_id() {
+        let path = crate::test_support::temp_path("refresh");
+        std::fs::write(&path, br#"[{"name":"lab-refresh-one","library":"lab","version":"1.0"}]"#).unwrap();
+        let id = format!("lab-refresh-{}", std::process::id());
+        fingerprint::register_provider(fingerprint::JsonProvider::from_path(id.clone(), &path)).unwrap();
+        std::fs::write(&path, b"{not json").unwrap();
+        let reply = json_of(rci_provider_refresh());
+        let errors = reply["errors"].as_array().cloned().unwrap_or_default();
+        assert_eq!(errors.len(), 1, "{reply}");
+        assert_eq!(errors[0]["id"], serde_json::json!(id), "{reply}");
+        assert!(!errors[0]["error"].as_str().unwrap_or_default().is_empty(), "{reply}");
+        // A failure whose text holds another `"; "` leaves a segment with no
+        // `id: ` in it; that segment is kept without an id, not dropped.
+        let gap = format!("lab-gap-{}", std::process::id());
+        let failing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        fingerprint::register_provider(FlakyProvider {
+            id: gap.clone(),
+            failing: std::sync::Arc::clone(&failing),
+        })
+        .unwrap();
+        failing.store(true, std::sync::atomic::Ordering::SeqCst);
+        let reply = json_of(rci_provider_refresh());
+        let errors = reply["errors"].as_array().cloned().unwrap_or_default();
+        assert!(
+            errors.iter().any(|entry| entry["id"] == serde_json::json!("") && entry["error"] == serde_json::json!("second half")),
+            "the id-less segment survives: {reply}"
+        );
+        let _ = fingerprint::unregister_provider(&gap);
+        let _ = fingerprint::unregister_provider(&id);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_version_pool_answers_random_version_fixed_and_at_most() {
+        for (rule, bound) in [("fixed", None), ("random_version", None), ("newest", Some("17.0"))] {
+            let max_version = bound.map(|text| CString::new(text).unwrap());
+            let client = rci_client_new_from_pool(
+                c"webkit".as_ptr(),
+                CString::new(rule).unwrap().as_ptr(),
+                std::ptr::null(),
+                max_version.as_ref().map(|text| text.as_ptr()).unwrap_or(std::ptr::null()),
+            );
+            assert!(
+                !client.is_null(),
+                "{rule}: {}",
+                unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy()
+            );
+            rci_client_free(client);
+        }
+        // A bound below every entry leaves the pool empty.
+        let empty = rci_client_new_from_pool(c"webkit".as_ptr(), c"newest".as_ptr(), std::ptr::null(), c"1.0".as_ptr());
+        assert!(empty.is_null());
+        let error = unsafe { CStr::from_ptr(rci_last_error()) }.to_string_lossy().to_string();
+        assert!(error.contains("no candidates"), "{error}");
     }
 }
