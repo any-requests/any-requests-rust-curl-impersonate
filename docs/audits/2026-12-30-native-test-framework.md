@@ -193,6 +193,7 @@ OK
 | 崩溃回溯（segfault 的核心现场） | C 侧段错误只能拿到 exit code | runner 配 `gdb`/`rust-gdb` 抓 backtrace，价值低于泄漏门禁，本轮不选 |
 | Miri/UB 检测（`extern "C"` 边界 UB） | 所有权/对齐 UB 不在门禁内 | `cargo miri` 与 BoringSSL 的 FFI 编译不兼容，等上游支持 |
 | 覆盖率只看行、不看分支 | 错误分支组合未统计 | llvm-cov 支持 region 粒度，可作为后续门禁升级 |
+| 时序相关的行依赖真实时钟 | 一次负载抖动就让某行本轮不执行，覆盖率结果在两轮之间摇摆 | **本轮已修第一处**：`max_recv_speed` 的四处等待收拢成 `pace_received`（纯函数化，收已耗时长度的 `Duration`），用 `#[tokio::test(start_paused = true)]` 的冻结时钟直接断言额度算术；其余同类（`rci_request_start` 的 job 等待、超时边界）用同法排查，见 `docs/guides/testing.md` 的「时序相关的行」一节 |
 
 ## 5. 结论
 
@@ -202,4 +203,12 @@ OK
   （正负两个 C 程序证明门禁有效），接入 `ci.yml` 的 `ffi` job。
 - `release_smoke.py` 是「能用」门禁，`leak_smoke.py` 是「用完不还」门禁，两者
   共用同一个 C 驱动与工具链表，对归档的要求永远一致。
+- **门禁本身也必须是确定的**：`max_recv_speed` 的覆盖率行曾因「请求是否比限速
+  更快」这一真实时钟条件在两轮之间摇摆（2026-12-30 本机 `coverage.sh` 一轮
+  `175/175` 全绿、下一轮 `uncovered code: bindings/ffi/src/lib.rs:7022`）。
+  四处重复的等待逻辑收拢为 `pace_received(took: Duration, bytes, limit)`，由
+  `#[tokio::test(start_paused = true)]` 的冻结时钟直接断言额度算术
+  （`pacing_waits_out_what_the_cap_owes_and_nothing_more`），不再依赖真实时序。
+  修复后连续两轮 `coverage.sh` 均为 `lines covered: 172/172 … OK`（172 是重构
+  后行数，四个内联块合并成一个函数，总行数从 176 降到 172）。
 - 证据：自测正负两例 + v0.7.0 真实归档 + 非原生架构正确 skip，均见 §2。

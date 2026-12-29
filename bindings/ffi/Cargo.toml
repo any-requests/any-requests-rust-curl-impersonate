@@ -29,3 +29,6 @@ url = "2"
 rust-curl-impersonate = { path = "../..", features = ["test-support"] }
 serde_json = "1"
 btls = { version = "0.5.6", path = "../../vendor/btls" }
+# `start_paused` freezes the runtime clock, so the pacing wait can be asserted
+# deterministically instead of by sleeping for real seconds.
+tokio = { version = "1", features = ["test-util"] }

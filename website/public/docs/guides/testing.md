@@ -116,6 +116,27 @@ llvm-cov 会把一个**已执行**的 `if` / `for` / `while let` 块的收尾 `}
 其余任何一行未覆盖都会让脚本失败，并在 stderr 打印 `uncovered code: file:line`。
 这是门禁要守护的部分。
 
+### 4. 时序相关的行：用冻结的时钟测，不把时间交给运气
+
+有些行只在「快」的时候才走，例如 `max_recv_speed` 的限速等待
+（`bindings/ffi/src/lib.rs` 的 `pace_received`）：只有 body 收得比限速
+允许的更快，`if owed > took` 才成立。真实睡眠的测试（`abi.rs` 的
+`max_recv_speed_paces_the_body` 等）只能保证「至少睡了 N 毫秒」——一次负载
+抖动、一次慢启动就能让传输本身耗时超过限速额度，那一行就不再执行；本地一次
+绿、下一次红，门禁变成随机数（2026-12-30 实际出现过：同一份代码两轮
+`coverage.sh` 一轮 100%、一轮 `uncovered code: …:7022`）。
+
+这类行用 `#[tokio::test(start_paused = true)]` 测：运行时时钟被冻结，
+测试里活跃的 `thread::sleep`/网络不受影响（所以不能真发请求），但被测函数
+自己的 `tokio::time::sleep` 会瞬间推进。`pace_received` 现在让四个入口共用
+一个函数，`pacing_waits_out_what_the_cap_owes_and_nothing_more` 用冻结时钟直接
+断言额度算术（100 B/1000 B/s = 100 ms、差额、无上限不等待），
+`bindings/ffi/Cargo.toml` 的 dev-dependency 只加了 `tokio/test-util`。
+
+判断标准：一条覆盖率行若依赖「快」或「慢」才能走到，就不该靠真实时钟去**碰
+运气**，应把判定逻辑抽成纯函数（或传入已耗时长度的 `Duration`）再用冻结时钟
+断言；纯 I/O 编排仍由集成测试覆盖。
+
 ## 交付二进制的运行时泄漏门禁
 
 覆盖率管源码行，`tests/abi.rs` 管 Rust 里的 C ABI 调用，但两者都看不到一件事：

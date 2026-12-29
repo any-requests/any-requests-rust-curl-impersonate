@@ -617,6 +617,26 @@ fn stream_statistics(
     object.insert("redirect_count".to_string(), redirect_count.into());
 }
 
+/// curl's `MAX_RECV_SPEED` (`CURLOPT_MAX_RECV_SPEED_LARGE`) is an average over
+/// the transfer: a body that arrived faster than `bytes / limit` waits out
+/// whatever the cap still owes, and a transfer that already took longer owes
+/// nothing. `bytes` is the whole body on the buffered paths and the running
+/// total on the streaming path, which is the same average. `None` and `0`
+/// are "no cap".
+///
+/// Every entry point that reports `max_recv_speed` paces through this one
+/// function, so the four call sites cannot drift; its wait is pinned by
+/// `pacing_waits_out_what_the_cap_owes_and_nothing_more` on a paused clock.
+async fn pace_received(took: Duration, bytes: usize, limit: Option<u64>) {
+    let Some(limit) = limit.filter(|limit| *limit > 0) else {
+        return;
+    };
+    let owed = Duration::from_millis(bytes as u64 * 1000 / limit);
+    if owed > took {
+        tokio::time::sleep(owed - took).await;
+    }
+}
+
 /// The fields a finished response contributes to the JSON object, read off a
 /// [`rust_curl_impersonate::Response`] before `bytes()` consumes it.
 struct ExchangeMeta {
@@ -7015,13 +7035,7 @@ pub extern "C" fn rci_request_upload(
                         }
                     };
                     let meta = exchange_meta(response).await?;
-                    if let Some(limit) = options.max_recv_speed.filter(|limit| *limit > 0) {
-                        let took = started.elapsed();
-                        let owed = std::time::Duration::from_millis(meta.bytes.len() as u64 * 1000 / limit);
-                        if owed > took {
-                            tokio::time::sleep(owed - took).await;
-                        }
-                    }
+                    pace_received(started.elapsed(), meta.bytes.len(), options.max_recv_speed).await;
                     Ok::<_, String>(meta)
                 })
                 .await;
@@ -7337,13 +7351,7 @@ pub extern "C" fn rci_request_stream_with_options(
                             return Err(format!("response body exceeds max_filesize ({cap})"));
                         }
                     }
-                    if let Some(limit) = options.max_recv_speed.filter(|limit| *limit > 0) {
-                        let owed = std::time::Duration::from_millis(received * 1000 / limit);
-                        let took = rate_deadline.elapsed();
-                        if owed > took {
-                            tokio::time::sleep(owed - took).await;
-                        }
-                    }
+                    pace_received(rate_deadline.elapsed(), received as usize, options.max_recv_speed).await;
                     if let Some(chunk) = chunk {
                         if chunk(userdata as *mut std::ffi::c_void, bytes.as_ptr(), bytes.len()) != 0 {
                             let mut object = serde_json::json!({ "aborted": true });
@@ -7718,13 +7726,7 @@ fn request_with_options_inner(
                         // curl's `MAX_RECV_SPEED` is the same average the
                         // HTTP/1.1-or-2 buffered path waits out, so a capped
                         // download is capped whichever transport carried it.
-                        if let Some(limit) = options.max_recv_speed.filter(|limit| *limit > 0) {
-                            let took = started.elapsed();
-                            let owed = std::time::Duration::from_millis(response.body.len() as u64 * 1000 / limit);
-                            if owed > took {
-                                tokio::time::sleep(owed - took).await;
-                            }
-                        }
+                        pace_received(started.elapsed(), response.body.len(), options.max_recv_speed).await;
                         let mut status = 0u16;
                         let mut pairs: Vec<(String, String)> = Vec::new();
                         for (name, value) in &response.headers {
@@ -7984,13 +7986,7 @@ fn request_with_options_inner(
                     }
                     // curl's `MAX_RECV_SPEED` is an average over the transfer:
                     // wait out whatever the cap would still be owed.
-                    if let Some(limit) = options.max_recv_speed.filter(|limit| *limit > 0) {
-                        let took = started.elapsed();
-                        let owed = std::time::Duration::from_millis(meta.bytes.len() as u64 * 1000 / limit);
-                        if owed > took {
-                            tokio::time::sleep(owed - took).await;
-                        }
-                    }
+                    pace_received(started.elapsed(), meta.bytes.len(), options.max_recv_speed).await;
                     Ok::<_, String>(meta)
                 })
                 .await;
@@ -9779,6 +9775,46 @@ fn intern_alpn(name: &[u8]) -> &'static [u8] {
 mod internal_tests {
     use super::*;
     use rust_curl_impersonate::Version;
+
+    /// Pacing is a `if owed > took`, so one branch (the `sleep`) runs only when
+    /// the body arrived too fast. Ordinary tests cannot promise that (a load
+    /// spike or a slow start makes the transfer itself take longer than the
+    /// cap owes), and the line then reads as uncovered on a later run while the
+    /// run before it was green. A frozen clock removes the race: the transfer
+    /// is instant, so the owed wait is exact.
+    ///
+    /// One 100 B body at 1000 B/s owes 100 ms. The streaming path hands the
+    /// running total (200 B at the 100 ms mark waits 100 more), and 300 B at
+    /// the 260 ms mark waits only the 40 ms the cap still owes; a clock
+    /// already at the mark waits nothing. An uncapped (`None`, `0`) body never
+    /// waits. The byte-to-millisecond arithmetic is `byte / limit * 1000`, so
+    /// a 1 B/s cap over a huge body cannot overflow a 32-bit
+    /// `Duration::from_millis`.
+    #[tokio::test(start_paused = true)]
+    async fn pacing_waits_out_what_the_cap_owes_and_nothing_more() {
+        let frozen = tokio::time::Instant::now();
+        // 100 B at 1000 B/s owes 100 ms; nothing was spent yet.
+        pace_received(Duration::ZERO, 100, Some(1000)).await;
+        assert_eq!(frozen.elapsed(), Duration::from_millis(100), "100 B at 1000 B/s owes 100 ms");
+        // The streaming path hands the running total, not the chunk: 200 B
+        // owed at the 100 ms mark is 100 ms more.
+        pace_received(frozen.elapsed(), 200, Some(1000)).await;
+        assert_eq!(
+            frozen.elapsed(),
+            Duration::from_millis(200),
+            "the running total, not the body, is paced"
+        );
+        // 300 B owed at 260 ms is 40 ms more, and a clock already at the mark
+        // owes nothing (`if owed > took` is false).
+        pace_received(frozen.elapsed(), 300, Some(1000)).await;
+        assert_eq!(frozen.elapsed(), Duration::from_millis(300), "only the difference is waited");
+        pace_received(frozen.elapsed(), 300, Some(1000)).await;
+        assert_eq!(frozen.elapsed(), Duration::from_millis(300), "a transfer at the mark owes nothing");
+        // No cap (0 or absent) is no wait.
+        pace_received(Duration::ZERO, 10_000, None).await;
+        pace_received(Duration::ZERO, 10_000, Some(0)).await;
+        assert_eq!(frozen.elapsed(), Duration::from_millis(300), "an uncapped body never waits");
+    }
 
     #[test]
     fn version_name_covers_every_http_version() {
