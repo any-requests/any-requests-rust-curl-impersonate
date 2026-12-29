@@ -295,7 +295,7 @@ jobs:
         run: |
           nm -D --defined-only target/release/librust_curl_impersonate_ffi.so \
             | awk '{print $3}' | sort > /tmp/exported.txt
-          grep -oE 'rci_[a-z0-9_]+ *\(' bindings/ffi/rci.h | sed 's/ *($//' | sort -u > /tmp/declared.txt
+          grep -oE '[a-zA-Z0-9_ ]*rci_[a-z0-9_]+ *\(' bindings/ffi/rci.h | sed 's/ *($//' | sed 's/^.*[ *]rci_/rci_/' | sort -u > /tmp/declared.txt
           echo "declared but not exported:"
           comm -23 /tmp/declared.txt /tmp/exported.txt | tee /tmp/missing.txt
           test ! -s /tmp/missing.txt

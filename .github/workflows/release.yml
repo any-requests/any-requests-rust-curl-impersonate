@@ -397,7 +397,7 @@ jobs:
             exit 1
           fi
           echo "library: $library"
-          grep -oE 'rci_[a-z0-9_]+ *\(' bindings/ffi/rci.h | sed 's/ *($//' | sort -u > /tmp/declared.txt
+          grep -oE '[a-zA-Z0-9_ ]*rci_[a-z0-9_]+ *\(' bindings/ffi/rci.h | sed 's/ *($//' | sed 's/^.*[ *]rci_/rci_/' | sort -u > /tmp/declared.txt
           case "${{ matrix.os }}" in
             *windows*)
               # Read the PE export directory directly: dumpbin needs an MSVC
