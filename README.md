@@ -236,7 +236,7 @@ unregistering restores the `generated.rs` definition — `generated.rs` is a
 default, not the single authority.
 
 The whole extension contract is written down in
-[docs/provider-protocol.md](docs/provider-protocol.md): the trait's four
+[docs/design/provider-protocol.md](docs/design/provider-protocol.md): the trait's four
 methods, priority and shadowing, the `load()` lifetime guarantees, the full
 field table a record can express, and the three ways to plug in a source (an
 embedded file, a remote load with the ETag/304 protocol, or something custom
@@ -596,7 +596,7 @@ JA4 and nothing else, so the gates now sweep the whole library:
 `bindings/ffi` exposes the crate as a C ABI shared library (`cdylib` + `rci.h`),
 which Python/Node/Go/Java/C++ and others link directly. The ABI is version 14,
 **73 functions** — the complete, per-function reference a wrapper implements
-against is [docs/native-api.md](docs/native-api.md), generated from `rci.h`,
+against is [docs/guides/native-api.md](docs/guides/native-api.md), generated from `rci.h`,
 `abi-lock.json`, `abi-shapes.json` and the Rust docs and kept current by CI.
 
 | Group | Functions |
@@ -638,9 +638,9 @@ checks), `include/rci.hpp` (header-only C++17, 47 checks), `ruby/rci.rb` (Fiddle
 55 checks), `csharp/Rci.cs` (P/Invoke, 53 checks) and `dart/lib/rci.dart`
 (`dart:ffi` + `package:ffi`, 43 checks). All run against the offline test server
 in CI. Function-level detail: [bindings/ffi/README.md](bindings/ffi/README.md), the full
-reference: [docs/native-api.md](docs/native-api.md);
-per-language walkthrough: [docs/embedding.md](docs/embedding.md); writing a
-wrapper on top of this library: [docs/wrapper-guide.md](docs/wrapper-guide.md).
+reference: [docs/guides/native-api.md](docs/guides/native-api.md);
+per-language walkthrough: [docs/guides/embedding.md](docs/guides/embedding.md); writing a
+wrapper on top of this library: [docs/guides/wrapper-guide.md](docs/guides/wrapper-guide.md).
 
 ## For AI agents
 
@@ -681,7 +681,7 @@ protocol *implementations*, not the fingerprint. The reference project's curl co
 C ABI, prebuilt binaries and official Python/Node bindings are delivery forms
 that this repository does not ship — the C ABI shared library here covers that
 role. The item-by-item matrix is in
-[docs/reference-coverage.md](docs/reference-coverage.md).
+[docs/audits/reference-coverage.md](docs/audits/reference-coverage.md).
 
 ## Build, test, release
 
@@ -747,14 +747,16 @@ Releases binary distribution is unaffected.
 ## About the docs
 
 This README has a Chinese twin, [README.zh-CN.md](README.zh-CN.md). The deeper
-documents are written in Chinese today: [docs/architecture.md](docs/architecture.md)
+documents are written in Chinese today: [docs/design/architecture.md](docs/design/architecture.md)
 (module layout, the 900-product-line budget per file, the one permitted module
-cycle), [docs/testing.md](docs/testing.md) (the coverage gate and its
-denominator), [docs/embedding.md](docs/embedding.md) (how to call the C ABI from
-each language), [docs/wrapper-guide.md](docs/wrapper-guide.md) (how to build a
-wrapper on top), [docs/provider-protocol.md](docs/provider-protocol.md) (the
-extension contract) and [docs/reference-coverage.md](docs/reference-coverage.md)
-(the matrix against curl-impersonate).
+cycle), [docs/guides/testing.md](docs/guides/testing.md) (the coverage gate and its
+denominator), [docs/guides/embedding.md](docs/guides/embedding.md) (how to call the C ABI from
+each language), [docs/guides/wrapper-guide.md](docs/guides/wrapper-guide.md) (how to build a
+wrapper on top), [docs/design/provider-protocol.md](docs/design/provider-protocol.md) (the
+extension contract) and [docs/audits/reference-coverage.md](docs/audits/reference-coverage.md)
+(the matrix against curl-impersonate). [docs/README.md](docs/README.md) is the
+index over every document; the versioning and release procedure is
+[docs/ops/versioning-and-releases.md](docs/ops/versioning-and-releases.md).
 
 ## License
 

@@ -96,7 +96,7 @@ pretending; `CurlOpt`/`CurlInfo`/`CurlECode` enumerate the codes the ABI accepts
 
 The complete per-function reference — prototype, ownership, `options_json`
 keys, callback typedefs, and the JSON keys each call returns — is
-[`docs/native-api.md`](../../docs/native-api.md), generated from `rci.h` and
+[`docs/guides/native-api.md`](../../docs/guides/native-api.md), generated from `rci.h` and
 kept current by CI. This table is the one-line summary.
 
 | Function | Purpose |
@@ -199,7 +199,7 @@ response's own `Set-Cookie` fields parsed with the library's RFC 6265 code
   thread/task; do not call `rci_get` in a hot loop.
 - All returned strings are owned by the library; free them with
   `rci_string_free`. A handle must be freed with `rci_client_free`.
-- The `options_json` key sets are both documented (`docs/native-api.md`'s
+- The `options_json` key sets are both documented (`docs/guides/native-api.md`'s
   two tables) and machine-readable: `rci_option_keys()` reports them from the
   library's own structs, and `tools/render_api_reference.py` fails when the
   prose tables and that report disagree, so a key cannot ship undocumented.
@@ -222,7 +222,7 @@ response's own `Set-Cookie` fields parsed with the library's RFC 6265 code
 
 ## Embedding guide
 
-`docs/embedding.md` is the per-language walkthrough: the full function table,
+`docs/guides/embedding.md` is the per-language walkthrough: the full function table,
 the response shapes, and working examples for C, C++, Python, Node, Go,
 Java/Kotlin, PHP, C# and Swift. This file keeps the function list; that one
 shows how to call it from each language.

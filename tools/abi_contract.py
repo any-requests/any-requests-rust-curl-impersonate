@@ -34,7 +34,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HEADER = os.path.join(ROOT, "bindings", "ffi", "rci.h")
 LOCK = os.path.join(ROOT, "bindings", "ffi", "abi-lock.json")
 LIB_RS = os.path.join(ROOT, "bindings", "ffi", "src", "lib.rs")
-TIMELINE = os.path.join(ROOT, "docs", "abi-timeline.md")
+TIMELINE = os.path.join(ROOT, "docs", "ops", "abi-timeline.md")
 # The compile-time guard, generated from the lock and `include!`d by src/lib.rs.
 GUARD = os.path.join(ROOT, "bindings", "ffi", "src", "abi_guard_generated.rs")
 

@@ -8,10 +8,10 @@ header and the Rust definitions, assembled in one file so every function can be
 implemented from it without reading the Rust source:
 
     python3 -I tools/render_api_reference.py            # verify the checked-in doc
-    python3 -I tools/render_api_reference.py --render   # rewrite docs/native-api.md
+    python3 -I tools/render_api_reference.py --render   # rewrite docs/guides/native-api.md
 
-The checked-in `docs/native-api.md` is compared by CI: a header prototype that
-was added, removed, reordered, or whose `@since` moved makes it stale, so the
+The checked-in `docs/guides/native-api.md` is compared by CI: a header prototype
+that was added, removed, reordered, or whose `@since` moved makes it stale, so the
 reference cannot fall behind the library (it was 17 functions behind once).
 
 It deliberately does not invent prose. Each function's description, its
@@ -31,7 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import abi_contract  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DOC = os.path.join(ROOT, "docs", "native-api.md")
+DOC = os.path.join(ROOT, "docs", "guides", "native-api.md")
 SHAPES = os.path.join(ROOT, "bindings", "ffi", "abi-shapes.json")
 PUBLIC = os.path.join(ROOT, "website", "public", "docs", "native-api.md")
 
@@ -560,7 +560,7 @@ def render():
         "  `rci_client_activity` is `{\"cookies\":[...], \"redirects\":[...]}`; the arrays are",
         "  empty until the handle sees a cookie change or follows a redirect.",
         "- **Registration.** `rci_load_fingerprints` validates and appends a document from",
-        "  `docs/provider-protocol.md`; names it adds (or shadows) resolve for this process.",
+        "  `docs/design/provider-protocol.md`; names it adds (or shadows) resolve for this process.",
         "- **Errors and memory.** Request failures are `{\"error\":\"...\"}` objects. Only",
         "  `rci_client_new*` returns NULL. `char *` results are freed with `rci_string_free`,",
         "  `RciClient *` with `rci_client_free`; both accept NULL.",

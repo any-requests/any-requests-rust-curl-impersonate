@@ -92,13 +92,13 @@ network that blocks raw.githubusercontent.com or github.com still works.
 | The plugin archive the manifest installs (static file) | `https://any-requests.github.io/any-requests-rust-curl-impersonate/rust-curl-impersonate-native.zip` |
 | The plugin manifest | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/.claude-plugin/plugin.json` |
 | The procedure (5 steps, decisions, hard rules) | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/SKILL.md` |
-| The native API reference: every function, prototype, ownership, options, JSON keys | `https://any-requests.github.io/any-requests-rust-curl-impersonate/docs/native-api.md` |
+| The native API reference: every function, prototype, ownership, options, JSON keys | `https://any-requests.github.io/any-requests-rust-curl-impersonate/docs/guides/native-api.md` |
 | The C ABI contract: 73 functions, JSON shapes, ownership | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/references/api.md` |
 | Symptom → cause | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/references/troubleshooting.md` |
 | Per-language notes (python, java, go, node, php, csharp, swift, android, c, rust) | `https://any-requests.github.io/any-requests-rust-curl-impersonate/skills/rust-curl-impersonate-native/references/languages/<language>.md` |
 | Authoritative C header | `https://any-requests.github.io/any-requests-rust-curl-impersonate/rci.h` |
-| Full per-language walkthrough (C, C++, Python, Node, Go, Java, PHP, C#, Swift) | `https://any-requests.github.io/any-requests-rust-curl-impersonate/docs/embedding.md` |
-| Building a wrapper library on top of this one | `https://any-requests.github.io/any-requests-rust-curl-impersonate/docs/wrapper-guide.md` |
+| Full per-language walkthrough (C, C++, Python, Node, Go, Java, PHP, C#, Swift) | `https://any-requests.github.io/any-requests-rust-curl-impersonate/docs/guides/embedding.md` |
+| Building a wrapper library on top of this one | `https://any-requests.github.io/any-requests-rust-curl-impersonate/docs/guides/wrapper-guide.md` |
 | Rust API overview | `https://any-requests.github.io/any-requests-rust-curl-impersonate/README.md` |
 
 Ready-made bindings, downloadable as single files:
@@ -125,7 +125,7 @@ headers, an unknown option refused, a 302 returned rather than followed,
 `follow_safe` refusing a loopback hop, the cookie jar carrying between two
 requests on one handle, the wire profile, and a record registered at run time.
 Copy that list before writing code; it is also the list in
-`docs/wrapper-guide.md` §9.
+`docs/guides/wrapper-guide.md` §9.
 
 ## Get the library
 
@@ -204,7 +204,7 @@ machine. Fix that before writing any wrapper code.
 ## If you are writing an SDK on top of this
 
 Read
-[`docs/wrapper-guide.md`](https://any-requests.github.io/any-requests-rust-curl-impersonate/docs/wrapper-guide.md)
+[`docs/guides/wrapper-guide.md`](https://any-requests.github.io/any-requests-rust-curl-impersonate/docs/guides/wrapper-guide.md)
 before choosing a design: it covers which path to take, what a wrapper has to
 add (handle lifetime, binary-safe bodies, one error model, ownership), where
 cross-request state lives, how to widen the ABI, and an acceptance checklist.

@@ -56,7 +56,7 @@ export function SiteFooter() {
           </a>
           <a
             className="site-footer__link"
-            href={`${REPO}/blob/main/docs/reference-coverage.md`}
+            href={`${REPO}/blob/main/docs/audits/reference-coverage.md`}
             target="_blank"
             rel="noreferrer noopener"
           >

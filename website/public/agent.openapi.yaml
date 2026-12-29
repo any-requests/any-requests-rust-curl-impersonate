@@ -252,7 +252,7 @@ paths:
             text/x-c:
               schema:
                 type: string
-  /docs/embedding.md:
+  /docs/guides/embedding.md:
     get:
       operationId: getEmbeddingGuide
       summary: 'The full walkthrough per language — C, C++, Python, Node, Go, Java,
@@ -268,7 +268,7 @@ paths:
             text/markdown:
               schema:
                 type: string
-  /docs/wrapper-guide.md:
+  /docs/guides/wrapper-guide.md:
     get:
       operationId: getWrapperGuide
       summary: 'Building a library on top of this one — path choice, what the wrapper

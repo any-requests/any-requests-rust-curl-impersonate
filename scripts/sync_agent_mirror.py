@@ -128,21 +128,26 @@ DOCS = [
     # The Chinese README is a full mirror, stored next to README.md at the
     # repository root and published next to it on the site as /README.zh-CN.md.
     ("README.zh-CN.md", "README.zh-CN.md"),
-    ("docs/embedding.md", "docs/embedding.md"),
-    ("docs/wrapper-guide.md", "docs/wrapper-guide.md"),
-    ("docs/provider-protocol.md", "docs/provider-protocol.md"),
-    ("docs/architecture.md", "docs/architecture.md"),
-    ("docs/testing.md", "docs/testing.md"),
+    # Sources live under their repository category directory, and the site
+    # publishes them at the same relative path: the README copies ship verbatim,
+    # so their `docs/<category>/x.md` links have to resolve on the site as well.
+    ("docs/guides/embedding.md", "docs/guides/embedding.md"),
+    ("docs/guides/wrapper-guide.md", "docs/guides/wrapper-guide.md"),
+    ("docs/design/provider-protocol.md", "docs/design/provider-protocol.md"),
+    ("docs/design/architecture.md", "docs/design/architecture.md"),
+    ("docs/design/extension-watch.md", "docs/design/extension-watch.md"),
+    ("docs/guides/testing.md", "docs/guides/testing.md"),
     # The generated per-function reference a wrapper author implements against.
-    ("docs/native-api.md", "docs/native-api.md"),
-    ("docs/reference-coverage.md", "docs/reference-coverage.md"),
+    ("docs/guides/native-api.md", "docs/guides/native-api.md"),
+    ("docs/audits/reference-coverage.md", "docs/audits/reference-coverage.md"),
     # The ABI timeline is generated from abi-lock.json and is the document a
     # wrapper author reads to know which version a function arrived in.
-    ("docs/abi-timeline.md", "docs/abi-timeline.md"),
+    ("docs/ops/abi-timeline.md", "docs/ops/abi-timeline.md"),
     ("bindings/ffi/rci.h", "rci.h"),
     # Published twice: agent.md links it as /bindings/README.md, while the
-    # READMEs link it by its repository path, which has to resolve on the site
-    # too. Copies stay verbatim, so links do not need rewriting per location.
+    # READMEs and this archive link it by its repository path, which has to
+    # resolve on the site too. Copies stay verbatim, so links do not need
+    # rewriting per location.
     ("bindings/ffi/README.md", "bindings/README.md"),
     ("bindings/ffi/README.md", "bindings/ffi/README.md"),
 ]

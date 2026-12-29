@@ -279,7 +279,7 @@ from the ABI's own structs.
   `rci_client_activity` is `{"cookies":[...], "redirects":[...]}`; the arrays are
   empty until the handle sees a cookie change or follows a redirect.
 - **Registration.** `rci_load_fingerprints` validates and appends a document from
-  `docs/provider-protocol.md`; names it adds (or shadows) resolve for this process.
+  `docs/design/provider-protocol.md`; names it adds (or shadows) resolve for this process.
 - **Errors and memory.** Request failures are `{"error":"..."}` objects. Only
   `rci_client_new*` returns NULL. `char *` results are freed with `rci_string_free`,
   `RciClient *` with `rci_client_free`; both accept NULL.
@@ -2011,7 +2011,7 @@ until the next call on the same thread.
 
 ```text
 Append a JSON document to the process's fingerprint library. `json` is a
-document in the library schema (docs/provider-protocol.md): a bare record,
+document in the library schema (docs/design/provider-protocol.md): a bare record,
 an array of records, or {"fingerprints":[...]}. Records become selectable
 with rci_client_new immediately; a name they share with a built-in record
 resolves to the document's version for this process. The document is

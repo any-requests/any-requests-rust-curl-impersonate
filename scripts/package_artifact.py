@@ -180,7 +180,7 @@ def stage(target, version, target_dir, out_dir):
         source = os.path.join(ROOT, "bindings", "ffi", name)
         if os.path.exists(source):
             shutil.copy2(source, os.path.join(stage_dir, "include", name))
-    timeline = os.path.join(ROOT, "docs", "abi-timeline.md")
+    timeline = os.path.join(ROOT, "docs", "ops", "abi-timeline.md")
     if os.path.exists(timeline):
         shutil.copy2(timeline, os.path.join(stage_dir, "ABI_TIMELINE.md"))
     shutil.copy2(os.path.join(ROOT, "LICENSE"), os.path.join(stage_dir, "LICENSE"))
@@ -215,7 +215,7 @@ def stage(target, version, target_dir, out_dir):
         shutil.copy2(note, os.path.join(stage_dir, "USING_THIS_ARCHIVE.md"))
     # The per-language embedding guide belongs with the archive: someone who
     # downloads it should not have to find the repository to learn the API.
-    guide = os.path.join(ROOT, "docs", "embedding.md")
+    guide = os.path.join(ROOT, "docs", "guides", "embedding.md")
     if os.path.exists(guide):
         shutil.copy2(guide, os.path.join(stage_dir, "EMBEDDING.md"))
     # The Java binding is a standalone Maven project, so it ships as source:

@@ -3,9 +3,9 @@
 本库的指纹逻辑只有 Rust 这一份实现。其它语言通过一份 **C ABI 共享库**
 （或静态库）使用它：一个 `.so` / `.dylib` / `.dll`，加一个 `rci.h`。
 
-- 想直接用 Rust：[README](../README.md) 里的 `Client` / `Profile`。
-- 想看完整函数语义：[bindings/ffi/README.md](../bindings/ffi/README.md)。
-- 想加自己的指纹记录但不发版：[provider-protocol.md](provider-protocol.md)。
+- 想直接用 Rust：[README](../../README.md) 里的 `Client` / `Profile`。
+- 想看完整函数语义：[bindings/ffi/README.md](../../bindings/ffi/README.md)。
+- 想加自己的指纹记录但不发版：[provider-protocol.md](../design/provider-protocol.md)。
 
 本文档回答三件事：**底层到底暴露了哪些函数和签名**、**这些函数返回的 JSON
 长什么样**，以及**每种语言怎么把库接进来**。文中「已实测」的说法，都在本机
@@ -148,7 +148,7 @@ ABI 版本 **14**，`rci_version()` 返回它。共 **73 个函数**，全部 `e
 签名以 `rci.h` 为准。v1 的全部签名和 JSON 字段在 v2 里保持不变。
 
 下表的「引入」一列是每个函数进入公共契约的 ABI 版本（与 `rci.h` 的
-`@since` 标记一一对应，完整日期见 [abi-timeline.md](abi-timeline.md)）；
+`@since` 标记一一对应，完整日期见 [abi-timeline.md](../ops/abi-timeline.md)）；
 「所有权」一列是封装时最容易出错的地方：
 
 | 引入 | 种类 | 签名 | 返回 | 所有权 |
@@ -360,7 +360,7 @@ userinfo 也会报错（UDP ASSOCIATE 的握手是 no-auth）。
 | `char *rci_load_fingerprints(const char *json)` | 把一份库 schema 的 JSON 文档注册进当前进程 |
 
 文档是 `{...}` 单条、`[...]` 列表、或 `{"fingerprints":[...]}` 包装（schema 见
-[provider-protocol.md](provider-protocol.md)）。注册后新名字立刻能用于
+[provider-protocol.md](../design/provider-protocol.md)）。注册后新名字立刻能用于
 `rci_client_new`；与内置记录同名时覆盖内置的那条（本进程内，优先级 user=100）。
 文档先整体校验再接纳，坏的一份整份拒绝。成功返回 `"{}"`，失败 `{"error":"…"}`。
 
@@ -995,7 +995,7 @@ akamai: 1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p
      补上。Python 封装不用动——它读头文件。
   6. 提交。CI 会再核对六处一致。
 
-当前的完整时间线见 [`abi-timeline.md`](abi-timeline.md)（ABI 1 的 7 个函数、
+当前的完整时间线见 [`abi-timeline.md`](../ops/abi-timeline.md)（ABI 1 的 7 个函数、
 ABI 2 的 10 个函数、ABI 3 的 5 个函数、ABI 4 的 5 个函数、ABI 5 的 12 个函数、ABI 6 的 8 个（raw TLS 6 个 + FTP 与 `rci_protocol_run`），ABI 7 的 1 个流式带选项请求（`rci_request_stream_with_options`）、ABI 8 的 `rci_cookie_header`、ABI 9 的 `rci_form_boundary`、ABI 10 的 `rci_request_wait`、ABI 11 的 `rci_option_keys`、ABI 12 的 9 个（库目录 `rci_libraries`/`rci_library_records`/`rci_library_version`/`rci_client_new_from_pool`、provider 生命周期 `rci_provider_*`、`rci_client_direct_queries`）、ABI 14 的 12 个（`rci_profile_install`/`rci_profile_register`/`rci_profile_headers_after_negotiation`、`rci_tls_info`、会话句柄 `rci_session_open`/`send`/`send_nl`/`recv`/`take`/`take_line`/`starttls`/`close`），共 73 个；ABI 13 不加函数，统一响应形状）。
 
 ---

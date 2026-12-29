@@ -206,7 +206,7 @@ let profile = Profile::find("acme_client").expect("no install step needed");
 验证），卸载后恢复 `generated.rs` 原定义——所以 `generated.rs` 是"默认值"，
 不再是唯一权威。
 
-整份扩展契约写在 [docs/provider-protocol.md](docs/provider-protocol.md)：trait 的四个
+整份扩展契约写在 [docs/design/provider-protocol.md](docs/design/provider-protocol.md)：trait 的四个
 方法、优先级与遮蔽规则、`load()` 的生命周期保证、一条记录能表达的完整字段表，
 以及三种数据源接入方式（内嵌文件、远端加载（ETag/304）、或者完全自定义，见
 `examples/custom_provider.rs`）。
@@ -527,7 +527,7 @@ btls-sys 会读取，本 crate 的 `build.rs` 再从生成的 bindings 里探测
 
 仓库内的 `bindings/ffi` 把本 crate 暴露成 C ABI 共享库（`cdylib` + `rci.h`），
 Python/Node/Go/Java/C++ 等都可以直接链接。ABI 版本为 **14**，共 **73 个函数**——
-封装作者按图索骥的逐函数完整参考是 [docs/native-api.md](docs/native-api.md)，
+封装作者按图索骥的逐函数完整参考是 [docs/guides/native-api.md](docs/guides/native-api.md)，
 它由 `rci.h`、`abi-lock.json`、`abi-shapes.json` 与 Rust 文档注释生成，CI 保证不落后。
 
 | 分组 | 函数 |
@@ -567,8 +567,8 @@ C++17，47 项检查）、`ruby/rci.rb`（Fiddle，55 项检查）、`csharp/Rci
 （P/Invoke，53 项检查）、`dart/lib/rci.dart`（`dart:ffi` + `package:ffi`，
 43 项检查）。全部在 CI 里对离线测试服务器跑通。函数级细节见
 [bindings/ffi/README.md](bindings/ffi/README.md)；逐语言接法见
-[docs/embedding.md](docs/embedding.md)；在本库之上写封装见
-[docs/wrapper-guide.md](docs/wrapper-guide.md)。
+[docs/guides/embedding.md](docs/guides/embedding.md)；在本库之上写封装见
+[docs/guides/wrapper-guide.md](docs/guides/wrapper-guide.md)。
 
 ## 给 AI agent
 
@@ -600,7 +600,7 @@ claude plugin install rust-curl-impersonate-native@any-requests-rust-curl-impers
 `ech_config()` 配置，`ech=` 的查询交给调用方）。参考项目的 curl 命令行、
 libcurl C ABI、预编译二进制与官方
 Python/Node 绑定属于交付形态，不在本仓库内置——这里的 C ABI 共享库承担了
-对应的角色。逐项矩阵见 [docs/reference-coverage.md](docs/reference-coverage.md)。
+对应的角色。逐项矩阵见 [docs/audits/reference-coverage.md](docs/audits/reference-coverage.md)。
 
 ## 构建、测试、发布
 
@@ -658,12 +658,13 @@ path 依赖，届时需要把 `vendor/` 下的修改上游化；GitHub Releases 
 ## 关于文档
 
 本 README 的英文版是 [README.md](README.md)。更深的文档目前以中文写成：
-[docs/architecture.md](docs/architecture.md)（模块划分、每文件 900 行产品代码预算、
-唯一允许的模块环）、[docs/testing.md](docs/testing.md)（覆盖率门禁与分母口径）、
-[docs/embedding.md](docs/embedding.md)（各语言如何调用 C ABI）、
-[docs/wrapper-guide.md](docs/wrapper-guide.md)（如何在本库之上写封装）、
-[docs/provider-protocol.md](docs/provider-protocol.md)（扩展契约）与
-[docs/reference-coverage.md](docs/reference-coverage.md)（与 curl-impersonate 的矩阵）。
+[docs/design/architecture.md](docs/design/architecture.md)（模块划分、每文件 900 行产品代码预算、
+唯一允许的模块环）、[docs/guides/testing.md](docs/guides/testing.md)（覆盖率门禁与分母口径）、
+[docs/guides/embedding.md](docs/guides/embedding.md)（各语言如何调用 C ABI）、
+[docs/guides/wrapper-guide.md](docs/guides/wrapper-guide.md)（如何在本库之上写封装）、
+[docs/design/provider-protocol.md](docs/design/provider-protocol.md)（扩展契约）与
+[docs/audits/reference-coverage.md](docs/audits/reference-coverage.md)（与 curl-impersonate 的矩阵）。全部文档的索引在 [docs/README.md](docs/README.md)，
+版本号与发版流程见 [docs/ops/versioning-and-releases.md](docs/ops/versioning-and-releases.md)。
 
 ## 许可证
 

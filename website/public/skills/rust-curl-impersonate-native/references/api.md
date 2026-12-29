@@ -458,7 +458,7 @@ new   : cloud_premium -> wire=chrome150, fidelity=exact
 ```
 
 The record schema (fields for TLS, HTTP/2, HTTP/3, headers, multipart boundary,
-cookie splitting) is in the upstream repository's `docs/provider-protocol.md`.
+cookie splitting) is in the upstream repository's `docs/design/provider-protocol.md`.
 
 ## Providers (`rci_provider_list` and friends, ABI 12)
 

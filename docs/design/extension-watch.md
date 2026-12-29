@@ -103,7 +103,7 @@ python3 -I tools/capture/check_new_versions.py --json   # 给定时任务用
 ## 五、当前的覆盖面
 
 `tools/extension_registry.py` 生成的
-[`extension-registry.md`](extension-registry.md) 是当前快照：Chrome 抓包里出现过的
+[`extension-registry.md`](https://github.com/any-requests/any-requests-rust-curl-impersonate/blob/main/goal-evidence/extension-registry.md) 是当前快照：Chrome 抓包里出现过的
 扩展位、BoringSSL 认识但 Chrome 没用的扩展位，逐条标明本仓库怎么发（native /
 patch / cache / unsupported）。
 

@@ -19,8 +19,8 @@ the header and the Rust definition are compared against it on every run:
 Usage:
     python3 tools/check_abi.py                 # CI gate, read-only
     python3 tools/check_abi.py --add           # freeze what the header now has
-    python3 tools/check_abi.py --timeline      # print docs/abi-timeline.md
-    python3 tools/check_abi.py --render-timeline   # rewrite docs/abi-timeline.md
+    python3 tools/check_abi.py --timeline      # print docs/ops/abi-timeline.md
+    python3 tools/check_abi.py --render-timeline   # rewrite docs/ops/abi-timeline.md
 
 `--add` refuses to change the `@since` marker or the shape of a function that
 is already in the lock. A new entry gets the current `ABI version N` from the
@@ -408,7 +408,7 @@ def add(lock, functions, header_version):
 
 
 def timeline(lock):
-    """`docs/abi-timeline.md`, generated from the lock."""
+    """`docs/ops/abi-timeline.md`, generated from the lock."""
     lines = [
         "# C ABI 时间线",
         "",
@@ -445,8 +445,8 @@ def render_timeline_text(lock):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--add", action="store_true", help="freeze the functions rci.h now declares")
-    parser.add_argument("--timeline", action="store_true", help="print docs/abi-timeline.md")
-    parser.add_argument("--render-timeline", action="store_true", help="rewrite docs/abi-timeline.md from the lock")
+    parser.add_argument("--timeline", action="store_true", help="print docs/ops/abi-timeline.md")
+    parser.add_argument("--render-timeline", action="store_true", help="rewrite docs/ops/abi-timeline.md from the lock")
     parser.add_argument(
         "--skip-released",
         action="store_true",
@@ -476,7 +476,7 @@ def main():
         # is the source of the guard.
         if write_guard(new_lock):
             print(f"regenerated {os.path.relpath(contract.GUARD, contract.ROOT)}")
-        print("now run `--render-timeline` and commit abi-lock.json, abi_guard_generated.rs and docs/abi-timeline.md")
+        print("now run `--render-timeline` and commit abi-lock.json, abi_guard_generated.rs and docs/ops/abi-timeline.md")
         return 0
 
     found = problems(header_text, functions, lock) + rust_found + mechanism_problems()

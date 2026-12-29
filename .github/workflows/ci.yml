@@ -41,9 +41,14 @@ jobs:
         run: rustfmt --edition 2021 --check $(git ls-files 'src/*.rs' 'src/**/*.rs' 'bindings/ffi/src/*.rs' 'bindings/ffi/tests/*.rs' 'tests/*.rs' 'examples/*.rs')
       - name: Layout rules
         run: python3 -I scripts/check_structure.py
+      # Documents live in docs/<category>/ with docs/README.md as their index;
+      # this gate also proves every relative link between them resolves, so a
+      # reorganisation cannot leave a dead link behind.
+      - name: Documentation layout
+        run: python3 -I scripts/check_docs.py
       # The published site is generated from the doc comments, so a broken
       # intra-doc link is a dead link on the site. This was documented as a
-      # gate in docs/architecture.md but never run by CI; it had been failing
+      # gate in docs/design/architecture.md but never run by CI; it had been failing
       # on `main` (a duplicated outer `///` on a `pub mod` line moved every
       # link in that module's own docs into the crate root's scope).
       - name: Doc comments resolve

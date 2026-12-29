@@ -1185,7 +1185,7 @@ char *rci_protocol_run(const char *profile, const char *url,
 const char *rci_last_error(void);
 
 /* Append a JSON document to the process's fingerprint library. `json` is a
- * document in the library schema (docs/provider-protocol.md): a bare record,
+ * document in the library schema (docs/design/provider-protocol.md): a bare record,
  * an array of records, or {"fingerprints":[...]}. Records become selectable
  * with rci_client_new immediately; a name they share with a built-in record
  * resolves to the document's version for this process. The document is
