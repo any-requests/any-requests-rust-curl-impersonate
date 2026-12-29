@@ -16,7 +16,7 @@
 ### L1 Rust 单元测试
 
 - **覆盖**：`src/` 内 524 处 `#[test]`（含 `*_tests.rs` 拆出的模块）、
-  `bindings/ffi/src/` 144 处；`cargo test --workspace --all-targets` 本机
+  `bindings/ffi/src/` 144 处（含 1 处 `#[tokio::test]` 的冻结时钟用例）；`cargo test --workspace --all-targets` 本机
   `366 + 26 + 2 + 6` 个用例全绿。`scripts/coverage.sh` 用 nightly `llvm-cov`
   三遍合并，要求每一条**可达**产品行都被执行，只放过按文本识别的括号 artifact
   与登记在案的不可达防御。
