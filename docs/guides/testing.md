@@ -116,6 +116,36 @@ llvm-cov 会把一个**已执行**的 `if` / `for` / `while let` 块的收尾 `}
 其余任何一行未覆盖都会让脚本失败，并在 stderr 打印 `uncovered code: file:line`。
 这是门禁要守护的部分。
 
+## 交付二进制的运行时泄漏门禁
+
+覆盖率管源码行，`tests/abi.rs` 管 Rust 里的 C ABI 调用，但两者都看不到一件事：
+C 调用方拿到 `rci_*` 返回的堆字符串后**有没有还**。所有权在 `rci_string_free`
+之后就交出去了，Rust 的 Drop 不再负责；一个连接泄漏 1.4 MB 的 TLS 全局、一条
+错误分支泄漏一个 `CString`，都不会让任何一条测试变红。门禁是
+`scripts/leak_smoke.py`：
+
+```bash
+# 对一个归档跑（与 release_smoke.py 同一个 C 驱动，只换成 valgrind 执行）
+python3 -I scripts/leak_smoke.py /tmp/localdist/rust-curl-impersonate-ffi-0.7.0-x86_64-unknown-linux-gnu.tar.gz
+
+# 证明门禁不是空壳：一个正确 free 的程序必须过，一个故意漏 free 的程序必须退出 7
+python3 -I scripts/leak_smoke.py --self-test
+```
+
+判读规则：valgrind 参数固定为 `--leak-check=full --errors-for-leak-kinds=definite
+--error-exitcode=7`，只有驱动打印 `all runtime checks passed`、`definitely lost:
+0 bytes`、退出码 0 三者同时成立才算通过；`still reachable`（BoringSSL、TLS 全局）
+不算失败。valgrind 在宿主 CPU 上插桩，所以只有宿主的 glibc 目标会被执行，
+其余（qemu-only、Windows、Apple、Android）打印 `skip` 返回 0，文件级由
+`verify_release.py` 覆盖；valgrind 不存在时同样 `skip`，**不会静默变绿**。
+
+门禁的失败模式由 `scripts/test_leak_smoke.py` 钉住（10 项）：判读逻辑用真实
+valgrind 报告文本测、参数与 `NATIVE` 表必须指向 `release_smoke.py` 的
+`LINUX_TARGETS`、别的 target 与缺 valgrind 都是 `skip`、`Live` 类真跑干净/泄漏
+两个程序。CI 的 `ffi` job 在 `Test and run the leak gate` 步骤先测试再实跑。
+逐层评估与剩余缺口见 `docs/audits/2026-12-30-native-test-framework.md`（仓库内文档，
+不进站点镜像）。
+
 ## 协议内部路径
 
 HTTP/3 的完整往返（真实 QUIC 握手、SETTINGS、HEADERS/DATA、QPACK、SOCKS

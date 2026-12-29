@@ -467,3 +467,18 @@ jobs:
         run: python3 -I scripts/test_verify_release.py
       - name: Test the release smoke runner
         run: python3 -I scripts/test_release_smoke.py
+      # A request that answers can still leak the string it returns; the ABI
+      # hands heap strings to the caller, and Rust drops nothing on the C side
+      # of that boundary. The tests first prove the gate fails a real leak
+      # (exit 7 and valgrind's definite-loss line) and passes a clean run,
+      # then the gate itself runs the same driver `release_smoke.py` exports
+      # under valgrind. valgrind is preinstalled on the runner image.
+      - name: Test and run the leak gate
+        run: |
+          python3 -I scripts/test_leak_smoke.py
+          cargo build -p rust-curl-impersonate-ffi --release
+          version=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          python3 -I scripts/package_artifact.py --target x86_64-unknown-linux-gnu \
+            --version "$version" --out /tmp/archive-leak
+          python3 -I scripts/leak_smoke.py \
+            "/tmp/archive-leak/rust-curl-impersonate-ffi-$version-x86_64-unknown-linux-gnu.tar.gz"

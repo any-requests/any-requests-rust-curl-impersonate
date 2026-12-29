@@ -18,6 +18,7 @@
 |---|---|
 | [`abi-gap-audit.md`](audits/abi-gap-audit.md) | C ABI 能力缺口审查（ABI 11 → 14 的收口过程与逐项结论） |
 | [`reference-coverage.md`](audits/reference-coverage.md) | 与参考项目 curl-impersonate 的功能覆盖对比（47/48 target、10 个 HTTP/3 指纹、真实缺口） |
+| [`2026-12-30-native-test-framework.md`](audits/2026-12-30-native-test-framework.md) | native 层测试框架逐层评估（L1-L8 覆盖与缺口、本轮补的 valgrind 泄漏门禁、仍存在的缺口） |
 
 ## design/
 

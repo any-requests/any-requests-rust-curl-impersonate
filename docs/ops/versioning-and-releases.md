@@ -181,6 +181,7 @@ cd /tmp/verify && sha256sum --ignore-missing -c SHA256SUMS
 # 3. 对下载到的真实归档再跑一遍逐文件核对与冒烟（与 CI release job 同一脚本）
 python3 scripts/verify_release.py /tmp/verify
 python3 scripts/release_smoke.py /tmp/verify/rust-curl-impersonate-ffi-0.8.0-x86_64-unknown-linux-gnu.tar.gz
+python3 scripts/leak_smoke.py /tmp/verify/rust-curl-impersonate-ffi-0.8.0-x86_64-unknown-linux-gnu.tar.gz
 
 # 4. 站点入口指向的文档与归档全部可达
 python3 scripts/check_agent_entry.py --live --site-only
@@ -199,6 +200,8 @@ python3 scripts/check_agent_entry.py --live --site-only
   `README.md, EMBEDDING.md and LICENSE ship` → `1 archive(s) checked, 0 failure(s)`
 - `scripts/release_smoke.py …tar.gz` → `all runtime checks passed`、
   `all shared-library checks passed`、`ok x86_64-unknown-linux-gnu`
+- `scripts/leak_smoke.py …tar.gz` → 10 条运行时断言全 `ok`、`definitely lost: 0 bytes in 0 blocks`、
+  `ERROR SUMMARY: 0 errors from 0 contexts`、`ok x86_64-unknown-linux-gnu: no definite leak under valgrind`
 
 > 第一步 `gh release view` 在仓库目录外会报 `failed to run git: fatal: 不是 git 仓库`；
 > 必须在仓库根目录执行（`gh` 靠 git remote 定位仓库），或在命令里写全 `-R owner/repo`。
@@ -272,6 +275,11 @@ python3 scripts/verify_release.py /tmp/localdist
 
 # 真跑归档：解包 → 编译一段 C 驱动 → 发真请求；再用 dlopen 加载交付的 .so
 python3 scripts/release_smoke.py /tmp/localdist/rust-curl-impersonate-ffi-0.7.0-x86_64-unknown-linux-gnu.tar.gz
+
+# 泄漏门禁：同一个驱动在 valgrind 下跑，C 调用方该还的堆字符串有没有还
+python3 scripts/leak_smoke.py /tmp/localdist/rust-curl-impersonate-ffi-0.7.0-x86_64-unknown-linux-gnu.tar.gz
+# 门禁自测：一个正确 free 的程序必须过，一个故意漏 free 的程序必须以退出码 7 失败
+python3 scripts/leak_smoke.py --self-test
 ```
 
 **实跑（2026-12-30）**：
@@ -290,6 +298,11 @@ python3 scripts/release_smoke.py /tmp/localdist/rust-curl-impersonate-ffi-0.7.0-
   `hello from rust-curl-impersonate`、`rci_tls_info`、`rci_request_start`+`rci_request_wait`、
   `rci_cookie_header`、`rci_profile_info` 错误路径），dlopen 段 `all shared-library checks passed`
   （`abi version 14 through dlopen` / `rci_get` / `rci_request_with`）→ 末尾 `ok   x86_64-unknown-linux-gnu`
+- `scripts/leak_smoke.py …tar.gz` → `definitely lost: 0 bytes in 0 blocks`、
+  `ERROR SUMMARY: 0 errors from 0 contexts`、`ok   x86_64-unknown-linux-gnu: no definite leak under valgrind`（约 5 秒）
+- `scripts/leak_smoke.py --self-test` → `clean driver: exit 0, no definite loss`、
+  `leaking driver: exit 7, ==…== definitely lost: 631 bytes in 1 blocks`、
+  `ok   the gate passes a clean run and fails a leak`
 
 > 若本机有 qemu 与对应 sysroot，`release_smoke.py` 还能对 `aarch64-gnu`、`armv7-gnueabihf`、
 > `i686-gnu`、`aarch64-musl` 逐目标真跑（用 `zig cc -target …-musl -static -lc++` 构建 musl 驱动）。
@@ -301,13 +314,16 @@ python3 scripts/release_smoke.py /tmp/localdist/rust-curl-impersonate-ffi-0.7.0-
 |---|---|---|
 | `scripts/verify_release.py <dir>` | 归档**文件级**正确性：文件名 version/target、`rci.h` 声明的 ABI 与锁一致、头文件原型逐条等于 `abi-lock.json`、`ABI_TIMELINE.md` 是渲染结果、库的 machine/bits 属于目标、glibc/musl/android 依赖正确、导出符号集合恰等于锁、Python 冒烟脚本断言 ABI 14 | CI release job 的 `Every archive matches its target` 步骤；本地预演 |
 | `scripts/release_smoke.py <archive>` | 归档**运行时**正确性：解包、编译真实 C 驱动并运行、`dlopen` 交付的 `.so`、发请求到本地测试服务器 | 本地预演（可在本机能执行的 6 个 Linux 目标上跑）；主机不支持的目标 `skip` |
+| `scripts/leak_smoke.py <archive>` | 归档**运行时泄漏**：同一个 C 驱动在 `valgrind --errors-for-leak-kinds=definite --error-exitcode=7` 下跑，任何 `definitely lost` 字节即失败 | CI `ffi` job 的 `Test and run the leak gate`；本地预演；只在宿主原生架构上执行，其余 `skip` |
 
-两者的失败模式也都有测试钉住：`scripts/test_verify_release.py`（16 项，好坏归档各造一个）、
-`scripts/test_release_smoke.py`（8 项）。CI 的 `ffi` job 在 `Test the PE export reader` 之后跑这两个。
+三者的失败模式都有测试钉住：`scripts/test_verify_release.py`（16 项，好坏归档各造一个）、
+`scripts/test_release_smoke.py`（8 项）、`scripts/test_leak_smoke.py`（10 项，含真跑一个干净程序
+与一个泄漏程序，证明门禁不空）。CI 的 `ffi` job 在 `Test the PE export reader` 之后依次跑它们。
 
 **实跑（2026-12-30）**：`test_verify_release.py` → `Ran 16 tests … OK`；
 `test_release_smoke.py` → `OK`（并 `skip armv7-linux-androideabi: this host cannot execute it;
-verify_release.py covers its files`）；`tools/test_check_abi.py` → `Ran 16 tests … OK`。
+verify_release.py covers its files`）；`test_leak_smoke.py` → `Ran 10 tests … OK`（含 `clean driver: exit 0`
+/ `leaking driver: exit 7`）；`tools/test_check_abi.py` → `Ran 16 tests … OK`。
 
 ---
 
@@ -327,7 +343,9 @@ verify_release.py covers its files`）；`tools/test_check_abi.py` → `Ran 16 t
 
 - `python3 tools/check_abi.py --render-timeline` → `docs/ops/abi-timeline.md is up to date`，
   随后 `python3 tools/check_abi.py` → `OK: ABI 14, 73 functions, every shipped signature matches abi-lock.json`
-- `python3 tools/render_api_reference.py --render` → `wrote docs/guides/native-api.md and website/public/docs/guides/native-api.md`，
+- `python3 tools/render_api_reference.py --render` → `wrote docs/guides/native-api.md and website/public/docs/native-api.md`
+  （`website/public/docs/guides/` 下的那份由 `scripts/sync_agent_mirror.py` 同步，两者内容相同，
+  `md5sum` 三份一致 `cea1d9ba…aef14e`）
   随后 `python3 tools/render_api_reference.py --check` → `OK: native API reference covers 73 functions, 101 handle and 96 request option keys`
 - `python3 scripts/sync_agent_mirror.py --check` → `mirror matches 30 published files, archive packs the same 30`
 - `python3 scripts/check_agent_entry.py` → `14 published documents match their source` 等全绿
@@ -356,4 +374,4 @@ verify_release.py covers its files`）；`tools/test_check_abi.py` → `Ran 16 t
 3. 本地跑第四节 4.1 的全部门禁 + 第六节预演一个归档。
 4. `git tag -a vX.Y.Z` + `git push origin main vX.Y.Z`。
 5. 等 `release.yml` 绿；`gh release view` 核对 18 个资产；下载一个归档跑
-   `verify_release.py` + `release_smoke.py` + `check_agent_entry.py --live --site-only`。
+   `verify_release.py` + `release_smoke.py` + `leak_smoke.py` + `check_agent_entry.py --live --site-only`。
