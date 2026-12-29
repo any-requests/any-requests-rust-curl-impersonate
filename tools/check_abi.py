@@ -437,6 +437,11 @@ def timeline(lock):
     return "\n".join(lines).rstrip() + "\n"
 
 
+def render_timeline_text(lock):
+    """The timeline document alone, without the `OK:` verdict main prints."""
+    return timeline(lock)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--add", action="store_true", help="freeze the functions rci.h now declares")

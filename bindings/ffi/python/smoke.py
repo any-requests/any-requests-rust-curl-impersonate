@@ -1,4 +1,4 @@
-"""Exercise every function of the C ABI v4 with ctypes.
+"""Exercise every function of the C ABI with ctypes.
 
 Run against a locally built library and a local HTTP server:
 
@@ -333,15 +333,20 @@ check("upload status 200", uploaded.get("status") == 200)
 check("upload reports upload_size", uploaded.get("upload_size") == 6)
 lib.rci_client_free(uploader)
 
+lib.rci_request_poll.argtypes = [P]
+lib.rci_request_poll.restype = P
+lib.rci_request_wait.argtypes = [P, ctypes.c_uint64]
+lib.rci_request_wait.restype = P
 jobbed = lib.rci_client_new(b"chrome150")
 job = lib.rci_request_start(jobbed, b"GET", (BASE + "/index.html").encode(), None)
 check("a job starts", bool(job))
-finished = None
-for _ in range(5000):
-    finished = lib.rci_request_poll(job)
-    if finished:
-        break
+# `rci_request_wait` blocks on the library's condition variable; a bare
+# `for _ in range(5000): poll()` loop spins through all 5000 iterations faster
+# than one local request completes (2 ms), so the old loop failed at random
+# once the request took even a few milliseconds. A 30 s wait has no such race.
+finished = lib.rci_request_wait(job, 30_000) if job else None
 check("the job finishes", bool(finished))
+check("a finished job keeps answering its poll", bool(finished) and bool(lib.rci_request_poll(job)))
 if finished:
     reply = take(finished)
     check("the job's reply has the body", reply.get("body") == "hello from rust-curl-impersonate")

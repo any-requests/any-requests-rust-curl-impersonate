@@ -454,3 +454,11 @@ jobs:
       # a wrong RVA map would make it report zero exports, so test it here.
       - name: Test the PE export reader
         run: python3 -I scripts/test_peexports.py
+      # The release publish job runs verify_release.py over the downloaded
+      # archives and stops the release on the first mismatch, so the checks
+      # themselves are tested here against archives built from the library
+      # this job just built (good ones pass, each broken fact fails).
+      - name: Test the release archive checks
+        run: python3 -I scripts/test_verify_release.py
+      - name: Test the release smoke runner
+        run: python3 -I scripts/test_release_smoke.py

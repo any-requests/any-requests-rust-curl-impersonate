@@ -475,6 +475,12 @@ jobs:
               echo "$archive has no rci.h"; exit 1;
             }
           done
+      # What the archives must contain (header, libraries, bindings) is
+      # asserted file by file: the ABI the header declares, the exported
+      # symbol set, the machine/bits the file was built for, the libc it
+      # needs, the ABI timeline. Any mismatch stops the publish here.
+      - name: Every archive matches its target
+        run: python3 -I scripts/verify_release.py dist
       - uses: softprops/action-gh-release@v2
         with:
           files: |
