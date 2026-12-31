@@ -224,7 +224,7 @@ class Offline(Case):
     def test_missing_release_directory_says_so(self):
         done = self.run_script("list", "--release-dir", os.path.join(self.work, "nope"))
         self.assertNotEqual(done.returncode, 0)
-        self.assertIn("no such file", done.stderr.lower())
+        self.assertIn("not a directory", done.stderr.lower())
 
 
 class Download(Case):

@@ -170,6 +170,8 @@ def host_target():
 
 
 def load_release_dir(directory):
+    if not os.path.isdir(directory):
+        raise SystemExit(f"{directory}: not a directory of release JSON")
     releases = []
     for name in sorted(os.listdir(directory)):
         if not name.endswith(".json"):
