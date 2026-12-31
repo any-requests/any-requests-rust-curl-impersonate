@@ -247,6 +247,21 @@ def readme_version(release):
     return found.group(1) if found else None
 
 
+def declared_version(release):
+    """The bare version a consumer would compare: the notes' RCI_VERSION.
+
+    The notes of an auto-generated release only carry the changelog link, so
+    when they state no version the tag itself is the answer (this repository
+    tags a release exactly with the version in the manifests).
+    """
+    stated = readme_version(release)
+    if stated:
+        return stated
+    tag = version_of(release)
+    bare = tag[1:] if tag.startswith("v") else tag
+    return bare if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", bare) else None
+
+
 def asset_location(release, name, release_dir):
     """(url, local path) for one asset: a URL when there is one, else a file."""
     found = asset_of(release, name)
@@ -411,7 +426,7 @@ def cmd_list(args):
         rows.append(
             {
                 "tag": version_of(release),
-                "version": readme_version(release),
+                "version": declared_version(release),
                 "published": published_of(release),
                 "latest": version_of(release) == latest,
                 "archives": len(archives_of(release)),
@@ -458,7 +473,7 @@ def cmd_latest(args):
             raise SystemExit(f"{name}: no ABI version in {HEADER}")
     document = {
         "tag": version,
-        "version": readme_version(release),
+        "version": declared_version(release),
         "published": published_of(release),
         "page": release.get("html_url",
                             f"https://github.com/{REPO}/releases/tag/{version}"),

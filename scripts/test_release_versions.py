@@ -179,6 +179,24 @@ class Offline(Case):
         self.assertTrue(rows[0]["has_sums"])
         self.assertEqual(rows[0]["version"], "0.7.0")
 
+    def test_a_release_whose_notes_state_no_version_still_has_one(self):
+        """`generate_release_notes` writes only a changelog link; the tag is then the answer."""
+        text = "**Full Changelog**: https://github.com/x/y/compare/v0.6.0...v0.7.0\n"
+        self.fx.release("v0.6.0", "2026-12-27T00:00:00Z")
+        self.fx.release("v0.7.0", "2026-12-29T08:42:00Z", body=text)
+        done = self.run_script("list", "--release-dir", self.dir)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        row = next(line for line in done.stdout.splitlines() if line.startswith("v0.7.0"))
+        self.assertIn("0.7.0", row.split()[1], row)
+        self.assertNotIn("-", row.split()[1], row)
+        document = json.loads(self.run_script("latest", "--release-dir", self.dir, "--json").stdout)
+        self.assertEqual(document["version"], "0.7.0")
+
+    def test_a_tag_that_is_not_a_version_stays_unreported(self):
+        self.fx.release("nightly", "2026-12-29T08:42:00Z", body="no version here\n")
+        done = self.run_script("list", "--release-dir", self.dir, "--json")
+        self.assertEqual(json.loads(done.stdout)[0]["version"], None)
+
     def test_latest_names_the_host_archive_and_its_size(self):
         self.fx.release("v0.7.0", "2026-12-29T08:42:00Z",
                         targets=("x86_64-unknown-linux-gnu", "aarch64-apple-darwin"))

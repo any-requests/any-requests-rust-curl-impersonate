@@ -35,14 +35,20 @@ python3 -I scripts/release_versions.py download --version <tag> [--dest DIR] [--
 ```
 $ python3 -I scripts/release_versions.py list
 tag       version  published  latest archives files sums
-v0.7.0    -        2026-12-29 yes          18    19 yes
-v0.6.0    -        2026-12-27              18    19 yes
-v0.5.0    -        2026-12-09              18    19 yes
-v0.4.0    -        2026-12-02               0     0 NO
-v0.3.0    -        2026-11-26              18    19 yes
-v0.2.0    -        2026-11-25               9    10 yes
-v0.1.0    -        2026-11-11               9    10 yes
+v0.7.1    0.7.1    2026-12-31 yes          18    19 yes
+v0.7.0    0.7.0    2026-12-29              18    19 yes
+v0.6.0    0.6.0    2026-12-27              18    19 yes
+v0.5.0    0.5.0    2026-12-09              18    19 yes
+v0.4.0    0.4.0    2026-12-02               0     0 NO
+v0.3.0    0.3.0    2026-11-26              18    19 yes
+v0.2.0    0.2.0    2026-11-25               9    10 yes
+v0.1.0    0.1.0    2026-11-11               9    10 yes
 ```
+
+`version` 列优先取 release notes 里的 `RCI_VERSION`；本仓库的 release notes 由
+`generate_release_notes` 生成，只有 changelog 链接，所以这一列实际上是 tag 去掉 `v`
+（tag 名与清单版本一一对应）。自定义的 release（notes 里写了 `RCI_VERSION`）仍按
+notes 报，tag 不是语义版本的则留 `-`。
 
 - `latest` 列标出会由 `latest` 返回的那一行（GitHub 的 `releases/latest` 不含预发布）。
 - `archives` 是该 release 的归档数：v0.1.0/v0.2.0 是 9 个（当时矩阵更小）；
@@ -54,14 +60,14 @@ v0.1.0    -        2026-11-11               9    10 yes
 
 ```
 $ python3 -I scripts/release_versions.py latest --abi
-latest    v0.7.0
-published 2026-12-29
-page      https://github.com/any-requests/any-requests-rust-curl-impersonate/releases/tag/v0.7.0
+latest    v0.7.1
+published 2026-12-31
+page      https://github.com/any-requests/any-requests-rust-curl-impersonate/releases/tag/v0.7.1
 ABI       14
 sums      yes
 
 target                           size      archive
-aarch64-apple-darwin               33.4 MB rust-curl-impersonate-ffi-0.7.0-aarch64-apple-darwin.tar.gz
+aarch64-apple-darwin               33.4 MB rust-curl-impersonate-ffi-0.7.1-aarch64-apple-darwin.tar.gz
 ...
 ```
 
@@ -77,7 +83,7 @@ ABI 不在 release notes 里，而在归档里的 `include/rci.h`（`ABI version
 
 ```bash
 # 本机目标，解包进新目录
-python3 -I scripts/release_versions.py download --version 0.7.0 --dest /opt/rci-0.7.0 --unpack
+python3 -I scripts/release_versions.py download --version 0.7.1 --dest /opt/rci-0.7.1 --unpack
 
 # 原地升级/回退（只替换归档带的文件，`VERSION` 最后写）
 python3 -I scripts/release_versions.py download --version 0.6.0 --dest /opt/rci --unpack --keep-old
@@ -88,7 +94,7 @@ python3 -I scripts/release_versions.py download --version 0.7.0 --all --dest /sr
 
 - 下载始终先取 `SHA256SUMS`、逐个校验 SHA-256，**只有校验通过才落盘/解包**；
   不一致直接非零退出，`--dest` 不会被创建或替换。
-- `--dest` 里会写 `VERSION`（如 `v0.7.0`），这是升级判断的锚点；它在所有文件就位
+- `--dest` 里会写 `VERSION`（如 `v0.7.1`），这是升级判断的锚点；它在所有文件就位
   之后才写，半截下载不会被当成完成。
 - `--keep-old` 用于在同一目录原地换版本：归档里的文件覆盖同名的，目录里其它文件
   保留（回退到旧版本亦如此，旧版本没有的文件不会自动删）。要洁癖就换新目录。
