@@ -2,7 +2,8 @@
 """Download and verify the any-requests-rust-curl-impersonate C ABI archive for this host.
 
     python3 fetch_library.py                     # newest release, this host
-    python3 fetch_library.py --version 0.3.0     # a specific release
+    python3 fetch_library.py --versions          # every release, newest first
+    python3 fetch_library.py --version 0.3.0     # a specific (older) release
     python3 fetch_library.py --target aarch64-apple-ios   # cross target
     python3 fetch_library.py --dest ./vendor/rci # where to unpack
 
@@ -10,7 +11,8 @@ What it does:
 
 1. maps this machine (or `--target`) to one of the 18 published targets;
 2. asks the GitHub API for the release and the asset name, falling back to a
-   plain URL if the API is rate-limited;
+   plain URL if the API is rate-limited; `--versions` prints the list first so
+   an upgrade or a roll back picks a tag that really exists;
 3. downloads with resume and a long timeout (GitHub over a slow link is
    normal: the archive is ~19 MB and a direct connection can sit at 30 KB/s);
 4. checks the SHA-256 against the release's SHA256SUMS;
@@ -110,6 +112,30 @@ def http_json(url: str):
         request.add_header("Authorization", "Bearer " + token)
     with urllib.request.urlopen(request, timeout=60) as response:
         return json.loads(response.read().decode("utf-8"))
+
+
+def list_versions() -> int:
+    """Every published tag, newest first, with its date and archive count."""
+    try:
+        releases = http_json(API + "?per_page=100")
+    except (urllib.error.URLError, urllib.error.HTTPError) as error:
+        sys.exit(
+            f"cannot list releases ({error}); this needs api.github.com. "
+            "Set GITHUB_TOKEN (anonymous calls are 60/hour) or open "
+            f"https://github.com/{REPO}/releases yourself."
+        )
+    if not releases:
+        sys.exit("no releases found")
+    print(f"{'tag':9} {'published':10} archives")
+    for release in releases:
+        tag = release.get("tag_name", "")
+        published = (release.get("published_at") or release.get("created_at") or "")[:10]
+        archives = len([a for a in release.get("assets") or []
+                        if a.get("name", "").endswith((".tar.gz", ".zip"))])
+        note = "  (no archives)" if archives == 0 else ""
+        print(f"{tag:9} {published:10} {archives:8}{note}")
+    print("\nroll back with --version <tag>; an empty row cannot be downloaded.")
+    return 0
 
 
 def resolve_version(explicit: str | None) -> str:
@@ -215,12 +241,19 @@ def main() -> None:
     parser.add_argument("--target", help="same target names as the release matrix")
     parser.add_argument("--dest", default="rci", help="unpack directory (default: rci)")
     parser.add_argument("--keep-archive", action="store_true")
+    parser.add_argument("--versions", action="store_true",
+                        help="list every published release and exit")
     args = parser.parse_args()
+
+    if args.versions:
+        sys.exit(list_versions())
 
     target = args.target or host_target()
     if target not in KNOWN_TARGETS:
         sys.exit(f"unknown target {target}; known: {', '.join(KNOWN_TARGETS)}")
     version = resolve_version(args.version)
+    if not version.startswith("v"):
+        version = "v" + version
     name = asset_name(version, target)
     print(f"release {version}, target {target}, asset {name}")
 

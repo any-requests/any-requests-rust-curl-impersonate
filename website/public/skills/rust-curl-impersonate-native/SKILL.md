@@ -58,11 +58,21 @@ because BoringSSL is C++ (see `references/languages/c.md`).
 ## Step 1 — get the library for the right target
 
 ```sh
+python3 scripts/fetch_library.py --versions      # every release, newest first
 python3 scripts/fetch_library.py                 # newest release, this host → ./rci
 python3 scripts/fetch_library.py --dest vendor/rci
+python3 scripts/fetch_library.py --version 0.6.0 # pin, upgrade, or roll back
 python3 scripts/fetch_library.py --target aarch64-linux-android   # Android
 python3 scripts/fetch_library.py --target aarch64-apple-ios       # iOS
 ```
+
+`--versions` lists every tagged release with its date and archive count; a
+row with `(no archives)` (e.g. `v0.4.0`) cannot be downloaded. Keeping a
+specific `--version` is how you stay on a known ABI, and running the same
+command with an older tag is how you roll back — the old archives stay on
+GitHub, nothing is hosted anywhere else. The machine needs to reach
+`api.github.com` and `github.com`; set `GITHUB_TOKEN` when the anonymous
+60-per-hour quota is exhausted.
 
 It picks the target from the host (including musl vs glibc), resolves the
 release through the GitHub API, downloads with resume, checks the SHA-256
