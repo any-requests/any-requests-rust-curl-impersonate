@@ -10,7 +10,7 @@ resolver = "2"
 
 [package]
 name = "rust-curl-impersonate"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
 license = "MIT"
 description = "Rust rewrite of curl-impersonate: browser TLS and HTTP/2 fingerprints for all 48 curl-impersonate targets"
