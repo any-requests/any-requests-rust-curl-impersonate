@@ -719,7 +719,7 @@ The repository has two GitHub Actions workflows:
   `rust-curl-impersonate-ffi-<version>-<target>.tar.gz` (`.zip` for Windows,
   containing `lib/`, `include/rci.h`, `bin/echo`, LICENSE and the binding
   README), and publishes with `SHA256SUMS` only when every target builds. The
-  latest is `v0.7.0`:
+  latest is `v0.7.1`:
   <https://github.com/any-requests/any-requests-rust-curl-impersonate/releases>.
 
 Reproduce one platform's artefact locally:
@@ -727,7 +727,7 @@ Reproduce one platform's artefact locally:
 ```bash
 cargo build --release -p any-requests-rust-curl-impersonate --example echo --target <triple>
 cargo build --release -p rust-curl-impersonate-ffi --target <triple>
-python3 -I scripts/package_artifact.py --target <triple> --version 0.7.0 --out dist
+python3 -I scripts/package_artifact.py --target <triple> --version 0.7.1 --out dist
 ```
 
 `btls-sys` builds BoringSSL with CMake at compile time, so every target needs a

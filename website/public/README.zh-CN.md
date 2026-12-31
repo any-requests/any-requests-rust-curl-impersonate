@@ -632,7 +632,7 @@ C 编译器与 cmake，耗时几分钟。
   armeabi-v7a、x86_64、x86）与 iOS（arm64、模拟器 arm64/x86_64）——打成
   `rust-curl-impersonate-ffi-<version>-<target>.tar.gz`（Windows 为 `.zip`，
   内含 `lib/`、`include/rci.h`、`bin/echo`、LICENSE 与绑定 README），汇总
-  `SHA256SUMS` 后发布；所有目标都构建成功才发布。最新为 `v0.7.0`：
+  `SHA256SUMS` 后发布；所有目标都构建成功才发布。最新为 `v0.7.1`：
   <https://github.com/any-requests/any-requests-rust-curl-impersonate/releases>。
 
 本地复现某个平台的产物：
@@ -640,7 +640,7 @@ C 编译器与 cmake，耗时几分钟。
 ```bash
 cargo build --release -p any-requests-rust-curl-impersonate --example echo --target <triple>
 cargo build --release -p rust-curl-impersonate-ffi --target <triple>
-python3 -I scripts/package_artifact.py --target <triple> --version 0.7.0 --out dist
+python3 -I scripts/package_artifact.py --target <triple> --version 0.7.1 --out dist
 ```
 
 BoringSSL 由 `btls-sys` 在编译期用 CMake 构建，因此每个目标都需要对应的
