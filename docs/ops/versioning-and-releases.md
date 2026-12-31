@@ -87,7 +87,7 @@
 
 1. `Cargo.toml:13` 根包的 `version`
 2. `bindings/ffi/Cargo.toml:3` FFI 包的 `version`
-3. 重新 `cargo build` 后 `Cargo.lock` 里这两个包的 `version`（`cargo` 自动更新，但**要提交**）
+3. `cargo` 自动更新的 `Cargo.lock`：本仓库把它放在 `.gitignore:2`，**不入库**；打 tag 前用 `cargo metadata --offline` 让工作时树的 lock 与新版本一致即可，tag 之后 CI 会自己解析（所以下面的 `git add` 不带 `Cargo.lock`）
 4. tag 名 `v<version>`（与上面两个一致；`package_artifact.py` 会拒绝不匹配的版本，见下文）
 5. `rci.h` 顶行 "ABI version N" == `lib.rs` 的 `ABI_VERSION` == `abi-lock.json` 的 `"abi"`
 
@@ -107,7 +107,7 @@ git switch main && git pull --ff-only && git status --short
 
 # 2. 改版本号（两处），提交
 #    Cargo.toml:13 与 bindings/ffi/Cargo.toml:3 改成新版本
-git add Cargo.toml bindings/ffi/Cargo.toml Cargo.lock
+git add Cargo.toml bindings/ffi/Cargo.toml    # Cargo.lock 被 .gitignore 忽略，不入库
 git commit -m "chore(release): bump to 0.8.0"
 
 # 3. 若本次带进新 ABI 函数：先改 rci.h（写 @since 标记），再冻结
@@ -357,7 +357,7 @@ verify_release.py covers its files`）；`test_leak_smoke.py` → `Ran 10 tests 
 
 | 失误 | 后果 | 拦住它的是什么 |
 |---|---|---|
-| 只改了根 `Cargo.toml`，没改 `bindings/ffi/Cargo.toml` | 两个包版本不一致；`Cargo.lock` 与实际不符 | 发版 checklist 第三节；`verify_release.py` 会读归档名与内含文件 |
+| 只改了根 `Cargo.toml`，没改 `bindings/ffi/Cargo.toml` | 两个包版本不一致 | 发版 checklist 第三节；`verify_release.py` 会读归档名与内含文件 |
 | tag 名与 `Cargo.toml` 版本不一致（如 `v0.5.0` 但 manifest 是 `0.1.0`） | 归档叫 v0.5.0 但库/清单是 0.1.0 | `package_artifact.py:367` 的版本比对（历史真发生过，见 `package_artifact.py` 注释） |
 | 改了已发布函数的参数却只 bump 语义版本 | 老使用者二进制崩溃 | `tools/check_abi.py`：已发布函数签名变化直接 FAIL，且与所有 `v*` tag 比对 |
 | 加了新函数但不写 `@since` 标记 / 不 `--add` | 头文件与锁不一致 | `tools/check_abi.py`：新增函数必须 `--add` 冻结，否则 FAIL |
@@ -375,3 +375,29 @@ verify_release.py covers its files`）；`test_leak_smoke.py` → `Ran 10 tests 
 4. `git tag -a vX.Y.Z` + `git push origin main vX.Y.Z`。
 5. 等 `release.yml` 绿；`gh release view` 核对 18 个资产；下载一个归档跑
    `verify_release.py` + `release_smoke.py` + `leak_smoke.py` + `check_agent_entry.py --live --site-only`。
+
+---
+
+## 十、发出去的版本怎么被查、被换（升级与回退）
+
+本项目的发行物只存在于 GitHub Release：一个 tag 一组附件，仓库本身不托管文件。
+所以使用者（以及自动化）的版本管理只依赖两个原语：
+
+```bash
+python3 -I scripts/release_versions.py list            # 可切换的版本全集
+python3 -I scripts/release_versions.py latest --abi    # 最新版本、资产表、ABI
+python3 -I scripts/release_versions.py download --version <tag> --dest DIR --unpack
+```
+
+- `list` 给出每个 tag 的发布时间、归档数、是否带 `SHA256SUMS`；`v0.4.0` 这类
+  只有说明没有附件的 release 会显示 `0`，下载会被明确拒绝。
+- `download` 先取 `SHA256SUMS`、逐个校验通过才落盘/解包，并在目录里写 `VERSION`；
+  ABI 从归档内 `include/rci.h` 读（`--abi` / `--json`）。
+- 组合：「有更新吗」= `latest --json` 的 tag 与本地 `VERSION` 比对；「升级」与
+  「回退」都是 `download --version <tag>` 换目录/原地换。旧版本一直留在 GitHub，
+  没有额外的回滚机制。
+- 前提是目标机器能到 `api.github.com` 与 `github.com`；匿名 60 次/小时容易耗尽，
+  CI 里设 `GITHUB_TOKEN`，内网用 `--release-dir` 或 `GITHUB_API_URL` 指向镜像。
+
+完整用法、限流、镜像与离线兜底、以及「为什么不给 C ABI 加查询/下载接口」的结论见
+指南：[`docs/guides/version-upgrade.md`](../guides/version-upgrade.md)。
