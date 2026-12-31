@@ -17,9 +17,9 @@ cheaper question the publish job must never get wrong: does the file match
 its label?
 
 The checks are read-only knowledge of file formats (ELF headers via
-readelf, PE exports via peexports.py, Mach-O load commands via llvm-objdump
-or parsed as bytes), so the script runs on any Linux host without the
-cross toolchains.
+readelf, PE exports via peexports.py, Mach-O load commands and symbols via
+machoexports.py), so the script runs on any Linux host without the cross
+toolchains — GNU nm cannot read a dylib at all.
 """
 
 import json
@@ -159,11 +159,12 @@ def symbols_in(path, target):
     if kind == "pe":
         return pe_facts(path)["exports"]
     if kind == "macho":
-        # GNU nm reads Mach-O only with LLVM's variant; the release runner has
-        # one or the other, so try llvm-nm first.
-        tool = shutil.which("llvm-nm")
-        out = run(tool or "nm", "-gU", path) if tool else run("nm", "-gU", path)
-        return sorted(set(re.findall(r"rci_[a-zA-Z0-9_]+", out)))
+        # The publish job runs on Ubuntu, where GNU nm answers "file format
+        # not recognized" for a dylib and llvm-nm may not be installed, so the
+        # symbol table is read directly, the same way PE exports are. Mach-O
+        # prefixes every C name with "_", so that is dropped before comparing.
+        exports = run(sys.executable, "-I", os.path.join(HERE, "machoexports.py"), path)
+        return sorted(set(name[1:] for name in filter(None, (line.strip() for line in exports.splitlines()))))
     out = run("nm", "-D", "--defined-only", path)
     return sorted(set(re.findall(r"\brci_[a-zA-Z0-9_]+\b", out)))
 

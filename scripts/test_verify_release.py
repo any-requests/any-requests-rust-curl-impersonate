@@ -11,6 +11,7 @@ Run: python3 -I scripts/test_verify_release.py
 import importlib.util
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -203,6 +204,47 @@ class TargetFails(ArchiveTest):
         error = self.check(archive, functions=shorter)
         # The header comparison fires first; both facts are the same drift.
         self.assertIn("differ from abi-lock.json", error)
+
+
+class MachoTest(unittest.TestCase):
+    """Apple archives are published from Ubuntu, where nm cannot read a dylib."""
+
+    def setUp(self):
+        self.work = tempfile.mkdtemp(prefix="verify-macho-")
+
+    def tearDown(self):
+        shutil.rmtree(self.work, ignore_errors=True)
+
+    def macho(self, names):
+        """A 64-bit Mach-O dylib whose symtab defines these external symbols.
+
+        Laid out like the fixtures in test_machoexports.py: the string table
+        starts with a NUL and each C name carries Mach-O's "_" prefix.
+        """
+        strings = [b"\x00"]
+        nlists = []
+        for name in names:
+            strx = sum(len(part) for part in strings)
+            strings.append(name.encode("ascii") + b"\x00")
+            nlists.append(struct.pack("<IBBHQ", strx, 0x01 | 0x0E, 0, 0, 0x1000))
+        strtab = b"".join(strings)
+        body = b"".join(nlists)
+        # mach_header_64 (32 bytes) + LC_SYMTAB (24 bytes), then symtab, strtab.
+        symoff = 32 + 24
+        command = struct.pack("<IIIIII", 0x2, 24, symoff, len(nlists), symoff + len(body), len(strtab))
+        header = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 0x6, 1, 24, 0, 0)
+        path = os.path.join(self.work, "librust_curl_impersonate_ffi.dylib")
+        with open(path, "wb") as handle:
+            handle.write(header + command + body + strtab)
+        return path
+
+    def test_symbols_come_from_the_symtab_not_nm(self):
+        path = self.macho(["_rci_version", "_rci_string_free"])
+        self.assertEqual(verify.symbols_in(path, "aarch64-apple-darwin"), ["rci_string_free", "rci_version"])
+
+    def test_an_unnamed_entry_is_not_a_symbol(self):
+        path = self.macho([])
+        self.assertEqual(verify.symbols_in(path, "aarch64-apple-darwin"), [])
 
 
 class MainFails(ArchiveTest):

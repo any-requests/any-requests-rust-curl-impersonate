@@ -39,7 +39,9 @@ comm -23 /tmp/declared.txt /tmp/exported.txt      # 应为空
 sed -n '/^uint32_t rci_version/,/^void rci_string_free/p' include/rci.h
 ```
 
-Windows 上 `nm` 不一定有，本仓库带 `scripts/peexports.py`，纯 Python 读 PE 导出表。
+Windows 上 `nm` 不一定有，本仓库带 `scripts/peexports.py`，纯 Python 读 PE 导出表；
+macOS/iOS 的 `.dylib` GNU `nm` 直接不认，同目录的 `scripts/machoexports.py` 读
+Mach-O 的符号表（`LC_SYMTAB`/`LC_DYSYMTAB`），两者都在 Linux 上跑得起来。
 
 ### 完整签名从哪来
 
