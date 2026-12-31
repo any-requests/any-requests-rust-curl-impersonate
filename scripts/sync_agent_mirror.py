@@ -143,6 +143,9 @@ DOCS = [
     # The ABI timeline is generated from abi-lock.json and is the document a
     # wrapper author reads to know which version a function arrived in.
     ("docs/ops/abi-timeline.md", "docs/ops/abi-timeline.md"),
+    # The upgrade/roll-back guide: the versioning document and the
+    # embedding guide both link it, so it has to resolve on the site.
+    ("docs/guides/version-upgrade.md", "docs/guides/version-upgrade.md"),
     ("bindings/ffi/rci.h", "rci.h"),
     # Published twice: agent.md links it as /bindings/README.md, while the
     # READMEs and this archive link it by its repository path, which has to
