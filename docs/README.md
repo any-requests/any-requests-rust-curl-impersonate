@@ -36,6 +36,7 @@
 | [`native-api.md`](guides/native-api.md) | 逐函数 Native API 参考（**生成物**，由 `tools/render_api_reference.py` 从 `rci.h` 与 `abi-shapes.json` 生成，不要手改） |
 | [`wrapper-guide.md`](guides/wrapper-guide.md) | 在本库之上写封装层的指引：路径选择、封装层该加什么、状态放哪、怎么扩 ABI、验收清单 |
 | [`testing.md`](guides/testing.md) | 单元测试与覆盖率门禁：怎么跑、分母口径、不可达分支的登记规则 |
+| [`version-upgrade.md`](guides/version-upgrade.md) | 基于 GitHub Release 的版本查询、任意版本下载、升级/回退组合、限流与离线镜像兜底 |
 
 ## ops/
 

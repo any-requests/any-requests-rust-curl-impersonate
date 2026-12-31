@@ -467,6 +467,11 @@ jobs:
         run: python3 -I scripts/test_verify_release.py
       - name: Test the release smoke runner
         run: python3 -I scripts/test_release_smoke.py
+      # The version query and any-version download path is what an updater
+      # runs on a machine with no token and maybe no network, so its tests
+      # build fake releases locally and never touch api.github.com.
+      - name: Test the release version tool
+        run: python3 -I scripts/test_release_versions.py
       # A request that answers can still leak the string it returns; the ABI
       # hands heap strings to the caller, and Rust drops nothing on the C side
       # of that boundary. The tests first prove the gate fails a real leak
